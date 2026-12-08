@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::mem::size_of;
 
-use crate::decode::Packet;
+use crate::decode::{Packet, http2};
 use crate::fields;
 use crate::tree::{ExpertInfo, Field, Group, Node, Range, Severity, Value};
 
@@ -397,7 +397,11 @@ pub fn apply_annotations(
 ) {
     // HTTP/2 links are kept per stream, so a frame without a record of its
     // own can still carry them.
-    apply_http2_annotations(packet, annotations, file, renumber);
+    for_each_protocol_mut(
+        &mut packet.tree.frame,
+        fields::HTTP2_PROTOCOL.filter_name,
+        &mut |node| http2::apply_replay_links(node, annotations, file, renumber),
+    );
     let Some(annotation) = annotations.get(file) else {
         return;
     };
@@ -529,134 +533,6 @@ fn apply_http_annotations(
                 &fields::HTTP_TIME,
                 Range::new(base, 0),
                 Value::RelativeTime(annotation.time_ns),
-            );
-        }
-    });
-}
-
-/// Whether a container or any of its descendants carries a field.
-///
-/// A curated header field sits inside its `http2.header` container, so the
-/// role check has to look one level deeper than the stream container's
-/// direct children.
-fn field_in_container(field: &Field, abbrev: &str) -> bool {
-    field.def.abbrev == abbrev
-        || field
-            .children
-            .iter()
-            .any(|child| field_in_container(child, abbrev))
-}
-
-/// Whether a stream container carries the fragment of a HEADERS or
-/// PUSH_PROMISE frame, the only frames that open a header block.
-fn opens_header_block(stream: &Field) -> bool {
-    stream.children.iter().any(|field| {
-        matches!(
-            field.def.abbrev,
-            "http2.headers" | "http2.push_promise.header"
-        )
-    })
-}
-
-/// A 32-bit field directly inside a stream container.
-fn stream_number(stream: &Field, abbrev: &str) -> Option<u32> {
-    stream
-        .children
-        .iter()
-        .find(|field| field.def.abbrev == abbrev)
-        .and_then(|field| match field.value {
-            Value::Uint32(number) => Some(number),
-            _ => None,
-        })
-}
-
-/// The stream a frame's request is recorded on: the promised stream for a
-/// PUSH_PROMISE (RFC 9113 section 6.6), else the frame's own stream.
-fn request_stream(stream: &Field) -> Option<u32> {
-    stream_number(stream, "http2.push_promise.promised_stream_id")
-        .or_else(|| stream_number(stream, "http2.streamid"))
-}
-
-/// Add HTTP/2 request/response links and the body reassembly link.
-///
-/// The links live inside the frame's `http2.stream` container, before the
-/// generated request URI and before the DATA field, which is the position the
-/// reference prints them in. A capture frame can carry frames of several
-/// streams, so each node reads the links recorded for its own stream.
-///
-/// A request is recorded against the capture frame whose HEADERS or
-/// PUSH_PROMISE opened its header block (RFC 9113 section 6.10), never
-/// against the CONTINUATION that ends it, although that frame shows the
-/// method. One capture frame travels in one direction, so every header
-/// block it opens on that stream (the request's and any trailers') is on the
-/// request side and takes the forward link; a CONTINUATION or DATA frame
-/// does not.
-fn apply_http2_annotations(
-    packet: &mut Packet,
-    annotations: &AnnotationStore,
-    file: u64,
-    renumber: &RenumberMap,
-) {
-    for_each_protocol_mut(&mut packet.tree.frame, "http2", &mut |node| {
-        let Some(stream) = node
-            .fields
-            .iter_mut()
-            .find(|field| field.def.abbrev == "http2.stream")
-        else {
-            return;
-        };
-        let Some(id) = stream_number(stream, "http2.streamid") else {
-            return;
-        };
-        let request_id = request_stream(stream).unwrap_or(id);
-        let response = field_in_container(stream, "http2.headers.status");
-        let request = opens_header_block(stream);
-        let links = annotations
-            .http2_links(file, id)
-            .copied()
-            .unwrap_or_default();
-        let uri_index = stream
-            .children
-            .iter()
-            .position(|field| field.def.abbrev == "http2.request.full_uri")
-            .unwrap_or(stream.children.len());
-        let response_in = annotations
-            .http2_links(file, request_id)
-            .map_or(0, |forward| forward.response_in);
-        if response && links.request_in != 0 {
-            stream.insert_field(
-                uri_index,
-                &fields::HTTP2_REQUEST_IN,
-                Range::new(0, 0),
-                Value::Uint32(renumber.output(links.request_in)),
-            );
-            if let Some(time_ns) = links.time_ns {
-                stream.insert_field(
-                    uri_index,
-                    &fields::HTTP2_TIME,
-                    Range::new(0, 0),
-                    Value::RelativeTime(time_ns),
-                );
-            }
-        } else if request && response_in != 0 {
-            stream.insert_field(
-                uri_index,
-                &fields::HTTP2_RESPONSE_IN,
-                Range::new(0, 0),
-                Value::Uint32(renumber.output(response_in)),
-            );
-        }
-        if links.body_reassembled_in != 0
-            && let Some(data_index) = stream
-                .children
-                .iter()
-                .position(|field| field.def.abbrev == "http2.data.data")
-        {
-            stream.insert_field(
-                data_index,
-                &fields::HTTP2_BODY_REASSEMBLED_IN,
-                Range::new(0, 0),
-                Value::Uint32(renumber.output(links.body_reassembled_in)),
             );
         }
     });

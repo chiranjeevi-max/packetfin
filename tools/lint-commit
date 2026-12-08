@@ -3,8 +3,7 @@
 #
 # Usage: tools/lint-commit FILE
 #
-# CI runs it on every commit in a pull request. It also works as a
-# commit-msg hook: ln -s ../../tools/lint-commit .git/hooks/commit-msg
+# CI runs it on every commit in a pull request.
 
 set -euo pipefail
 

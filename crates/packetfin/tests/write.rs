@@ -1343,11 +1343,10 @@ fn piped_stdin_can_write_a_separate_capture() {
 
 #[test]
 fn two_pass_honours_the_autostop_packet_limit() {
-    // `-a packets` was validated for read mode and enforced by the single-pass
-    // loop, but the second pass never looked at it, so a two-pass run silently
-    // wrote every read-filter match.
+    // Autostop counts display-filter matches after replay renumbers the
+    // frames selected by the read filter.
     let capture = fixture("rewrite-basic.pcap");
-    for limit in ["1", "2"] {
+    for (limit, expected) in [("1", "2\n"), ("2", "2\n3\n")] {
         let run = invoke(&[
             "-n",
             "-r",
@@ -1355,6 +1354,8 @@ fn two_pass_honours_the_autostop_packet_limit() {
             "-2",
             "-R",
             "tcp.flags.syn==0",
+            "-Y",
+            "frame.number>1",
             "-a",
             &format!("packets:{limit}"),
             "-T",
@@ -1363,12 +1364,7 @@ fn two_pass_honours_the_autostop_packet_limit() {
             "frame.number",
         ]);
         assert_eq!(run.status.code(), Some(0), "packets:{limit}");
-        let lines = String::from_utf8_lossy(&run.stdout).lines().count();
-        assert_eq!(
-            lines,
-            limit.parse::<usize>().unwrap_or(0),
-            "packets:{limit}"
-        );
+        assert_eq!(run.stdout, expected.as_bytes(), "packets:{limit}");
     }
 }
 

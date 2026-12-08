@@ -59,6 +59,7 @@ Use [Conventional Commits](https://www.conventionalcommits.org):
 - **Scope:** the area you changed, such as `dns`, `tls`, `cli` or `filter`. Leave it out for changes that span the project.
 - **Subject:** at most 50 characters, in the imperative mood ("add", not "added" or "adds"), all lowercase, with no period at the end.
 - **Body:** only for significant changes. Leave a blank line after the subject, wrap lines at 72 characters, explain why rather than what, and use bullet points for several changes.
+- **Co-authors.** Give each co-author a `Co-authored-by: Name <email>` trailer using the address they choose.
 
 For example:
 
@@ -91,6 +92,7 @@ A DCO check runs on every pull request. To sign off commits you already made, ru
 
 - Keep each pull request to one change, and each commit to one logical step.
 - Describe what the change does and why, and link the issue it addresses.
+- Disclose AI assistance in the pull request body. Explain what it helped with and how you verified that work.
 - Make sure CI passes.
 
 ## Bug reports

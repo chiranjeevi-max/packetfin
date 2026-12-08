@@ -15,6 +15,9 @@
 
 pub(crate) mod hpack;
 mod hpack_tables;
+mod links;
+
+pub(crate) use links::apply_replay_links;
 
 use crate::decode::DecodeContext;
 use crate::fields::{self, FieldDef};
@@ -953,7 +956,7 @@ fn decode_headers(
         }
     }
     if let Some(padding) = padding {
-        let index = uri_index(stream);
+        let index = links::uri_index(stream);
         stream.insert_field(
             index,
             &fields::HTTP2_HEADERS_PADDING,
@@ -2124,21 +2127,7 @@ fn add_header_block(
                     );
                 }
                 if context.pass != crate::state::PassMode::Second {
-                    let index = uri_index(stream);
-                    stream.insert_field(
-                        index,
-                        &fields::HTTP2_REQUEST_IN,
-                        Range::new(0, 0),
-                        Value::Uint32(info.frame),
-                    );
-                    if let Some(delay) = delay {
-                        stream.insert_field(
-                            index,
-                            &fields::HTTP2_TIME,
-                            Range::new(0, 0),
-                            Value::RelativeTime(delay),
-                        );
-                    }
+                    links::insert_request_link(stream, info.frame, delay);
                 }
             }
         }
@@ -2189,15 +2178,6 @@ fn add_header_block(
         });
     }
     Some(summary)
-}
-
-/// Where a request link or response timing goes: before the generated URI.
-fn uri_index(stream: &Field) -> usize {
-    stream
-        .children
-        .iter()
-        .position(|field| field.def.abbrev == "http2.request.full_uri")
-        .unwrap_or(stream.children.len())
 }
 
 /// Build the request URI from the pseudo-header values.

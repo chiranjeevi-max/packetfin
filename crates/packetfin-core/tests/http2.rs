@@ -9,7 +9,7 @@
 use packetfin_core::capture::{Frame, Timestamp};
 use packetfin_core::decode::{DecodeOptions, decode_frame, parse_decode_as};
 use packetfin_core::tree::{Group, Node};
-use packetfin_core::{DecodeSession, KeyLog};
+use packetfin_core::{DecodeSession, KeyLog, PassMode, RenumberMap, apply_annotations};
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -1849,7 +1849,7 @@ fn trailers_link_the_body_fragments_they_complete() {
 }
 
 #[test]
-fn a_connect_request_is_linked_by_its_authority() {
+fn a_connect_request_is_linked_by_its_authority() -> Result<(), String> {
     // RFC 9113 section 8.5: CONNECT carries only :method and :authority, so
     // the request is identified by its authority.
     let client = ([192, 0, 2, 1], 40_000);
@@ -1861,31 +1861,66 @@ fn a_connect_request_is_linked_by_its_authority() {
     block.extend_from_slice(&[0x01, 15]);
     block.extend_from_slice(b"example.com:443");
     request.extend_from_slice(&h2_frame(1, 0x04, 1, &block));
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    let asked = session.decode_at(&frame_between(1, 1, client, server, &request), 1);
-    let answered = session.decode_at(
-        &frame_between(2, 1, server, client, &h2_frame(1, 0x04, 1, &[0x88])),
-        2,
+    let request = frame_between(1, 1, client, server, &request);
+    let response = frame_between(2, 1, server, client, &h2_frame(1, 0x04, 1, &[0x88]));
+    let request_file_number = 4;
+    let response_file_number = 7;
+    let mut recording = DecodeSession::with_pass(
+        DecodeOptions::default(),
+        packetfin_core::DEFAULT_STATE_BUDGET,
+        PassMode::First,
     );
-    assert_eq!(
-        tree_field(&asked, "http2.request.full_uri").as_deref(),
-        Some("example.com:443")
-    );
-    // With no :path the summary names no request target; the response
-    // still names its status.
-    assert_eq!(
-        asked.columns.info.as_deref(),
-        Some("Magic, SETTINGS[0], HEADERS[1]")
-    );
-    assert_eq!(answered.columns.info.as_deref(), Some("HEADERS[1]: 200 OK"));
-    assert_eq!(
-        tree_field(&answered, "http2.request_in").as_deref(),
-        Some("1")
-    );
-    assert_eq!(
-        tree_field(&answered, "http2.request.full_uri").as_deref(),
-        Some("example.com:443")
-    );
+    let _ = recording.decode_at(&request, request_file_number);
+    let _ = recording.decode_at(&response, response_file_number);
+    let renumber = RenumberMap::new([request_file_number, response_file_number]);
+
+    for pass in [PassMode::One, PassMode::Second] {
+        let mut session = DecodeSession::with_pass(
+            DecodeOptions::default(),
+            packetfin_core::DEFAULT_STATE_BUDGET,
+            pass,
+        );
+        let asked = session.decode_at(&request, request_file_number);
+        let mut answered = session.decode_at(&response, response_file_number);
+        if pass == PassMode::Second {
+            apply_annotations(
+                &mut answered,
+                recording.annotations(),
+                response_file_number,
+                &renumber,
+            );
+        }
+        assert_eq!(
+            tree_field(&asked, "http2.request.full_uri").as_deref(),
+            Some("example.com:443")
+        );
+        assert_eq!(
+            asked.columns.info.as_deref(),
+            Some("Magic, SETTINGS[0], HEADERS[1]")
+        );
+        assert_eq!(answered.columns.info.as_deref(), Some("HEADERS[1]: 200 OK"));
+        assert_eq!(
+            tree_field(&answered, "http2.request_in").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            tree_field(&answered, "http2.request.full_uri").as_deref(),
+            Some("example.com:443")
+        );
+        let stream = stream_with(&answered, "http2.request_in").ok_or("missing response stream")?;
+        let fields: Vec<_> = stream
+            .children
+            .iter()
+            .map(|field| field.def.abbrev)
+            .collect();
+        assert!(
+            fields.windows(3).any(
+                |fields| fields == ["http2.time", "http2.request_in", "http2.request.full_uri"]
+            ),
+            "link field order in {pass:?}: {fields:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

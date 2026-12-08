@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, BufWriter, Read, Seek};
 use std::path::Path;
 
 use packetfin_core::stats::StatsSet;
@@ -61,7 +61,7 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
 /// the path, so `/dev/stdin` and `/dev/fd/N` do not share a consumed offset
 /// and a rename between passes cannot change the source.
 fn drive_two_pass<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path, sink: S) -> i32 {
-    let file = match File::open(read_file) {
+    let mut file = match File::open(read_file) {
         Ok(file) => file,
         Err(error) => {
             diagnostic(&format!("cannot open {}: {error}", read_file.display()));
@@ -91,23 +91,23 @@ fn drive_two_pass<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path,
         }
     };
 
-    let (accepted, metadata, annotations) =
-        match first_pass(options, reader, options.write.file.is_some()) {
-            Ok(result) => result,
-            Err((status, metadata)) => {
-                replay_metadata(&mut writer_session, &metadata);
-                let _ = finish_writer(&mut writer_session);
-                return status;
-            }
-        };
-    let mut file = file;
-    if let Err(error) = file.seek(SeekFrom::Start(0)) {
+    let RecordedPass {
+        accepted_frames,
+        metadata,
+        annotations,
+    } = match first_pass(options, reader, options.write.file.is_some()) {
+        Ok(recording) => recording,
+        Err((status, metadata)) => {
+            finish_incomplete_replay(&mut writer_session, &metadata);
+            return status;
+        }
+    };
+    if let Err(error) = file.rewind() {
         diagnostic(&format!(
             "cannot rewind {} for the second pass: {error}",
             read_file.display()
         ));
-        replay_metadata(&mut writer_session, &metadata);
-        let _ = finish_writer(&mut writer_session);
+        finish_incomplete_replay(&mut writer_session, &metadata);
         return 3;
     }
     let input: Box<dyn Read> = Box::new(BufReader::with_capacity(READ_BUFFER_SIZE, file));
@@ -115,8 +115,7 @@ fn drive_two_pass<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path,
         Ok(reader) => reader,
         Err(error) => {
             diagnostic(&error.to_string());
-            replay_metadata(&mut writer_session, &metadata);
-            let _ = finish_writer(&mut writer_session);
+            finish_incomplete_replay(&mut writer_session, &metadata);
             return capture_exit_code(&error);
         }
     };
@@ -129,45 +128,44 @@ fn drive_two_pass<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path,
         writer_session,
         sink,
         FilePass::Replay {
-            accepted: &accepted,
+            accepted: &accepted_frames,
             annotations,
         },
     )
 }
 
-/// Replay metadata into a writer without turning a capture-read failure into
-/// a writer failure.
-fn replay_metadata(session: &mut Option<WriterSession>, metadata: &[CaptureEvent]) {
-    let Some(session) = session else {
-        return;
-    };
-    for event in metadata {
-        if session.observe(event).is_err() {
-            break;
+/// Finalize the partial capture with the metadata recorded during pass one.
+/// The caller reports the original failure.
+fn finish_incomplete_replay(writer: &mut Option<WriterSession>, metadata: &[CaptureEvent]) {
+    if let Some(session) = writer {
+        for event in metadata {
+            if session.observe(event).is_err() {
+                break;
+            }
         }
     }
+    let _ = finish_writer(writer);
 }
 
-/// The two-pass first pass: decode every frame, keep the file frame numbers
-/// the read filter accepts and record no output.
-///
-/// The decode session runs with [`PassMode::First`] so the annotation task
-/// can attach cross-frame state to this pass without changing the driver.
-type FirstPassResult =
-    Result<(Vec<u64>, Vec<CaptureEvent>, AnnotationStore), (i32, Vec<CaptureEvent>)>;
+struct RecordedPass {
+    accepted_frames: Vec<u64>,
+    metadata: Vec<CaptureEvent>,
+    annotations: AnnotationStore,
+}
 
+/// Record cross-frame annotations and the file numbers selected by the read filter.
 fn first_pass(
     options: &CaptureOptions<'_>,
     mut reader: CaptureReader<Box<dyn Read>>,
     buffer_metadata: bool,
-) -> FirstPassResult {
+) -> Result<RecordedPass, (i32, Vec<CaptureEvent>)> {
     let mut session = DecodeSession::with_budgets(
         options.decode_options.clone(),
         options.state_budget,
         options.write.annotation_budget,
         PassMode::First,
     );
-    let mut accepted = Vec::new();
+    let mut accepted_frames = Vec::new();
     let mut metadata = Vec::new();
     let mut noticed_truncation = false;
     loop {
@@ -177,7 +175,9 @@ fn first_pass(
                 // The read filter sees the prospective output position
                 // in the recording pass: the count of accepted frames plus
                 // one, whether or not this frame is accepted.
-                frame.number = u64::try_from(accepted.len()).unwrap_or(u64::MAX) + 1;
+                frame.number = u64::try_from(accepted_frames.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(1);
                 let packet = session.decode_at(&frame, file_number);
                 if session.take_annotation_truncated() && !noticed_truncation {
                     noticed_truncation = true;
@@ -189,7 +189,7 @@ fn first_pass(
                     .as_ref()
                     .is_none_or(|filter| filter.matches(&packet.tree))
                 {
-                    accepted.push(file_number);
+                    accepted_frames.push(file_number);
                     // The recording pass stops after the accepted frame at
                     // or past the -c limit; rejected frames never stop it,
                     // so links are still recorded for a frame that will not
@@ -220,8 +220,11 @@ fn first_pass(
     if session.take_annotation_truncated() && !noticed_truncation {
         diagnostic("annotation budget exhausted; later link fields are omitted");
     }
-    let annotations = session.into_annotations();
-    Ok((accepted, metadata, annotations))
+    Ok(RecordedPass {
+        accepted_frames,
+        metadata,
+        annotations: session.into_annotations(),
+    })
 }
 
 enum FilePass<'a> {
@@ -289,7 +292,7 @@ fn drive_frames<S: PacketSink>(
     // The output pass counts every frame sent to output_frame for -c.
     // The selected count for -a packets also requires a display-filter match.
     let mut dissected_packets = 0_u64;
-    let mut selected_packets = 0_u64;
+    let mut display_matches = 0_u64;
     let mut reset = SessionReset::new(options.write.reset_interval);
     while options
         .packet_count
@@ -384,14 +387,14 @@ fn drive_frames<S: PacketSink>(
             diagnostic("the name tables are full; some learned names were not retained");
         }
         if outcome.matched {
-            selected_packets = selected_packets.saturating_add(1);
+            display_matches = display_matches.saturating_add(1);
         }
         if at_source_limit
             || options
                 .write
                 .autostop
                 .packets
-                .is_some_and(|limit| selected_packets >= limit)
+                .is_some_and(|limit| display_matches >= limit)
             || writer_session
                 .as_ref()
                 .is_some_and(WriterSession::should_stop)

@@ -5,7 +5,7 @@ use crate::state::{AnnotationStore, RenumberMap};
 use crate::tree::{Field, Node, Range, Value};
 
 /// The position immediately before the generated request URI.
-pub(super) fn uri_index(stream: &Field) -> usize {
+pub(super) fn request_uri_index(stream: &Field) -> usize {
     stream
         .children
         .iter()
@@ -15,13 +15,7 @@ pub(super) fn uri_index(stream: &Field) -> usize {
 
 /// Place the response time and its request link before the request URI.
 pub(super) fn insert_request_link(stream: &mut Field, request_in: u32, time_ns: Option<i64>) {
-    let index = uri_index(stream);
-    stream.insert_field(
-        index,
-        &fields::HTTP2_REQUEST_IN,
-        Range::new(0, 0),
-        Value::Uint32(request_in),
-    );
+    let mut index = request_uri_index(stream);
     if let Some(time_ns) = time_ns {
         stream.insert_field(
             index,
@@ -29,7 +23,14 @@ pub(super) fn insert_request_link(stream: &mut Field, request_in: u32, time_ns: 
             Range::new(0, 0),
             Value::RelativeTime(time_ns),
         );
+        index = index.saturating_add(1);
     }
+    stream.insert_field(
+        index,
+        &fields::HTTP2_REQUEST_IN,
+        Range::new(0, 0),
+        Value::Uint32(request_in),
+    );
 }
 
 /// Apply the recorded links to one decoded HTTP/2 frame.
@@ -63,15 +64,16 @@ pub(crate) fn apply_replay_links(
     } else if opens_header_block(stream) {
         // A PUSH_PROMISE records the request on the promised stream
         // (RFC 9113 section 6.6).
-        let response_in = stream_number(stream, &fields::HTTP2_PUSH_PROMISE_PROMISED_STREAM_ID)
-            .map_or(links.response_in, |promised_stream| {
-                annotations
-                    .http2_links(file_number, promised_stream)
-                    .map_or(0, |promised_links| promised_links.response_in)
-            });
+        let response_in =
+            match stream_number(stream, &fields::HTTP2_PUSH_PROMISE_PROMISED_STREAM_ID) {
+                Some(promised_stream_id) => annotations
+                    .http2_links(file_number, promised_stream_id)
+                    .map_or(0, |promised_links| promised_links.response_in),
+                None => links.response_in,
+            };
         if response_in != 0 {
             stream.insert_field(
-                uri_index(stream),
+                request_uri_index(stream),
                 &fields::HTTP2_RESPONSE_IN,
                 Range::new(0, 0),
                 Value::Uint32(renumber.output(response_in)),

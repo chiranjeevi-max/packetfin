@@ -956,7 +956,7 @@ fn decode_headers(
         }
     }
     if let Some(padding) = padding {
-        let index = links::uri_index(stream);
+        let index = links::request_uri_index(stream);
         stream.insert_field(
             index,
             &fields::HTTP2_HEADERS_PADDING,

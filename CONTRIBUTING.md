@@ -72,11 +72,7 @@ fix(dns): reject compression loops
 Signed-off-by: Jane Doe <jane@example.com>
 ```
 
-`tools/lint-commit FILE` checks a message against these rules, and CI runs it on every pull request. To check each commit as you make it, use it as your `commit-msg` hook:
-
-```bash
-ln -s ../../tools/lint-commit .git/hooks/commit-msg
-```
+`tools/lint-commit FILE` checks a message against these rules. CI runs it on every pull request.
 
 ## Sign-off
 

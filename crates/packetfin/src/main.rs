@@ -1,3 +1,4 @@
+mod capture_file;
 mod cli;
 mod color;
 mod detail;
@@ -21,9 +22,9 @@ mod summary;
 mod test_support;
 mod xml;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, ErrorKind, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::exit;
 
@@ -32,9 +33,8 @@ use zeroize::Zeroize;
 use packetfin_core::decode::DecodeOptions;
 use packetfin_core::stats::{StatsOptions, StatsSet};
 use packetfin_core::{
-    AnnotationStore, CaptureError, CaptureEvent, CaptureReader, DecodeSession, ExportedKey,
-    FieldDef, FieldSelection, Filter, FilterError, Frame, KeyLog, Packet, PassMode,
-    ProtocolSelection, RenumberMap, apply_annotations,
+    CaptureError, DecodeSession, ExportedKey, FieldDef, FieldSelection, Filter, FilterError, Frame,
+    KeyLog, Packet, PassMode, ProtocolSelection, RenumberMap, apply_annotations,
 };
 
 use cli::{
@@ -52,9 +52,6 @@ use ps::PsWriter;
 use psml::PsmlWriter;
 use session::WriterSession;
 
-/// Sized so a short capture read is served from the buffer without growing
-/// the per-process footprint beyond a few hundred kilobytes.
-const READ_BUFFER_SIZE: usize = 256 * 1024;
 /// Batches packet lines before each standard-output write.
 const WRITE_BUFFER_SIZE: usize = 64 * 1024;
 
@@ -143,27 +140,6 @@ fn write_stats_message(message: &str) {
     let _ = writeln!(stderr, "packetfin: {message}");
 }
 
-/// Open a capture path or standard input, reporting an unreadable input.
-fn open_input(read_file: &std::path::Path) -> Result<Box<dyn Read>, i32> {
-    if read_file.as_os_str() == OsStr::new("-") {
-        if stdin_is_special() {
-            diagnostic("standard input is a special file; use a pipe or a regular file");
-            return Err(3);
-        }
-        return Ok(Box::new(BufReader::with_capacity(
-            READ_BUFFER_SIZE,
-            io::stdin().lock(),
-        )));
-    }
-    match File::open(read_file) {
-        Ok(file) => Ok(Box::new(BufReader::with_capacity(READ_BUFFER_SIZE, file))),
-        Err(error) => {
-            diagnostic(&format!("cannot open {}: {error}", read_file.display()));
-            Err(3)
-        }
-    }
-}
-
 /// One output mode's part of the read loop.
 ///
 /// The driver owns the capture reader, the decode session and standard
@@ -222,436 +198,16 @@ struct CaptureOptions<'a> {
     stats: &'a StatsOptions,
 }
 
-/// Capture once, feed every frame through one decode session and hand it to
-/// `sink`.
-///
-/// A file or a live capture differs only in where frames come from: decoding,
-/// display filtering, writing, flushing and error mapping use the same
-/// [`output_frame`] path.
+/// Route the capture to its file or live driver. Both use [`output_frame`]
+/// for decoding, display filtering and writing.
 fn drive<S: PacketSink>(options: &CaptureOptions<'_>, sink: S) -> i32 {
     for notice in &options.decode_options.notices {
         diagnostic(notice);
     }
     match options.input {
-        Input::Read(read_file) => drive_read(options, read_file, sink),
+        Input::Read(read_file) => capture_file::drive(options, read_file, sink),
         Input::Live(live) => drive_live(options, live, sink),
     }
-}
-
-/// Read a capture file once and hand every frame to `sink`.
-///
-/// This is the only read/decode loop: output formats differ in their sink,
-/// not in how frames are counted, filtered, flushed or reported on error.
-/// A two-pass run reuses the same loop for its second pass after recording
-/// the read-filter matches.
-fn drive_read<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path, sink: S) -> i32 {
-    // The writer truncates its path, so an output naming the input destroys
-    // the capture. The read buffer may already hold the whole file, which
-    // turned this into a silent overwrite instead of the documented failure.
-    if let Err(status) = reject_same_input_output(options, read_file) {
-        return status;
-    }
-    if options.write.two_pass {
-        if let Err(status) = two_pass_input_status(read_file) {
-            return status;
-        }
-        return drive_two_pass(options, read_file, sink);
-    }
-
-    let input = match open_input(read_file) {
-        Ok(input) => input,
-        Err(status) => return status,
-    };
-    let reader = match CaptureReader::new(input) {
-        Ok(reader) => reader,
-        Err(error) => {
-            diagnostic(&error.to_string());
-            return capture_exit_code(&error);
-        }
-    };
-    let writer_session = match WriterSession::new(options.write) {
-        Ok(session) => session,
-        Err(failure) => {
-            diagnostic(&failure.message);
-            return failure.status;
-        }
-    };
-    drive_frames(options, reader, writer_session, sink)
-}
-
-/// Two-pass reading keeps one open file and rewinds it instead of reopening
-/// the path, so `/dev/stdin` and `/dev/fd/N` do not share a consumed offset
-/// and a rename between passes cannot change the source.
-fn drive_two_pass<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path, sink: S) -> i32 {
-    let file = match File::open(read_file) {
-        Ok(file) => file,
-        Err(error) => {
-            diagnostic(&format!("cannot open {}: {error}", read_file.display()));
-            return 3;
-        }
-    };
-    let pass_one = match file.try_clone() {
-        Ok(file) => file,
-        Err(error) => {
-            diagnostic(&format!("cannot open the input twice: {error}"));
-            return 3;
-        }
-    };
-    let input: Box<dyn Read> = Box::new(BufReader::with_capacity(READ_BUFFER_SIZE, pass_one));
-    let reader = match CaptureReader::new(input) {
-        Ok(reader) => reader,
-        Err(error) => {
-            diagnostic(&error.to_string());
-            return capture_exit_code(&error);
-        }
-    };
-    let mut writer_session = match WriterSession::new(options.write) {
-        Ok(session) => session,
-        Err(failure) => {
-            diagnostic(&failure.message);
-            return failure.status;
-        }
-    };
-
-    let (accepted, metadata, annotations) =
-        match first_pass(options, reader, options.write.file.is_some()) {
-            Ok(result) => result,
-            Err((status, metadata)) => {
-                replay_metadata(&mut writer_session, &metadata);
-                let _ = finish_writer(&mut writer_session);
-                return status;
-            }
-        };
-    let mut file = file;
-    if let Err(error) = file.seek(SeekFrom::Start(0)) {
-        diagnostic(&format!(
-            "cannot rewind {} for the second pass: {error}",
-            read_file.display()
-        ));
-        replay_metadata(&mut writer_session, &metadata);
-        let _ = finish_writer(&mut writer_session);
-        return 3;
-    }
-    let input: Box<dyn Read> = Box::new(BufReader::with_capacity(READ_BUFFER_SIZE, file));
-    let reader = match CaptureReader::new(input) {
-        Ok(reader) => reader,
-        Err(error) => {
-            diagnostic(&error.to_string());
-            replay_metadata(&mut writer_session, &metadata);
-            let _ = finish_writer(&mut writer_session);
-            return capture_exit_code(&error);
-        }
-    };
-    // Pass two re-reads the metadata; the pass-one copy is only needed to
-    // repair an output after an error.
-    drop(metadata);
-    second_pass(
-        options,
-        reader,
-        &accepted,
-        annotations,
-        writer_session,
-        sink,
-    )
-}
-
-/// Replay metadata into a writer without turning a capture-read failure into
-/// a writer failure.
-fn replay_metadata(session: &mut Option<WriterSession>, metadata: &[CaptureEvent]) {
-    let Some(session) = session else {
-        return;
-    };
-    for event in metadata {
-        if session.observe(event).is_err() {
-            break;
-        }
-    }
-}
-
-/// The two-pass first pass: decode every frame, keep the file frame numbers
-/// the read filter accepts and record no output.
-///
-/// The decode session runs with [`PassMode::First`] so the annotation task
-/// can attach cross-frame state to this pass without changing the driver.
-type FirstPassResult =
-    Result<(Vec<u64>, Vec<CaptureEvent>, AnnotationStore), (i32, Vec<CaptureEvent>)>;
-
-fn first_pass(
-    options: &CaptureOptions<'_>,
-    mut reader: CaptureReader<Box<dyn Read>>,
-    buffer_metadata: bool,
-) -> FirstPassResult {
-    let mut session = DecodeSession::with_budgets(
-        options.decode_options.clone(),
-        options.state_budget,
-        options.write.annotation_budget,
-        PassMode::First,
-    );
-    let mut accepted = Vec::new();
-    let mut metadata = Vec::new();
-    let mut noticed_truncation = false;
-    loop {
-        match reader.next_event() {
-            Ok(Some(CaptureEvent::Frame(mut frame))) => {
-                let file_number = frame.number;
-                // The read filter sees the prospective output position
-                // in the recording pass: the count of accepted frames plus
-                // one, whether or not this frame is accepted.
-                frame.number = u64::try_from(accepted.len()).unwrap_or(u64::MAX) + 1;
-                let packet = session.decode_at(&frame, file_number);
-                if session.take_annotation_truncated() && !noticed_truncation {
-                    noticed_truncation = true;
-                    diagnostic("annotation budget exhausted; later link fields are omitted");
-                }
-                if options
-                    .write
-                    .read_filter
-                    .as_ref()
-                    .is_none_or(|filter| filter.matches(&packet.tree))
-                {
-                    accepted.push(file_number);
-                    // The recording pass stops after the accepted frame at
-                    // or past the -c limit; rejected frames never stop it,
-                    // so links are still recorded for a frame that will not
-                    // be displayed.
-                    if options
-                        .packet_count
-                        .is_some_and(|limit| file_number >= limit)
-                    {
-                        break;
-                    }
-                }
-            }
-            Ok(Some(event)) => {
-                // Metadata is replayed only to repair a capture output; a run
-                // without `-w` must not retain 16 MB name-resolution blocks.
-                if buffer_metadata {
-                    metadata.push(event);
-                }
-            }
-            Ok(None) => break,
-            Err(error) => {
-                diagnostic(&error.to_string());
-                return Err((capture_exit_code(&error), metadata));
-            }
-        }
-    }
-    session.finish_pass();
-    if session.take_annotation_truncated() && !noticed_truncation {
-        diagnostic("annotation budget exhausted; later link fields are omitted");
-    }
-    let annotations = session.into_annotations();
-    Ok((accepted, metadata, annotations))
-}
-
-/// Report why a two-pass run cannot read its input.
-///
-/// Both passes need random access. A pipe/FIFO, a character or block device,
-/// a socket and a directory are rejected with status 3; a regular file
-/// redirected into standard input still works through the single-handle
-/// rewind in [`drive_two_pass`].
-fn two_pass_input_status(read_file: &Path) -> Result<(), i32> {
-    if read_file == Path::new("-") {
-        let message = if stdin_is_fifo() {
-            "the standard input is a pipe or FIFO; two-pass mode cannot read it"
-        } else {
-            "the standard input cannot be opened for random access"
-        };
-        diagnostic(message);
-        return Err(3);
-    }
-    let metadata = match std::fs::metadata(read_file) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            diagnostic(&format!("cannot open {}: {error}", read_file.display()));
-            return Err(3);
-        }
-    };
-    if metadata.is_file() {
-        return Ok(());
-    }
-    let message = if metadata_is_fifo(&metadata) {
-        format!(
-            "the file \"{}\" is a pipe or FIFO; two-pass mode cannot read it",
-            read_file.display()
-        )
-    } else {
-        format!(
-            "the file \"{}\" is a special file, socket or other non-regular file; two-pass mode cannot read it",
-            read_file.display()
-        )
-    };
-    diagnostic(&message);
-    Err(3)
-}
-
-/// Refuse a run whose output names the input file.
-///
-/// The writer truncates its path before the first frame is read, and the read
-/// buffer can already hold the whole capture, so an in-place rewrite silently
-/// replaces the input instead of failing.
-fn reject_same_input_output(options: &CaptureOptions<'_>, read_file: &Path) -> Result<(), i32> {
-    let Some(output) = options.write.file.as_deref() else {
-        return Ok(());
-    };
-    if output == Path::new("-") || !same_file(read_file, output) {
-        return Ok(());
-    }
-    diagnostic(
-        "the input and output name the same file; refusing to overwrite the capture it is reading",
-    );
-    Err(1)
-}
-
-/// Whether the input and output resolve to the same file.
-///
-/// `-` reads standard input, and `metadata` would look for a file literally
-/// named `-`. Linux exposes the descriptor's true identity through
-/// `/dev/stdin`, so the full device-and-inode comparison works there. On other
-/// Unix systems that path is a devfs symlink whose device number differs from
-/// the file's while the inode survives, so the inode alone is compared. That
-/// still catches a shell redirect from a regular file, which is the only way
-/// `-` can name a file the writer might truncate, and a false positive only
-/// refuses a run instead of destroying a capture.
-#[cfg(unix)]
-fn same_file(input: &Path, output: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    let stdin = input.as_os_str() == OsStr::new("-");
-    let input_metadata = std::fs::metadata(if stdin {
-        Path::new("/dev/stdin")
-    } else {
-        input
-    });
-    match (input_metadata, std::fs::metadata(output)) {
-        (Ok(input), Ok(output)) if stdin && !cfg!(target_os = "linux") => {
-            input.ino() == output.ino()
-        }
-        (Ok(input), Ok(output)) => input.dev() == output.dev() && input.ino() == output.ino(),
-        _ => false,
-    }
-}
-
-/// Whether the input and output resolve to the same file.
-///
-/// Standard input is a handle rather than a path, so the comparison goes
-/// through the handle instead of the name `-`. A pipe carries no file identity
-/// and never conflicts with the output. Any other identity failure is treated
-/// as a conflict: refusing a run the user meant to allow costs a command, while
-/// allowing one that names the same file destroys the capture.
-#[cfg(windows)]
-fn same_file(input: &Path, output: &Path) -> bool {
-    use winapi_util::file;
-
-    let stdin = input.as_os_str() == OsStr::new("-");
-    if !stdin {
-        let Ok(input) = std::fs::File::open(input) else {
-            return false;
-        };
-        return identifies_same(&input, output);
-    }
-    // A pipe cannot name a file the writer would truncate.
-    let stdin = std::io::stdin();
-    match file::typ(&stdin) {
-        Ok(kind) if kind.is_pipe() => false,
-        Ok(_) => identifies_same(&stdin, output),
-        Err(_) => true,
-    }
-}
-
-/// Whether `handle` and the file named by `output` are the same file.
-///
-/// An output that does not exist yet cannot be the file being read, and this
-/// is the normal case: the writer creates it. Any other reason the output
-/// cannot be inspected, such as a permissions error, leaves its identity
-/// unknown, and that is treated as the same file: the only alternative is to
-/// let the writer truncate what may be the input.
-#[cfg(windows)]
-fn identifies_same(handle: &impl winapi_util::AsHandleRef, output: &Path) -> bool {
-    use winapi_util::file;
-
-    match output_state(
-        std::fs::metadata(output)
-            .map(|_| ())
-            .map_err(|error| error.kind()),
-    ) {
-        OutputState::Distinct => return false,
-        OutputState::Unknown => return true,
-        OutputState::Exists => {}
-    }
-    let Ok(output) = std::fs::OpenOptions::new().read(true).open(output) else {
-        return true;
-    };
-    match (file::information(handle), file::information(&output)) {
-        (Ok(input), Ok(output)) => same_identity(&input, &output),
-        _ => true,
-    }
-}
-
-/// What an output path's existence means for the identity check.
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutputState {
-    /// The path does not exist, so it cannot be the input.
-    Distinct,
-    /// The path exists but could not be inspected, so its identity is unknown.
-    Unknown,
-    /// The path exists and can be inspected.
-    Exists,
-}
-
-/// Classify the result of looking up the output path.
-///
-/// Only `NotFound` proves the output is a new file. Any other error, such as a
-/// permissions failure, leaves the identity unknown, and an unknown identity
-/// must not be treated as a different file.
-#[cfg(windows)]
-fn output_state(status: Result<(), std::io::ErrorKind>) -> OutputState {
-    match status {
-        Ok(()) => OutputState::Exists,
-        Err(std::io::ErrorKind::NotFound) => OutputState::Distinct,
-        Err(_) => OutputState::Unknown,
-    }
-}
-
-/// Whether two Windows identities describe the same file.
-///
-/// The volume serial number and file index together identify a file within a
-/// volume, which is the same pair the Unix side gets from the device and inode.
-/// The size is deliberately not compared: it changes while a file is written,
-/// so a capture that grew between the two queries would look like a different
-/// file and the writer would truncate it. A filesystem that reuses indices
-/// (ReFS uses 128-bit identifiers this 64-bit pair truncates) can therefore
-/// match two distinct files, which refuses a run rather than losing a capture.
-#[cfg(windows)]
-fn same_identity(
-    input: &winapi_util::file::Information,
-    output: &winapi_util::file::Information,
-) -> bool {
-    input.volume_serial_number() == output.volume_serial_number()
-        && input.file_index() == output.file_index()
-}
-
-#[cfg(unix)]
-fn metadata_is_fifo(metadata: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::FileTypeExt;
-
-    metadata.file_type().is_fifo()
-}
-
-#[cfg(not(unix))]
-fn metadata_is_fifo(_: &std::fs::Metadata) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn stdin_is_fifo() -> bool {
-    std::fs::metadata("/dev/stdin").is_ok_and(|metadata| metadata_is_fifo(&metadata))
-}
-
-#[cfg(not(unix))]
-fn stdin_is_fifo() -> bool {
-    false
 }
 
 /// `-M`: reset the decode session every N frames and restart display
@@ -701,415 +257,42 @@ impl SessionReset {
 /// Close a partial output document after a capture error.
 ///
 /// `-T pdml`, `-T psml` and `-T ps` write an envelope around the packets, so a
-/// run that stops on a capture error must abort the sink (which finishes the
-/// envelope), render statistics and finish the capture writer, exactly as a
-/// normal run's tail does.  A statistics write failure wins over the capture
-/// error because the output stream is already broken.
+/// run that stops on a capture error must close the envelope before rendering
+/// any accumulated statistics. A statistics write failure wins over the
+/// capture error because the output stream is already broken.
 fn close_partial_output<S: PacketSink>(
     sink: &mut S,
     writer: &mut impl Write,
-    statistics: &mut StatsSet,
+    statistics: Option<&mut StatsSet<'_>>,
     stats_options: &StatsOptions,
     writer_session: &mut Option<WriterSession>,
 ) -> Option<i32> {
     sink.abort(writer);
     let _ = writer.flush();
-    let status = render_statistics(statistics, stats_options, writer);
+    let status =
+        statistics.and_then(|statistics| render_statistics(statistics, stats_options, writer));
     let _ = finish_writer(writer_session);
     status
 }
 
-/// Run one pass over the frames, writing selected packets through `sink`.
-fn drive_frames<S: PacketSink>(
-    options: &CaptureOptions<'_>,
-    mut reader: CaptureReader<Box<dyn Read>>,
-    mut writer_session: Option<WriterSession>,
-    mut sink: S,
-) -> i32 {
-    let mut session = DecodeSession::with_pass(
-        options.decode_options.clone(),
-        options.state_budget,
-        PassMode::One,
-    );
-    attach_object_export(&mut session, options.exports);
-    let mut tls_keys = attach_tls_session(&mut session, options.tls);
-    let mut statistics = StatsSet::new(options.stats);
-    statistics.set_http_desegment(options.decode_options.preferences.tcp_desegment_tcp_streams);
-    let mut writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, io::stdout().lock());
-    if let Err(error) = sink.start(&mut writer) {
-        if let Err(write_status) = finish_writer(&mut writer_session) {
-            return write_status;
-        }
-        return output_failure(&error);
+/// Finish capture output before closing the packet document and printing statistics.
+fn finish_output<S: PacketSink>(
+    sink: &mut S,
+    writer: &mut impl Write,
+    statistics: &mut StatsSet<'_>,
+    stats_options: &StatsOptions,
+    writer_session: &mut Option<WriterSession>,
+) -> Result<(), i32> {
+    finish_writer(writer_session)?;
+    sink.finish(writer)
+        .map_err(|error| output_failure(&error))?;
+    if let Some(status) = render_statistics(statistics, stats_options, writer) {
+        return Err(status);
     }
-
-    // `-c` counts packets read, not packets that pass a display
-    // filter; `-a packets` counts the packets that are selected instead.
-    let mut read_packets = 0_u64;
-    let mut selected_packets = 0_u64;
-    let mut reset = SessionReset::new(options.write.reset_interval);
-    loop {
-        if options
-            .packet_count
-            .is_some_and(|limit| read_packets >= limit)
-        {
-            break;
-        }
-        let event = match reader.next_event() {
-            Ok(Some(event)) => event,
-            Ok(None) => break,
-            Err(error) => {
-                // Frames read before the error are already buffered; emit what
-                // can be written before reporting why the capture stopped.
-                if let Some(status) = close_partial_output(
-                    &mut sink,
-                    &mut writer,
-                    &mut statistics,
-                    options.stats,
-                    &mut writer_session,
-                ) {
-                    return status;
-                }
-                diagnostic(&error.to_string());
-                return capture_exit_code(&error);
-            }
-        };
-        let names = reader.take_name_records();
-        if !names.is_empty() {
-            session.add_capture_names(names);
-        }
-        let mut frame = match event {
-            CaptureEvent::Frame(frame) => frame,
-            metadata => {
-                if let Some(session) = &mut writer_session
-                    && let Err(failure) = session.observe(&metadata)
-                {
-                    diagnostic(&failure.message);
-                    return failure.status;
-                }
-                continue;
-            }
-        };
-
-        read_packets = read_packets.saturating_add(1);
-        let file_number = frame.number;
-        if let Some(number) = reset.advance(read_packets, &mut session, &mut sink) {
-            frame.number = number;
-        }
-        let outcome = match output_frame(
-            &frame,
-            &mut session,
-            &mut statistics,
-            options,
-            &mut writer_session,
-            &mut sink,
-            &mut writer,
-            file_number,
-            None,
-        ) {
-            Ok(outcome) => outcome,
-            Err(FrameError::Writer(status)) => {
-                drop(writer_session.take());
-                return status;
-            }
-            Err(FrameError::Output(status)) => {
-                if let Err(write_status) = finish_writer(&mut writer_session) {
-                    return write_status;
-                }
-                return status;
-            }
-        };
-        let keys = session.take_export_keys();
-        if let Some(file) = tls_keys.as_mut() {
-            write_exported_keys(file, keys);
-        }
-        if session.take_name_drop() {
-            diagnostic("the name tables are full; some learned names were not retained");
-        }
-        if outcome.matched {
-            selected_packets = selected_packets.saturating_add(1);
-        }
-
-        if options
-            .write
-            .autostop
-            .packets
-            .is_some_and(|limit| selected_packets >= limit)
-        {
-            break;
-        }
-        // Read-mode `-a filesize` compares the decompressed source offset of
-        // the frame that was just processed, even when `-Y` hid it.
-        if options
-            .write
-            .autostop
-            .filesize
-            .is_some_and(|limit| frame.source_offset >= limit)
-        {
-            break;
-        }
-        if writer_session
-            .as_ref()
-            .is_some_and(WriterSession::should_stop)
-        {
-            break;
-        }
-    }
-
-    if let Err(failure) = finish_writer(&mut writer_session) {
-        return failure;
-    }
-    if let Err(error) = sink.finish(&mut writer) {
-        return output_failure(&error);
-    }
-    if let Some(status) = render_statistics(&mut statistics, options.stats, &mut writer) {
-        return status;
-    }
-    // A write failure from the final buffered flush is ignored when
-    // no packet flush exposed it earlier; `-l` makes each packet flush
-    // observable and still exits 16 through `output_failure`.
+    // The final buffered flush is best-effort. With -l, a packet flush
+    // reports a failure at the packet.
     let _ = writer.flush();
-    0
-}
-
-/// Second pass of a two-pass run: re-read the file, renumber selected frames
-/// from one and pass them to the same sink as a normal run.
-fn second_pass<S: PacketSink>(
-    options: &CaptureOptions<'_>,
-    mut reader: CaptureReader<Box<dyn Read>>,
-    accepted: &[u64],
-    annotations: AnnotationStore,
-    mut writer_session: Option<WriterSession>,
-    mut sink: S,
-) -> i32 {
-    // With no read-filter match the output capture still holds the source
-    // metadata but no packet blocks. Passing the metadata events through
-    // keeps the pcap link type and the pcapng section and interface
-    // description.
-    if accepted.is_empty() {
-        let mut statistics = StatsSet::new(options.stats);
-        statistics.set_http_desegment(options.decode_options.preferences.tcp_desegment_tcp_streams);
-        let mut writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, io::stdout().lock());
-        if let Err(error) = sink.start(&mut writer) {
-            if let Err(write_status) = finish_writer(&mut writer_session) {
-                return write_status;
-            }
-            return output_failure(&error);
-        }
-        loop {
-            match reader.next_event() {
-                Ok(Some(CaptureEvent::Frame(_))) => {}
-                Ok(Some(metadata)) => {
-                    if let Some(session) = &mut writer_session
-                        && let Err(failure) = session.observe(&metadata)
-                    {
-                        diagnostic(&failure.message);
-                        return failure.status;
-                    }
-                }
-                Ok(None) => break,
-                Err(error) => {
-                    sink.abort(&mut writer);
-                    let _ = writer.flush();
-                    let _ = finish_writer(&mut writer_session);
-                    diagnostic(&error.to_string());
-                    return capture_exit_code(&error);
-                }
-            }
-        }
-        if let Err(failure) = finish_writer(&mut writer_session) {
-            return failure;
-        }
-        if let Err(error) = sink.finish(&mut writer) {
-            return output_failure(&error);
-        }
-        if let Some(status) = render_statistics(&mut statistics, options.stats, &mut writer) {
-            return status;
-        }
-        let _ = writer.flush();
-        return 0;
-    }
-
-    let mut session = DecodeSession::with_annotations(
-        options.decode_options.clone(),
-        options.state_budget,
-        annotations,
-        PassMode::Second,
-    );
-    attach_object_export(&mut session, options.exports);
-    let mut tls_keys = attach_tls_session(&mut session, options.tls);
-    let mut statistics = StatsSet::new(options.stats);
-    statistics.set_http_desegment(options.decode_options.preferences.tcp_desegment_tcp_streams);
-    let renumber = RenumberMap::new(accepted.iter().copied());
-    let mut writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, io::stdout().lock());
-    if let Err(error) = sink.start(&mut writer) {
-        if let Err(write_status) = finish_writer(&mut writer_session) {
-            return write_status;
-        }
-        return output_failure(&error);
-    }
-
-    let mut next = 0_usize;
-    let mut output_number = 0_u64;
-    let mut accepted_count = 0_u64;
-    // `-a packets` counts the frames the output actually keeps, so the second
-    // pass has to track `-Y` matches itself; `drive_frames` does the same.
-    let mut selected_packets = 0_u64;
-    loop {
-        if next >= accepted.len() {
-            break;
-        }
-        let event = match reader.next_event() {
-            Ok(Some(event)) => event,
-            Ok(None) => break,
-            Err(error) => {
-                if let Some(status) = close_partial_output(
-                    &mut sink,
-                    &mut writer,
-                    &mut statistics,
-                    options.stats,
-                    &mut writer_session,
-                ) {
-                    return status;
-                }
-                diagnostic(&error.to_string());
-                return capture_exit_code(&error);
-            }
-        };
-        let names = reader.take_name_records();
-        if !names.is_empty() {
-            session.add_capture_names(names);
-        }
-        let original = match event {
-            CaptureEvent::Frame(frame) => frame,
-            metadata => {
-                if let Some(session) = &mut writer_session
-                    && let Err(failure) = session.observe(&metadata)
-                {
-                    diagnostic(&failure.message);
-                    return failure.status;
-                }
-                continue;
-            }
-        };
-
-        let Some(expected) = accepted.get(next).copied() else {
-            break;
-        };
-        if original.number != expected {
-            // Keep decoding frames the read filter did not select:
-            // stream reassembly and request/response state must see them so
-            // an accepted frame split across skipped segments still decodes.
-            let file_number = original.number;
-            let mut skipped = original;
-            // The read filter sees the prospective output position; skipped
-            // frames keep that number for state but are never displayed.
-            skipped.number = accepted_count.saturating_add(1);
-            let _ = session.decode_observation(&skipped, file_number);
-            sink.observe_skipped(&skipped);
-            // Always emit the first read-filter match, even when the
-            // size limit was crossed by an earlier skipped frame. Once one
-            // frame has been emitted, a skipped oversized frame stops the
-            // pass as usual.
-            if accepted_count > 0
-                && options
-                    .write
-                    .autostop
-                    .filesize
-                    .is_some_and(|limit| skipped.source_offset >= limit)
-            {
-                break;
-            }
-            continue;
-        }
-        next += 1;
-        accepted_count = accepted_count.saturating_add(1);
-        output_number = output_number.saturating_add(1);
-        let mut frame = original;
-        let file_number = frame.number;
-        // A read-filter match is renumbered from one in pass two, so
-        // `frame.number` and a `-Y frame.number==N` expression both see the
-        // output position. First-pass annotations use the same map.
-        frame.number = output_number;
-        let outcome = match output_frame(
-            &frame,
-            &mut session,
-            &mut statistics,
-            options,
-            &mut writer_session,
-            &mut sink,
-            &mut writer,
-            file_number,
-            Some(&renumber),
-        ) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return match error {
-                    FrameError::Writer(status) => {
-                        drop(writer_session.take());
-                        status
-                    }
-                    FrameError::Output(status) => {
-                        if let Err(write_status) = finish_writer(&mut writer_session) {
-                            write_status
-                        } else {
-                            status
-                        }
-                    }
-                };
-            }
-        };
-        if outcome.matched {
-            selected_packets = selected_packets.saturating_add(1);
-        }
-        let keys = session.take_export_keys();
-        if let Some(file) = tls_keys.as_mut() {
-            write_exported_keys(file, keys);
-        }
-        if session.take_name_drop() {
-            diagnostic("the name tables are full; some learned names were not retained");
-        }
-        if options
-            .packet_count
-            .is_some_and(|limit| accepted_count >= limit)
-        {
-            break;
-        }
-        if options
-            .write
-            .autostop
-            .packets
-            .is_some_and(|limit| selected_packets >= limit)
-        {
-            break;
-        }
-        if options
-            .write
-            .autostop
-            .filesize
-            .is_some_and(|limit| frame.source_offset >= limit)
-        {
-            break;
-        }
-        if writer_session
-            .as_ref()
-            .is_some_and(WriterSession::should_stop)
-        {
-            break;
-        }
-    }
-
-    if let Err(failure) = finish_writer(&mut writer_session) {
-        return failure;
-    }
-    if let Err(error) = sink.finish(&mut writer) {
-        return output_failure(&error);
-    }
-    if let Some(status) = render_statistics(&mut statistics, options.stats, &mut writer) {
-        return status;
-    }
-    let _ = writer.flush();
-    0
+    Ok(())
 }
 
 /// Decode one frame, apply the display filter, write and display it.
@@ -1218,6 +401,18 @@ enum FrameError {
     Output(i32),
 }
 
+impl FrameError {
+    fn close_writer(self, writer_session: &mut Option<WriterSession>) -> i32 {
+        match self {
+            Self::Writer(status) => {
+                drop(writer_session.take());
+                status
+            }
+            Self::Output(status) => finish_writer(writer_session).err().unwrap_or(status),
+        }
+    }
+}
+
 /// Whether a frame matched the display filter.
 struct FrameOutcome {
     matched: bool,
@@ -1317,7 +512,7 @@ fn drive_live<S: PacketSink>(
                 if let Some(status) = close_partial_output(
                     &mut sink,
                     &mut writer,
-                    &mut statistics,
+                    Some(&mut statistics),
                     options.stats,
                     &mut writer_session,
                 ) {
@@ -1348,16 +543,7 @@ fn drive_live<S: PacketSink>(
                     selected = selected.saturating_add(1);
                 }
             }
-            Err(FrameError::Writer(status)) => {
-                drop(writer_session.take());
-                return status;
-            }
-            Err(FrameError::Output(status)) => {
-                if let Err(write_status) = finish_writer(&mut writer_session) {
-                    return write_status;
-                }
-                return status;
-            }
+            Err(error) => return error.close_writer(&mut writer_session),
         }
         let keys = session.take_export_keys();
         if let Some(file) = tls_keys.as_mut() {
@@ -1372,16 +558,15 @@ fn drive_live<S: PacketSink>(
         }
     }
 
-    if let Err(status) = finish_writer(&mut writer_session) {
+    if let Err(status) = finish_output(
+        &mut sink,
+        &mut writer,
+        &mut statistics,
+        options.stats,
+        &mut writer_session,
+    ) {
         return status;
     }
-    if let Err(error) = sink.finish(&mut writer) {
-        return output_failure(&error);
-    }
-    if let Some(status) = render_statistics(&mut statistics, options.stats, &mut writer) {
-        return status;
-    }
-    let _ = writer.flush();
 
     if !live_options.suppress_messages {
         let stats = match live.stats() {
@@ -2190,26 +1375,6 @@ fn report_filter_error(filter: &str, error: &FilterError) {
     }
 }
 
-/// Whether standard input is a character device, block device or socket.
-///
-/// Packetfin refuses `-r -` for those; Rust's standard library has no safe
-/// `fstat`, so the platform's standard-input link is inspected instead. If
-/// that link is unavailable the read proceeds as before.
-#[cfg(unix)]
-fn stdin_is_special() -> bool {
-    use std::os::unix::fs::FileTypeExt;
-
-    std::fs::metadata("/dev/stdin").is_ok_and(|metadata| {
-        let kind = metadata.file_type();
-        kind.is_char_device() || kind.is_block_device() || kind.is_socket()
-    })
-}
-
-#[cfg(not(unix))]
-fn stdin_is_special() -> bool {
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2267,26 +1432,5 @@ mod tests {
             assert_eq!(reset.advance(read, &mut session, &mut sink), None);
         }
         assert_eq!(sink.resets, 0);
-    }
-
-    /// Only a missing path proves the output is a new file. A path that exists
-    /// but cannot be inspected leaves the identity unknown, and treating that
-    /// as a different file would let the writer truncate the input.
-    #[cfg(windows)]
-    #[test]
-    fn only_a_missing_output_counts_as_distinct() {
-        use super::{OutputState, output_state};
-        use std::io::ErrorKind;
-
-        assert_eq!(output_state(Ok(())), OutputState::Exists);
-        assert_eq!(
-            output_state(Err(ErrorKind::NotFound)),
-            OutputState::Distinct
-        );
-        assert_eq!(
-            output_state(Err(ErrorKind::PermissionDenied)),
-            OutputState::Unknown
-        );
-        assert_eq!(output_state(Err(ErrorKind::Other)), OutputState::Unknown);
     }
 }

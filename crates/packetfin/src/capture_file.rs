@@ -57,9 +57,9 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
     drive_frames(options, reader, writer_session, sink, FilePass::Single)
 }
 
-/// Two-pass reading keeps one open file and rewinds it instead of reopening
-/// the path, so `/dev/stdin` and `/dev/fd/N` do not share a consumed offset
-/// and a rename between passes cannot change the source.
+/// Rewind the open file for replay so both passes read the same file.
+/// Reopening a descriptor path such as `/dev/stdin` can reuse the offset
+/// left by pass one, and reopening by name can pick up a replacement file.
 fn drive_two_pass<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path, sink: S) -> i32 {
     let mut file = match File::open(read_file) {
         Ok(file) => file,
@@ -438,12 +438,11 @@ fn open_input(read_file: &std::path::Path) -> Result<Box<dyn Read>, i32> {
     }
 }
 
-/// Report why a two-pass run cannot read its input.
+/// Check that the two-pass input names a regular file.
 ///
-/// Both passes need random access. A pipe/FIFO, a character or block device,
-/// a socket and a directory are rejected with status 3; a regular file
-/// redirected into standard input still works through the single-handle
-/// rewind in [`drive_two_pass`].
+/// This check returns status 3 for `-r -`, even when a regular file is
+/// redirected to stdin. Named paths such as `/dev/stdin` and `/dev/fd/0`
+/// pass the check when they resolve to a regular file.
 fn two_pass_input_status(read_file: &Path) -> Result<(), i32> {
     if read_file == Path::new("-") {
         let message = if stdin_is_fifo() {

@@ -10,6 +10,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
+use packetfin_core::{CaptureEvent, CaptureReader};
 use packetfin_testkit::fixtures::{self, GoldenCase};
 use packetfin_testkit::golden;
 use packetfin_testkit::{ByteOrder, Timestamp, TimestampResolution, pcap, pcapng};
@@ -1172,6 +1173,58 @@ fn two_pass_preserves_metadata_seen_before_a_pass_one_error() {
         Some([1_u8, 0, 0, 0].as_slice()),
         "pcap link type was not copied"
     );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn two_pass_with_no_matches_writes_metadata_without_exports() {
+    let directory = scratch("metadata-only");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let output = directory.join("out.pcapng");
+    let keys = directory.join("keys.log");
+    let objects = directory.join("objects");
+    let run = invoke(&[
+        "-n",
+        "-2",
+        "-R",
+        "frame.number == 0",
+        "-r",
+        &fixture("rewrite-sections.pcapng"),
+        "-T",
+        "pdml",
+        "-z",
+        "io,phs",
+        "-w",
+        must_some(output.to_str(), "utf-8 capture path"),
+        "--export-tls-session-keys",
+        must_some(keys.to_str(), "utf-8 key path"),
+        "--export-objects",
+        &format!("http,{}", objects.display()),
+    ]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let (pdml, statistics) = must_some(stdout.split_once("</pdml>"), "PDML trailer");
+    assert!(!pdml.contains("<packet>"));
+    assert!(statistics.contains("Protocol Hierarchy Statistics"));
+    assert!(!keys.exists());
+    assert!(!objects.exists());
+
+    let written = must(fs::read(&output), "read pcapng");
+    let mut reader = must(CaptureReader::new(written.as_slice()), "open pcapng");
+    assert!(matches!(
+        must(reader.next_event(), "read section"),
+        Some(CaptureEvent::Section(_))
+    ));
+    assert!(matches!(
+        must(reader.next_event(), "read interface"),
+        Some(CaptureEvent::Interface(interface)) if interface.name() == Some("eth0")
+    ));
+    assert!(must(reader.next_frame(), "read frames").is_none());
     let _ = fs::remove_dir_all(&directory);
 }
 

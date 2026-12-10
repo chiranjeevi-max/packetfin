@@ -2,20 +2,16 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek};
+use std::io::{self, BufReader, Read, Seek};
 use std::path::Path;
 
-use packetfin_core::stats::StatsSet;
 use packetfin_core::{
     AnnotationStore, CaptureEvent, CaptureReader, DecodeSession, PassMode, RenumberMap,
 };
 
+use crate::capture_output::{CaptureOutput, PacketSink, finish_writer};
 use crate::session::WriterSession;
-use crate::{
-    CaptureOptions, PacketSink, SessionReset, WRITE_BUFFER_SIZE, attach_object_export,
-    attach_tls_session, capture_exit_code, close_partial_output, diagnostic, finish_output,
-    finish_writer, output_failure, output_frame, write_exported_keys,
-};
+use crate::{CaptureOptions, capture_exit_code, diagnostic};
 
 /// Sized so a short capture read is served from the buffer without growing
 /// the per-process footprint beyond a few hundred kilobytes.
@@ -203,6 +199,8 @@ fn first_pass(
                 }
             }
             Ok(Some(event)) => {
+                // The output pass reads its own name-resolution records.
+                drop(reader.take_name_records());
                 // Metadata is replayed only to repair a capture output; a run
                 // without `-w` must not retain 16 MB name-resolution blocks.
                 if buffer_metadata {
@@ -244,11 +242,11 @@ struct ReplayFrames<'a> {
 fn drive_frames<S: PacketSink>(
     options: &CaptureOptions<'_>,
     mut reader: CaptureReader<Box<dyn Read>>,
-    mut writer_session: Option<WriterSession>,
-    mut sink: S,
+    writer_session: Option<WriterSession>,
+    sink: S,
     pass: FilePass<'_>,
 ) -> i32 {
-    let (mut session, mut replay) = match pass {
+    let (session, mut replay) = match pass {
         FilePass::Single => (
             Some(DecodeSession::with_pass(
                 options.decode_options.clone(),
@@ -276,24 +274,15 @@ fn drive_frames<S: PacketSink>(
             }),
         ),
     };
-    let mut tls_keys = session.as_mut().and_then(|session| {
-        attach_object_export(session, options.exports);
-        attach_tls_session(session, options.tls)
-    });
-    let mut statistics = StatsSet::new(options.stats);
-    statistics.set_http_desegment(options.decode_options.preferences.tcp_desegment_tcp_streams);
-    let mut writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, io::stdout().lock());
-    if let Err(error) = sink.start(&mut writer) {
-        return finish_writer(&mut writer_session)
-            .err()
-            .unwrap_or_else(|| output_failure(&error));
-    }
+    let mut output = match CaptureOutput::start(options, session, writer_session, sink) {
+        Ok(output) => output,
+        Err(status) => return status,
+    };
 
-    // The output pass counts every frame sent to output_frame for -c.
+    // The output pass counts every dissected frame for -c.
     // The selected count for -a packets also requires a display-filter match.
     let mut dissected_packets = 0_u64;
     let mut display_matches = 0_u64;
-    let mut reset = SessionReset::new(options.write.reset_interval);
     while options
         .packet_count
         .is_none_or(|limit| dissected_packets < limit)
@@ -302,38 +291,20 @@ fn drive_frames<S: PacketSink>(
             Ok(Some(event)) => event,
             Ok(None) => break,
             Err(error) => {
-                if let Some(status) = close_partial_output(
-                    &mut sink,
-                    &mut writer,
-                    session.is_some().then_some(&mut statistics),
-                    options.stats,
-                    &mut writer_session,
-                ) {
+                if let Some(status) = output.abort() {
                     return status;
                 }
                 diagnostic(&error.to_string());
                 return capture_exit_code(&error);
             }
         };
-        if let Some(session) = &mut session {
-            let names = reader.take_name_records();
-            if !names.is_empty() {
-                session.add_capture_names(names);
-            }
-        }
-        let CaptureEvent::Frame(mut frame) = event else {
-            if let Some(session) = &mut writer_session
-                && let Err(failure) = session.observe(&event)
-            {
-                diagnostic(&failure.message);
-                return failure.status;
+        output.add_capture_names(reader.take_name_records());
+        let CaptureEvent::Frame(frame) = event else {
+            if let Err(status) = output.observe_metadata(&event) {
+                return status;
             }
             continue;
         };
-        let Some(session) = &mut session else {
-            continue;
-        };
-        let file_number = frame.number;
         let at_source_limit = options
             .write
             .autostop
@@ -344,11 +315,9 @@ fn drive_frames<S: PacketSink>(
             let Some((&expected_file_number, remaining)) = replay.remaining.split_first() else {
                 break;
             };
-            frame.number = next_number;
-            if file_number != expected_file_number {
+            if frame.number != expected_file_number {
                 // Skipped frames still supply bytes and state for reassembly.
-                let _ = session.decode_observation(&frame, file_number);
-                sink.observe_skipped(&frame);
+                output.observe_skipped(frame, next_number);
                 // The first read-filter match is processed even when an
                 // earlier, skipped frame crosses the source size limit.
                 if dissected_packets > 0 && at_source_limit {
@@ -359,34 +328,15 @@ fn drive_frames<S: PacketSink>(
             replay.remaining = remaining;
             Some(&replay.renumber)
         } else {
-            if let Some(number) = reset.advance(next_number, session, &mut sink) {
-                frame.number = number;
-            }
             None
         };
-        dissected_packets = next_number;
-        let outcome = match output_frame(
-            &frame,
-            session,
-            &mut statistics,
-            options,
-            &mut writer_session,
-            &mut sink,
-            &mut writer,
-            file_number,
-            renumber,
-        ) {
-            Ok(outcome) => outcome,
-            Err(error) => return error.close_writer(&mut writer_session),
+        let matched = match output.process_frame(frame, next_number, renumber) {
+            Ok(Some(matched)) => matched,
+            Ok(None) => continue,
+            Err(status) => return status,
         };
-        let keys = session.take_export_keys();
-        if let Some(file) = tls_keys.as_mut() {
-            write_exported_keys(file, keys);
-        }
-        if session.take_name_drop() {
-            diagnostic("the name tables are full; some learned names were not retained");
-        }
-        if outcome.matched {
+        dissected_packets = next_number;
+        if matched {
             display_matches = display_matches.saturating_add(1);
         }
         if at_source_limit
@@ -395,9 +345,7 @@ fn drive_frames<S: PacketSink>(
                 .autostop
                 .packets
                 .is_some_and(|limit| display_matches >= limit)
-            || writer_session
-                .as_ref()
-                .is_some_and(WriterSession::should_stop)
+            || output.capture_should_stop()
             || replay
                 .as_ref()
                 .is_some_and(|replay| replay.remaining.is_empty())
@@ -406,15 +354,7 @@ fn drive_frames<S: PacketSink>(
         }
     }
 
-    finish_output(
-        &mut sink,
-        &mut writer,
-        &mut statistics,
-        options.stats,
-        &mut writer_session,
-    )
-    .err()
-    .unwrap_or(0)
+    output.finish().err().unwrap_or(0)
 }
 
 /// Open a capture path or standard input, reporting an unreadable input.

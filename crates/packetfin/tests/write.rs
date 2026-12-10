@@ -1216,15 +1216,24 @@ fn two_pass_with_no_matches_writes_metadata_without_exports() {
 
     let written = must(fs::read(&output), "read pcapng");
     let mut reader = must(CaptureReader::new(written.as_slice()), "open pcapng");
-    assert!(matches!(
-        must(reader.next_event(), "read section"),
-        Some(CaptureEvent::Section(_))
-    ));
-    assert!(matches!(
-        must(reader.next_event(), "read interface"),
-        Some(CaptureEvent::Interface(interface)) if interface.name() == Some("eth0")
-    ));
-    assert!(must(reader.next_frame(), "read frames").is_none());
+    let mut sections = 0;
+    let mut interfaces = Vec::new();
+    let mut name_resolutions = 0;
+    let mut frames = 0;
+    while let Some(event) = must(reader.next_event(), "read capture event") {
+        match event {
+            CaptureEvent::Section(_) => sections += 1,
+            CaptureEvent::Interface(interface) => {
+                interfaces.push(must_some(interface.name(), "interface name").to_owned());
+            }
+            CaptureEvent::NameResolution(_) => name_resolutions += 1,
+            CaptureEvent::Frame(_) => frames += 1,
+        }
+    }
+    assert_eq!(sections, 1);
+    assert_eq!(interfaces, ["eth0", "eth1", "later", "big-endian"]);
+    assert_eq!(name_resolutions, 1);
+    assert_eq!(frames, 0);
     let _ = fs::remove_dir_all(&directory);
 }
 

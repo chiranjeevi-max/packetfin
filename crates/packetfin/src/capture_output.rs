@@ -1,0 +1,569 @@
+//! Output shared by file and live captures.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
+use std::net::IpAddr;
+use std::path::Path;
+
+use packetfin_core::stats::StatsSet;
+use packetfin_core::{
+    CaptureEvent, DecodeSession, ExportedKey, Frame, KeyLog, Packet, RenumberMap, apply_annotations,
+};
+use zeroize::Zeroize;
+
+use crate::cli::{ExportObjects, ExportProtocol, Input, TlsOptions};
+use crate::session::{WriteFailure, WriterSession};
+use crate::{CaptureOptions, diagnostic, export};
+
+/// Format decoded packets and report which ones reached stdout.
+pub(super) trait PacketSink {
+    /// Write the format's leading bytes before the first packet.
+    fn start(&mut self, _writer: &mut impl Write) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Restart presentation state that `-M` resets with the session.
+    fn reset(&mut self) {}
+
+    /// Observe a read-filter-rejected frame for time baselines and state.
+    fn observe_skipped(&mut self, _frame: &Frame) {}
+
+    /// Write or hide one decoded packet.
+    ///
+    /// The display-filter result is shared with capture writing. Hidden
+    /// packets advance the format's state and return `false`.
+    fn packet(
+        &mut self,
+        writer: &mut impl Write,
+        frame: &Frame,
+        packet: &mut Packet,
+        matched: bool,
+    ) -> io::Result<bool>;
+
+    /// Write the format's trailing bytes after the last packet.
+    fn finish(&mut self, _writer: &mut impl Write) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Close a partial document after a capture read error.
+    ///
+    /// The capture's exit status wins over a write failure here.
+    fn abort(&mut self, writer: &mut impl Write) {
+        let _ = self.finish(writer);
+    }
+}
+
+/// Owns decoding, statistics and writing for one capture output pass.
+pub(super) struct CaptureOutput<'a, S> {
+    options: &'a CaptureOptions<'a>,
+    stdout: BufWriter<io::StdoutLock<'static>>,
+    sink: S,
+    statistics: StatsSet<'a>,
+    tls_keys: Option<File>,
+    session: Option<DecodeSession>,
+    capture: Option<WriterSession>,
+    reset: SessionReset,
+}
+
+impl<'a, S: PacketSink> CaptureOutput<'a, S> {
+    pub(super) fn start(
+        options: &'a CaptureOptions<'a>,
+        mut session: Option<DecodeSession>,
+        capture: Option<WriterSession>,
+        sink: S,
+    ) -> Result<Self, i32> {
+        let tls_keys = session.as_mut().and_then(|session| {
+            attach_object_export(session, options.exports);
+            attach_tls_session(session, options.tls)
+        });
+        let mut statistics = StatsSet::new(options.stats);
+        statistics.set_http_desegment(options.decode_options.preferences.tcp_desegment_tcp_streams);
+        let mut output = Self {
+            options,
+            stdout: BufWriter::with_capacity(64 * 1024, io::stdout().lock()),
+            sink,
+            statistics,
+            tls_keys,
+            session,
+            capture,
+            reset: SessionReset::new(options.write.reset_interval),
+        };
+        if let Err(error) = output.sink.start(&mut output.stdout) {
+            let capture_result = finish_writer(&mut output.capture);
+            // A file run gives the capture writer's failure precedence here.
+            if matches!(options.input, Input::Read(_)) {
+                capture_result?;
+            }
+            return Err(output_failure(&error));
+        }
+        Ok(output)
+    }
+
+    pub(super) fn add_capture_names(&mut self, names: Vec<(IpAddr, String)>) {
+        if let Some(session) = &mut self.session {
+            session.add_capture_names(names);
+        }
+    }
+
+    pub(super) fn observe_metadata(&mut self, event: &CaptureEvent) -> Result<(), i32> {
+        if let Some(capture) = &mut self.capture {
+            capture.observe(event).map_err(report_writer_failure)?;
+        }
+        Ok(())
+    }
+
+    /// Advance reassembly and the sink's time baselines during replay.
+    pub(super) fn observe_skipped(&mut self, mut frame: Frame, number: u64) {
+        if let Some(session) = &mut self.session {
+            let file_number = frame.number;
+            frame.number = number;
+            let _ = session.decode_observation(&frame, file_number);
+            self.sink.observe_skipped(&frame);
+        }
+    }
+
+    /// Return the display-filter result, or `None` during a metadata-only replay.
+    pub(super) fn process_frame(
+        &mut self,
+        mut frame: Frame,
+        count: u64,
+        renumber: Option<&RenumberMap>,
+    ) -> Result<Option<bool>, i32> {
+        let Some(session) = &mut self.session else {
+            return Ok(None);
+        };
+        let file_number = frame.number;
+        if renumber.is_some() {
+            frame.number = count;
+        } else if let Some(number) = self.reset.advance(count, session, &mut self.sink) {
+            frame.number = number;
+        }
+        let live = matches!(self.options.input, Input::Live(_));
+        let file_number = if live { frame.number } else { file_number };
+        let mut packet =
+            session.decode_observed_at(&frame, file_number, self.statistics.stream_observer());
+        if let Some(renumber) = renumber {
+            apply_annotations(&mut packet, session.annotations(), file_number, renumber);
+        }
+        self.statistics.observe(&frame, &packet);
+        let matched = self
+            .options
+            .display_filter
+            .is_none_or(|filter| filter.matches(&packet.tree));
+        if matched && let Some(capture) = &mut self.capture {
+            let result = capture.write_frame(&frame).and_then(|()| {
+                if self.options.flush && self.options.write.file.as_deref() == Some(Path::new("-"))
+                {
+                    capture.flush()
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(failure) = result {
+                return Err(self.discard_failed_writer(failure));
+            }
+        }
+        let result = self
+            .sink
+            .packet(&mut self.stdout, &frame, &mut packet, matched)
+            .and_then(|displayed| {
+                if displayed && self.options.flush {
+                    self.stdout.flush()
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(error) = result {
+            let status = output_failure(&error);
+            return Err(finish_writer(&mut self.capture).err().unwrap_or(status));
+        }
+
+        let keys = session.take_export_keys();
+        if let Some(file) = &mut self.tls_keys {
+            write_exported_keys(file, keys);
+        }
+        if !live && session.take_name_drop() {
+            diagnostic("the name tables are full; some learned names were not retained");
+        }
+        Ok(Some(matched))
+    }
+
+    pub(super) fn capture_should_stop(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(WriterSession::should_stop)
+    }
+
+    pub(super) fn logical_capture_bytes(&self) -> Option<u64> {
+        self.capture.as_ref().map(WriterSession::logical_bytes)
+    }
+
+    pub(super) fn tick(&mut self) -> Result<(), i32> {
+        if let Some(capture) = &mut self.capture
+            && let Err(failure) = capture.tick()
+        {
+            return Err(self.discard_failed_writer(failure));
+        }
+        Ok(())
+    }
+
+    fn discard_failed_writer(&mut self, failure: WriteFailure) -> i32 {
+        let status = report_writer_failure(failure);
+        drop(self.capture.take());
+        status
+    }
+
+    /// Close a partial document before rendering statistics after a read error.
+    /// A statistics write error takes precedence over the read error.
+    pub(super) fn abort(&mut self) -> Option<i32> {
+        self.sink.abort(&mut self.stdout);
+        let _ = self.stdout.flush();
+        let status = if self.session.is_some() {
+            self.render_statistics().err()
+        } else {
+            None
+        };
+        let _ = finish_writer(&mut self.capture);
+        status
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), i32> {
+        finish_writer(&mut self.capture)?;
+        self.sink
+            .finish(&mut self.stdout)
+            .map_err(|error| output_failure(&error))?;
+        self.render_statistics()?;
+        // Only a packet flush requested by -l reports failure.
+        let _ = self.stdout.flush();
+        Ok(())
+    }
+
+    fn render_statistics(&mut self) -> Result<(), i32> {
+        if self.options.stats.specs.is_empty() {
+            return Ok(());
+        }
+        let mut adapter = FmtWriter {
+            writer: &mut self.stdout,
+            error: None,
+        };
+        if self.statistics.finish(&mut adapter).is_err() {
+            return Err(adapter.error.as_ref().map_or(16, output_failure));
+        }
+        if let Some(error) = adapter.error {
+            return Err(output_failure(&error));
+        }
+        for notice in self.statistics.take_notices() {
+            diagnostic(&notice);
+        }
+        Ok(())
+    }
+}
+
+/// `-M`: reset the decode session every N frames and restart display
+/// numbering.
+///
+/// The file loop and the live loop share this schedule, so the interval means
+/// the same thing for a capture file and for live traffic.  The capture writer
+/// is not reset: `-M` starts a new analysis session, not a new file.
+struct SessionReset {
+    interval: Option<u32>,
+    displayed: u64,
+}
+
+impl SessionReset {
+    fn new(interval: Option<u32>) -> Self {
+        Self {
+            interval,
+            displayed: 0,
+        }
+    }
+
+    /// Apply the reset due before the frame read `read`-th.
+    ///
+    /// Returns the number to display for the frame when `-M` is active, or
+    /// `None` when the frame keeps its own number.
+    fn advance<S: PacketSink>(
+        &mut self,
+        read: u64,
+        session: &mut DecodeSession,
+        sink: &mut S,
+    ) -> Option<u64> {
+        let interval = self.interval?;
+        if read > 1 && (read - 1).is_multiple_of(u64::from(interval)) {
+            // The notice goes to stderr, and neither -q nor -Q suppresses it,
+            // unlike the summary line.
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "resetting session.");
+            session.reset_session();
+            sink.reset();
+            self.displayed = 0;
+        }
+        self.displayed = self.displayed.saturating_add(1);
+        Some(self.displayed)
+    }
+}
+
+/// Bridge a statistics renderer that writes `fmt::Write` to a byte sink.
+struct FmtWriter<'a, W: io::Write> {
+    writer: &'a mut W,
+    error: Option<io::Error>,
+}
+
+impl<W: io::Write> std::fmt::Write for FmtWriter<'_, W> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if self.error.is_some() {
+            return Err(std::fmt::Error);
+        }
+        self.writer.write_all(text.as_bytes()).map_err(|error| {
+            self.error = Some(error);
+            std::fmt::Error
+        })
+    }
+}
+
+/// Finish capture writing, including on an error before the output pass.
+pub(super) fn finish_writer(capture: &mut Option<WriterSession>) -> Result<(), i32> {
+    if let Some(capture) = capture {
+        capture.finish().map_err(report_writer_failure)?;
+    }
+    Ok(())
+}
+
+fn report_writer_failure(failure: WriteFailure) -> i32 {
+    diagnostic(&failure.message);
+    failure.status
+}
+
+/// Load the TLS key log and open the session-key export file.
+///
+/// A file that cannot be opened is reported once and decryption continues
+/// without it, so a mistyped path never silently disables it.
+fn attach_tls_session(session: &mut DecodeSession, tls: &TlsOptions) -> Option<File> {
+    let mut keylog = KeyLog::new();
+    if let Some(path) = tls.keylog_file.as_ref() {
+        match File::open(path) {
+            Ok(file) => {
+                keylog = KeyLog::read(BufReader::new(file));
+                if keylog.truncated() {
+                    diagnostic(
+                        "TLS key log reached its size or entry limit; remaining lines ignored",
+                    );
+                }
+            }
+            // Decryption has no key material without the file; say so once
+            // instead of leaving every record opaque with no explanation.
+            Err(error) => diagnostic(&format!(
+                "cannot open TLS key log \"{}\": {error}",
+                path.display()
+            )),
+        }
+    }
+    session.set_keylog(keylog);
+    session.set_tls_key_export(tls.export_session_keys.is_some());
+    tls.export_session_keys
+        .as_deref()
+        .and_then(open_tls_key_file)
+}
+
+/// Create every export destination and attach the HTTP object sink.
+///
+/// The destination is created after the capture opens and before the
+/// first frame, and a directory failure does not change the exit status.
+fn attach_object_export(session: &mut DecodeSession, exports: &[ExportObjects]) {
+    for export in exports {
+        let writer = export::ObjectWriter::setup(&export.directory);
+        if export.protocol == ExportProtocol::Http {
+            session.set_object_sink(Box::new(writer));
+        }
+    }
+}
+
+/// Open `--export-tls-session-keys` output, truncating an existing file.
+fn open_tls_key_file(path: &Path) -> Option<File> {
+    #[cfg(unix)]
+    let symlink =
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(file) => {
+            #[cfg(unix)]
+            if !symlink {
+                use std::os::unix::fs::PermissionsExt as _;
+                // Tighten a pre-existing regular file through its descriptor;
+                // never chmod a symlink target by path.
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            Some(file)
+        }
+        Err(error) => {
+            diagnostic(&format!(
+                "cannot open TLS session key file \"{}\": {error}",
+                path.display()
+            ));
+            None
+        }
+    }
+}
+
+/// Write key-log lines (`LABEL client_random secret`) without keeping a
+/// secret copy.
+fn write_exported_keys(file: &mut File, keys: Vec<ExportedKey>) {
+    let mut buffer = [0_u8; 256];
+    for key in keys {
+        let length = export_line(&key, &mut buffer);
+        if length == 0 {
+            continue;
+        }
+        if let Err(error) = file.write_all(buffer.get(..length).unwrap_or(&[])) {
+            diagnostic(&format!("cannot write TLS session keys: {error}"));
+            buffer.zeroize();
+            return;
+        }
+        buffer.zeroize();
+    }
+}
+
+fn export_line(key: &ExportedKey, buffer: &mut [u8; 256]) -> usize {
+    let mut length = 0_usize;
+    let label = key.label.as_bytes();
+    let Some(label_end) = length.checked_add(label.len()) else {
+        return 0;
+    };
+    if label_end.saturating_add(1) > buffer.len() {
+        return 0;
+    }
+    let Some(slot) = buffer.get_mut(length..label_end) else {
+        return 0;
+    };
+    slot.copy_from_slice(label);
+    length = label_end;
+    let Some(slot) = buffer.get_mut(length) else {
+        return 0;
+    };
+    *slot = b' ';
+    length = length.saturating_add(1);
+    for byte in key.client_random {
+        let Some(pair) = hex_pair(byte) else {
+            return 0;
+        };
+        let Some(end) = length.checked_add(2) else {
+            return 0;
+        };
+        let Some(slot) = buffer.get_mut(length..end) else {
+            return 0;
+        };
+        slot.copy_from_slice(&pair);
+        length = end;
+    }
+    let Some(slot) = buffer.get_mut(length) else {
+        return 0;
+    };
+    *slot = b' ';
+    length = length.saturating_add(1);
+    for byte in key.secret_bytes() {
+        let Some(pair) = hex_pair(*byte) else {
+            return 0;
+        };
+        let Some(end) = length.checked_add(2) else {
+            return 0;
+        };
+        let Some(slot) = buffer.get_mut(length..end) else {
+            return 0;
+        };
+        slot.copy_from_slice(&pair);
+        length = end;
+    }
+    if length >= buffer.len() {
+        return 0;
+    }
+    let Some(slot) = buffer.get_mut(length) else {
+        return 0;
+    };
+    *slot = b'\n';
+    length.saturating_add(1)
+}
+
+fn hex_pair(byte: u8) -> Option<[u8; 2]> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let high = HEX.get(usize::from(byte >> 4)).copied()?;
+    let low = HEX.get(usize::from(byte & 0x0f)).copied()?;
+    Some([high, low])
+}
+
+/// Report a stdout failure and return its exit status.
+///
+/// Every packet-output write error exits 16; a broken pipe is silent.
+fn output_failure(error: &io::Error) -> i32 {
+    if error.kind() != ErrorKind::BrokenPipe {
+        diagnostic(&format!("cannot write output: {error}"));
+    }
+    16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use packetfin_core::PassMode;
+    use packetfin_core::decode::DecodeOptions;
+
+    /// A sink that records how often the driver restarted its state.
+    #[derive(Default)]
+    struct ResettingSink {
+        resets: usize,
+    }
+
+    impl PacketSink for ResettingSink {
+        fn reset(&mut self) {
+            self.resets = self.resets.saturating_add(1);
+        }
+
+        fn packet(
+            &mut self,
+            _writer: &mut impl Write,
+            _frame: &Frame,
+            _packet: &mut Packet,
+            _matched: bool,
+        ) -> io::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    fn session() -> DecodeSession {
+        DecodeSession::with_pass(DecodeOptions::default(), 64 * 1024, PassMode::One)
+    }
+
+    #[test]
+    fn the_session_reset_applies_at_every_interval() {
+        let mut reset = SessionReset::new(Some(3));
+        let mut session = session();
+        let mut sink = ResettingSink::default();
+        let numbers: Vec<u64> = (1..=8)
+            .map(|read| {
+                reset
+                    .advance(read, &mut session, &mut sink)
+                    .unwrap_or_default()
+            })
+            .collect();
+        // The reset happens before the fourth and seventh frames read, so
+        // display numbering restarts at one each time.
+        assert_eq!(numbers, [1, 2, 3, 1, 2, 3, 1, 2]);
+        assert_eq!(sink.resets, 2);
+    }
+
+    #[test]
+    fn without_an_interval_the_frame_number_is_kept() {
+        let mut reset = SessionReset::new(None);
+        let mut session = session();
+        let mut sink = ResettingSink::default();
+        for read in 1..=5 {
+            assert_eq!(reset.advance(read, &mut session, &mut sink), None);
+        }
+        assert_eq!(sink.resets, 0);
+    }
+}

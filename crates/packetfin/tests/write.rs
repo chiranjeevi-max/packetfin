@@ -10,6 +10,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
+use packetfin_core::{CaptureEvent, CaptureReader};
 use packetfin_testkit::fixtures::{self, GoldenCase};
 use packetfin_testkit::golden;
 use packetfin_testkit::{ByteOrder, Timestamp, TimestampResolution, pcap, pcapng};
@@ -1172,6 +1173,67 @@ fn two_pass_preserves_metadata_seen_before_a_pass_one_error() {
         Some([1_u8, 0, 0, 0].as_slice()),
         "pcap link type was not copied"
     );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn two_pass_with_no_matches_writes_metadata_without_exports() {
+    let directory = scratch("metadata-only");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let output = directory.join("out.pcapng");
+    let keys = directory.join("keys.log");
+    let objects = directory.join("objects");
+    let run = invoke(&[
+        "-n",
+        "-2",
+        "-R",
+        "frame.number == 0",
+        "-r",
+        &fixture("rewrite-sections.pcapng"),
+        "-T",
+        "pdml",
+        "-z",
+        "io,phs",
+        "-w",
+        must_some(output.to_str(), "utf-8 capture path"),
+        "--export-tls-session-keys",
+        must_some(keys.to_str(), "utf-8 key path"),
+        "--export-objects",
+        &format!("http,{}", objects.display()),
+    ]);
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let (pdml, statistics) = must_some(stdout.split_once("</pdml>"), "PDML trailer");
+    assert!(!pdml.contains("<packet>"));
+    assert!(statistics.contains("Protocol Hierarchy Statistics"));
+    assert!(!keys.exists());
+    assert!(!objects.exists());
+
+    let written = must(fs::read(&output), "read pcapng");
+    let mut reader = must(CaptureReader::new(written.as_slice()), "open pcapng");
+    let mut sections = 0;
+    let mut interfaces = Vec::new();
+    let mut name_resolutions = 0;
+    let mut frames = 0;
+    while let Some(event) = must(reader.next_event(), "read capture event") {
+        match event {
+            CaptureEvent::Section(_) => sections += 1,
+            CaptureEvent::Interface(interface) => {
+                interfaces.push(must_some(interface.name(), "interface name").to_owned());
+            }
+            CaptureEvent::NameResolution(_) => name_resolutions += 1,
+            CaptureEvent::Frame(_) => frames += 1,
+        }
+    }
+    assert_eq!(sections, 1);
+    assert_eq!(interfaces, ["eth0", "eth1", "later", "big-endian"]);
+    assert_eq!(name_resolutions, 1);
+    assert_eq!(frames, 0);
     let _ = fs::remove_dir_all(&directory);
 }
 

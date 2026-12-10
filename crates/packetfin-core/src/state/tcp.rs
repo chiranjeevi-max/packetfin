@@ -469,10 +469,6 @@ impl TcpAnalysisState {
         let direction = observation.direction.min(1);
         if let Some(ulp) = observation.ulp {
             self.streams.direction_mut(direction).set_ulp(ulp);
-            if ulp == Ulp::Http {
-                self.streams
-                    .observe_http_request(direction, &observation.payload);
-            }
         }
         let report = self
             .streams
@@ -485,8 +481,7 @@ impl TcpAnalysisState {
                 options.reassemble_out_of_order,
                 observation.fin,
             );
-        self.streams
-            .observe_http_actions(direction, &report.actions);
+        self.streams.observe_http_exchange(direction, &report);
         report
     }
 }

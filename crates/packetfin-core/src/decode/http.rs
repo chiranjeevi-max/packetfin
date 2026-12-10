@@ -19,10 +19,10 @@
 use crate::decode::DecodeContext;
 use crate::export::ObjectName;
 use crate::fields;
+use crate::http_exchange::Answer;
 use crate::http_syntax::{
-    Answer, BodyPlan, ChunkInvalid, ChunkScanner, ChunkStep, Framing, HeaderBudget, HeaderLine,
-    StartLine, content_length_value, continuation_at, next_line, parse_header_line,
-    parse_start_line,
+    BodyPlan, ChunkInvalid, ChunkScanner, ChunkStep, Framing, HeaderBudget, HeaderLine, StartLine,
+    content_length_value, continuation_at, next_line, parse_header_line, parse_start_line,
 };
 use crate::tree::{Bytes, ExpertInfo, Group, HexShowname, Node, Range, Severity, Value};
 
@@ -180,22 +180,15 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
     }
     while offset < data.len() {
         let message_base = base.saturating_add(offset);
-        let pending_method = conversation
+        let answer = conversation
             .filter(|_| !context.quoted)
-            .and_then(|key| context.state.http_pending_method(key));
-        let response_to_head = pending_method
-            .as_deref()
-            .is_some_and(|method| method.eq_ignore_ascii_case("HEAD"));
-        let response_to_connect = pending_method
-            .as_deref()
-            .is_some_and(|method| method.eq_ignore_ascii_case("CONNECT"));
+            .map_or(Answer::Other, |key| context.state.http_pending_answer(key));
         let mut message = match parse_message(
             data.get(offset..).unwrap_or(&[]),
             message_base,
             &MessageOptions {
                 tls_plaintext: context.tls_plaintext,
-                response_to_head,
-                response_to_connect,
+                answer,
                 export,
                 fin: context.http_fin,
                 source: context.pdu_bytes.as_ref().map(|bytes| (bytes, offset)),
@@ -347,8 +340,7 @@ struct RequestMeta {
 /// Options controlling one message parse.
 struct MessageOptions<'a> {
     tls_plaintext: bool,
-    response_to_head: bool,
-    response_to_connect: bool,
+    answer: Answer,
     export: bool,
     fin: bool,
     source: Option<PduSource<'a>>,
@@ -368,18 +360,16 @@ enum Parsed {
 enum RefusedLine {
     /// A request's method: HEAD and CONNECT frame the answer (RFC 9112
     /// section 6.3 cases 1 and 2).
-    Request(String),
+    Request(Answer),
     /// A response's status, which consumes the request it answers.
-    Response(u16),
+    Response(u32),
 }
 
 impl RefusedLine {
     fn of(start_line: &StartLine<'_>) -> Self {
         match start_line {
-            StartLine::Request { method, .. } => Self::Request((*method).to_string()),
-            StartLine::Response { code, .. } => {
-                Self::Response(u16::try_from(*code).unwrap_or(u16::MAX))
-            }
+            StartLine::Request { method, .. } => Self::Request(Answer::for_method(method)),
+            StartLine::Response { code, .. } => Self::Response(*code),
         }
     }
 }
@@ -387,8 +377,7 @@ impl RefusedLine {
 /// Parse one message, or return `None` when it does not fit the segment.
 fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Option<Parsed> {
     let tls_plaintext = options.tls_plaintext;
-    let response_to_head = options.response_to_head;
-    let response_to_connect = options.response_to_connect;
+    let answer = options.answer;
     let export = options.export;
     let fin = options.fin;
     let source = options.source;
@@ -438,15 +427,11 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
     } else {
         Framing::of(start, headers.iter().copied())
     };
-    let answer = Answer {
-        head: response_to_head,
-        connect: response_to_connect,
-    };
     let plan = framing.body_plan(answer);
     let bodyless = framing.status_bodyless()
         || framing.answers_head(answer)
         || framing.answers_connect(answer)
-        || method.is_some_and(|method| method.eq_ignore_ascii_case("HEAD"));
+        || method == Some("HEAD");
 
     let mut body = None;
     let consumed;
@@ -458,9 +443,9 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             consumed = offset;
         }
         BodyPlan::Answer => {
-            // A 2xx answer to CONNECT turns the connection into a tunnel
-            // (RFC 9110 section 9.3.6): the bytes the segment carries still
-            // belong to the answer, so they cannot reopen as a message.
+            // RFC 9110 section 9.3.6: trailing bytes are tunnel data. Keep
+            // Packetfin's in-segment capture artifact for CONNECT responses
+            // that can otherwise carry content.
             let end = data.len();
             let bytes = data.get(offset..end).unwrap_or(&[]);
             body = Some(Body {
@@ -468,7 +453,7 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
                 end,
                 bytes: shared_bytes(source, offset, bytes),
                 chunked: false,
-                exportable: end > offset,
+                exportable: end > offset && !framing.status_bodyless(),
                 chunks: Vec::new(),
                 trailer_end: None,
                 trailers: Vec::new(),
@@ -610,7 +595,7 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
                 .iter()
                 .find(|header| header.name.eq_ignore_ascii_case("Host"))
                 .map(|header| header.value.trim());
-            let full_uri = if method.eq_ignore_ascii_case("CONNECT") {
+            let full_uri = if method == "CONNECT" {
                 Some(uri.to_string())
             } else {
                 full_uri(uri, host, tls_plaintext.then_some("https://"))
@@ -1288,19 +1273,19 @@ fn record_refused(
     line: RefusedLine,
 ) {
     match line {
-        RefusedLine::Request(method) => context.state.http_request(
+        RefusedLine::Request(answer) => context.state.http_request(
             key,
             crate::state::HttpFrame {
                 display: context.frame.number,
                 file: context.frame.file_number,
             },
             context.frame.timestamp,
-            Some(&method),
+            answer,
             None,
             None,
         ),
         RefusedLine::Response(code) => {
-            let _ = context.state.http_response(key, context.frame.number, code);
+            let _ = context.state.http_response(key, code);
         }
     }
 }
@@ -1325,17 +1310,13 @@ fn record_state(
                 file,
             },
             time,
-            Some(&request.method),
+            Answer::for_method(&request.method),
             Some(&request.uri),
             request.full_uri.as_deref(),
         );
     }
     if let Some(code) = message.response_code {
-        let matched =
-            context
-                .state
-                .http_response(key, frame, u16::try_from(code).unwrap_or(u16::MAX));
-        let matched = matched?;
+        let matched = context.state.http_response(key, code)?;
         let delay = match (matched.time, time) {
             (Some(request), Some(response)) => Some(crate::state::elapsed_nanos(request, response)),
             _ => None,
@@ -1678,8 +1659,7 @@ mod tests {
             0,
             &MessageOptions {
                 tls_plaintext: false,
-                response_to_head: false,
-                response_to_connect: false,
+                answer: Answer::Other,
                 export: false,
                 fin,
                 source: None,
@@ -1733,8 +1713,7 @@ mod tests {
                 0,
                 &MessageOptions {
                     tls_plaintext: false,
-                    response_to_head: false,
-                    response_to_connect: false,
+                    answer: Answer::Other,
                     export: false,
                     fin: false,
                     source: None,

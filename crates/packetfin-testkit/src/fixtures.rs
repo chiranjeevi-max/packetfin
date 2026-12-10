@@ -37265,6 +37265,31 @@ fn build_http_framing_rfc() -> Result<Vec<u8>, String> {
         connection.server_fin(b"")?;
     }
 
+    // An informational response leaves HEAD outstanding (RFC 9112 section
+    // 9.2). The capture misses the GET that follows the final HEAD response.
+    {
+        let mut connection = ObjectConnection::new(&mut frames, 40_619);
+        connection.client(b"HEAD /with-hints HTTP/1.1\r\nHost: h\r\n\r\n")?;
+        connection.server(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload; as=style\r\n\r\n",
+        )?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")?;
+        connection.client(b"GET /missed HTTP/1.1\r\nHost: h\r\n\r\n")?;
+        let _ = connection.frames.pop();
+        connection.server(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\ncaptured!",
+        )?;
+    }
+
+    // RFC 9110 section 9.3.6 switches to the tunnel on any 2xx CONNECT
+    // response, even when that status independently forbids a body.
+    {
+        let mut connection = ObjectConnection::new(&mut frames, 40_620);
+        connection.client(b"CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n")?;
+        connection.server(b"HTTP/1.1 204 No Content\r\n\r\nopaque preface")?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?;
+    }
+
     link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
 }
 

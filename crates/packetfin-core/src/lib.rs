@@ -13,6 +13,7 @@ pub mod filter;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzz_support;
+mod http_exchange;
 mod http_syntax;
 pub mod names;
 pub mod state;

@@ -21,6 +21,8 @@
 //! header section. Where the expected output framed these message shapes
 //! differently, the difference is recorded as a deviation row.
 
+use crate::http_exchange::Answer;
+
 /// Header bytes both consumers accept for one message.
 ///
 /// [`HeaderBudget`] charges the start line, every field line and the empty line
@@ -60,21 +62,6 @@ pub(crate) enum StartLine<'a> {
         /// Reason phrase, empty when absent.
         phrase: &'a str,
     },
-}
-
-impl StartLine<'_> {
-    /// Whether this is a response status line.
-    pub(crate) fn is_response(&self) -> bool {
-        matches!(self, Self::Response { .. })
-    }
-
-    /// The response status code, when this is a status line.
-    pub(crate) fn response_code(&self) -> Option<u32> {
-        match self {
-            Self::Response { code, .. } => Some(*code),
-            Self::Request { .. } => None,
-        }
-    }
 }
 
 /// Parse and validate a request or status line.
@@ -269,15 +256,6 @@ impl HeaderBudget {
     }
 }
 
-/// The peer request that a response answers, as both directions share it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Answer {
-    /// The request method was HEAD.
-    pub(crate) head: bool,
-    /// The request method was CONNECT.
-    pub(crate) connect: bool,
-}
-
 /// The body-length facts of one HTTP/1.x header block (RFC 9112 section 6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Framing {
@@ -377,27 +355,31 @@ impl Framing {
     /// Whether this is the response to a HEAD request (RFC 9112 section 6.3,
     /// case 1): the response never carries the body its headers describe.
     pub(crate) fn answers_head(&self, answer: Answer) -> bool {
-        self.response && answer.head
+        self.response && answer == Answer::Head
     }
 
     /// Whether this is a 2xx response to CONNECT (RFC 9110 section 9.3.6):
     /// after the header section the connection carries the tunnel.
     pub(crate) fn answers_connect(&self, answer: Answer) -> bool {
-        self.response && answer.connect && self.code.is_some_and(|code| (200..300).contains(&code))
+        self.response
+            && self
+                .code
+                .is_some_and(|code| answer.opens_tunnel(u32::from(code)))
     }
 
     /// The body-length rule of RFC 9112 section 6.3 in its precedence order.
     pub(crate) fn body_plan(&self, answer: Answer) -> BodyPlan {
+        if self.answers_connect(answer) {
+            // Any 2xx CONNECT response switches to the tunnel at the end of
+            // the header section, including a bodyless 204 (RFC 9110 section
+            // 9.3.6 and RFC 9112 section 6.3).
+            return BodyPlan::Answer;
+        }
         if self.status_bodyless() || self.answers_head(answer) {
             // Case 1: 1xx, 204, 304 and every response to HEAD end at the
             // first empty line after the header fields, whatever the fields
             // say about a body.
             return BodyPlan::Empty;
-        }
-        if self.answers_connect(answer) {
-            // Section 9.3.6: a 2xx answer to CONNECT turns the connection into
-            // a tunnel, so every captured trailing byte belongs to the answer.
-            return BodyPlan::Answer;
         }
         if self.chunked {
             // Case 4: a final chunked coding delimits the body itself and
@@ -1081,10 +1063,7 @@ mod tests {
         }
         // A response to HEAD describes the body a GET answer would carry and
         // carries none of it.
-        let head = Answer {
-            head: true,
-            connect: false,
-        };
+        let head = Answer::Head;
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
         assert_eq!(plan(block, head), BodyPlan::Empty);
         assert_eq!(plan(b"HTTP/1.1 200 OK\r\n\r\n", head), BodyPlan::Empty);
@@ -1094,10 +1073,7 @@ mod tests {
     fn only_a_connect_tunnel_owns_its_captured_bytes() {
         // RFC 9110 section 9.3.6: a 2xx answer to CONNECT turns the connection
         // into a tunnel, and every captured trailing byte belongs to it.
-        let connect = Answer {
-            head: false,
-            connect: true,
-        };
+        let connect = Answer::Connect;
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
         assert_eq!(plan(block, connect), BodyPlan::Answer);
         assert_eq!(plan(b"HTTP/1.1 200 OK\r\n\r\n", connect), BodyPlan::Answer);
@@ -1399,26 +1375,8 @@ mod tests {
         }
         let block =
             b"HTTP/1.1 200 OK\r\nContent-Length: invalid\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert_eq!(
-            plan(
-                block,
-                Answer {
-                    head: true,
-                    connect: false
-                }
-            ),
-            BodyPlan::Empty
-        );
-        assert_eq!(
-            plan(
-                block,
-                Answer {
-                    head: false,
-                    connect: true
-                }
-            ),
-            BodyPlan::Answer
-        );
+        assert_eq!(plan(block, Answer::Head), BodyPlan::Empty);
+        assert_eq!(plan(block, Answer::Connect), BodyPlan::Answer);
         assert_eq!(plan(block, Answer::default()), BodyPlan::Chunked);
     }
 

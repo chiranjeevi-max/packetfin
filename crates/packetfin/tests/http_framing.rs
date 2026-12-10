@@ -4,9 +4,9 @@
 //! The `http-framing-rfc` fixture has no golden case: its messages are exactly
 //! the shapes whose expected output disagrees with the standard, so the
 //! assertions below state the RFC rules (RFC 9112 sections 6.1, 6.3 and 7.1,
-//! RFC 9110 section 9.3.6) instead of storing expected output. Its last
-//! connection checks Packetfin's own header-retention cap, which keeps a
-//! refused message's framed length.
+//! RFC 9110 section 9.3.6) instead of storing expected output. The fixture
+//! also checks that Packetfin's header-retention cap keeps a refused
+//! message's framed length.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -546,6 +546,70 @@ fn a_connect_tunnel_ends_the_follow() -> Result<(), String> {
         assert!(
             !output.contains("200 OK") && !output.contains("GET /inside"),
             "tunnel bytes are not HTTP records: {output}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_final_head_response_releases_the_request() -> Result<(), String> {
+    for desegment in ["TRUE", "FALSE"] {
+        let preference = format!("tcp.desegment_tcp_streams:{desegment}");
+        for options in [&["-o", &preference][..], &["-2", "-o", &preference]] {
+            let rows = field_rows_where(
+                options,
+                &[
+                    "frame.number",
+                    "http.response.code",
+                    "http.request_in",
+                    "http.request.uri",
+                    "http.file_data",
+                ],
+            )?;
+            for (frame, status) in [("59", "103"), ("60", "200")] {
+                let response = row(&rows, frame)?;
+                assert_eq!(column(response, 1)?, status, "{options:?}");
+                assert_eq!(column(response, 2)?, "58", "{options:?}");
+                assert_eq!(column(response, 3)?, "/with-hints", "{options:?}");
+                assert_eq!(column(response, 4)?, "", "{options:?}");
+            }
+            let unpaired = row(&rows, "61")?;
+            assert_eq!(column(unpaired, 1)?, "200", "{options:?}");
+            assert_eq!(column(unpaired, 2)?, "", "{options:?}");
+            assert_eq!(column(unpaired, 3)?, "", "{options:?}");
+            assert_eq!(column(unpaired, 4)?, "636170747572656421", "{options:?}");
+        }
+        let follow = run(&["-n", "-q", "-o", &preference, "-z", "follow,http,ascii,19"])?;
+        assert!(follow.contains("\t9\ncaptured!"), "{follow}");
+        let objects = exported_objects(&["-o", &preference])?;
+        assert!(
+            objects
+                .iter()
+                .any(|(name, bytes)| name == "object61.text%2fplain" && bytes == b"captured!"),
+            "{preference}: the response body uses its fallback name and media type"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bodyless_successful_connect_response_opens_the_tunnel() -> Result<(), String> {
+    for desegment in ["TRUE", "FALSE"] {
+        let preference = format!("tcp.desegment_tcp_streams:{desegment}");
+        let rows = field_rows_where(
+            &["-o", &preference],
+            &["frame.number", "http.response.code"],
+        )?;
+        assert_eq!(column(row(&rows, "63")?, 1)?, "204", "{preference}");
+        assert_eq!(column(row(&rows, "64")?, 1)?, "", "{preference}");
+        let follow = run(&["-n", "-q", "-o", &preference, "-z", "follow,http,ascii,20"])?;
+        assert!(follow.contains("204 No Content"), "{follow}");
+        assert!(follow.contains("opaque preface"), "{follow}");
+        assert!(!follow.contains("200 OK"), "{follow}");
+        let objects = exported_objects(&["-o", &preference])?;
+        assert!(
+            objects.iter().all(|(_, bytes)| bytes != b"opaque preface"),
+            "{preference}: tunnel bytes cannot be exported as an HTTP object"
         );
     }
     Ok(())

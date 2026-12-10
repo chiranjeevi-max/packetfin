@@ -23,8 +23,9 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::http_exchange::{Answer, PendingRequest};
 use crate::http_syntax::{
-    Answer, BodyPlan, ChunkScanner, ChunkStep, Framing, StartLine, header_section_end, next_line,
+    BodyPlan, ChunkScanner, ChunkStep, Framing, StartLine, header_section_end, next_line,
     parse_start_line,
 };
 use crate::state::{StreamAddress, StreamKey};
@@ -1031,10 +1032,9 @@ fn split_http_segments(
         let header = rest.get(..header_length).unwrap_or_default();
         let plan = Framing::of_block(header).body_plan(
             exchange
-                .answers
+                .requests
                 .get(direction_of_answer(direction))
-                .copied()
-                .unwrap_or_default(),
+                .map_or(Answer::Other, PendingRequest::answer),
         );
         records.push(header.to_vec());
         if starts_message {
@@ -1085,9 +1085,8 @@ fn direction_of_answer(direction: u8) -> usize {
 /// What the follow tap knows of the connection's HTTP exchange.
 #[derive(Clone, Debug, Default)]
 struct Exchange {
-    /// The peer request each direction last carried, for the HEAD and CONNECT
-    /// framing rules (RFC 9112 section 6.3 cases 1 and 2).
-    answers: [Answer; 2],
+    /// Requests tracked by their sending direction.
+    requests: [PendingRequest<()>; 2],
     /// A 2xx answer to CONNECT turned the connection into a tunnel, so no
     /// later segment carries an HTTP message.
     tunnel: bool,
@@ -1214,10 +1213,8 @@ fn answer_section_end(bytes: &[u8]) -> Option<usize> {
 
 /// Record the request method a later response answers.
 ///
-/// A request replaces the answer its own direction carries; a final response
-/// consumes the other direction's, because it answered that request (a 1xx
-/// answer leaves it pending). A 2xx answer to CONNECT also opens the tunnel,
-/// once its header section ends.
+/// Track the request in its own direction and apply a response to the peer's
+/// request. A split CONNECT header delays tunnel entry until its terminator.
 fn note_http_message(header: &[u8], direction: u8, exchange: &mut Exchange) {
     let Some((line, _)) = next_line(header, 0) else {
         return;
@@ -1225,27 +1222,21 @@ fn note_http_message(header: &[u8], direction: u8, exchange: &mut Exchange) {
     let index = usize::from(direction.min(1));
     match parse_start_line(line) {
         Some(StartLine::Request { method, .. }) => {
-            if let Some(answer) = exchange.answers.get_mut(index) {
-                *answer = Answer {
-                    head: method.eq_ignore_ascii_case("HEAD"),
-                    connect: method.eq_ignore_ascii_case("CONNECT"),
-                };
+            if let Some(request) = exchange.requests.get_mut(index) {
+                request.record(Answer::for_method(method), ());
             }
         }
         Some(StartLine::Response { code, .. }) => {
-            if code >= 200
-                && let Some(answer) = exchange.answers.get_mut(index ^ 1)
+            if let Some(request) = exchange.requests.get_mut(index ^ 1)
+                && request.respond(code).opens_tunnel
             {
-                if answer.connect && (200..300).contains(&code) {
-                    // RFC 9112 section 6.3 case 2: the tunnel starts after
-                    // the header section, which may end in a later segment.
-                    if answer_section_end(header).is_some() {
-                        exchange.tunnel = true;
-                    } else if let Some(tail) = last_three(header) {
-                        exchange.tunnel_pending = Some(PendingTunnel { direction, tail });
-                    }
+                // The tunnel starts after the header section (RFC 9112
+                // section 6.3), which may end in a later segment.
+                if answer_section_end(header).is_some() {
+                    exchange.tunnel = true;
+                } else if let Some(tail) = last_three(header) {
+                    exchange.tunnel_pending = Some(PendingTunnel { direction, tail });
                 }
-                *answer = Answer::default();
             }
         }
         None => {}
@@ -1290,10 +1281,9 @@ fn split_http_records(message: &[u8], direction: u8, exchange: &mut Exchange) ->
         }
         let plan = Framing::of_block(header).body_plan(
             exchange
-                .answers
+                .requests
                 .get(direction_of_answer(direction))
-                .copied()
-                .unwrap_or_default(),
+                .map_or(Answer::Other, PendingRequest::answer),
         );
         note_http_message(header, direction, exchange);
         match plan {

@@ -1,10 +1,13 @@
 //! HTTP/1.x request and response pairing.
 //!
-//! The stream framer, the decoder and the follow tap pair each response with
-//! the request it answers. That request's method frames the response: HEAD
-//! and CONNECT change where its body ends (RFC 9112 section 6.3).
-//! [`ConnectionExchange`] is the framer's view, which also covers a HEAD
-//! answered before its own header section completes.
+//! An exchange is a request and the responses that answer it on one
+//! connection: any informational (1xx) responses, then the final response
+//! that completes it (RFC 9110 section 15.2). The stream framer, the decoder
+//! and the follow tap pair each response with the request it answers. That
+//! request's method frames the response: HEAD and CONNECT change where its
+//! body ends (RFC 9112 section 6.3). [`ConnectionExchange`] is the framer's
+//! view, which also covers a HEAD answered before its own header section
+//! completes.
 
 use crate::http_syntax::{RequestMethod, StartLine, is_informational};
 

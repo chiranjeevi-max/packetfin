@@ -696,6 +696,44 @@ fn a_framed_request_the_decoder_cannot_read_still_pairs_its_answer() -> Result<(
 }
 
 #[test]
+fn a_bare_lf_empty_line_ends_the_header_section() -> Result<(), String> {
+    // RFC 9112 section 2.2 lets a recipient end a line at a bare LF, so the
+    // request's header section ends at `h\n\r\n` and the field line after it
+    // cannot begin a message.
+    for options in [&[][..], &["-2"], &["-o", "tcp.desegment_tcp_streams:FALSE"]] {
+        let rows = field_rows_where(
+            options,
+            &[
+                "frame.number",
+                "http.request.method",
+                "http.request.uri",
+                "http.excess_data",
+            ],
+        )?;
+        let request = row(&rows, "72")?;
+        assert_eq!(column(request, 1)?, "HEAD", "{options:?}");
+        assert_eq!(column(request, 2)?, "/mixed", "{options:?}");
+        assert_eq!(column(request, 3)?, "1", "{options:?}");
+        let mut args = vec!["-n", "-Y", "frame.number == 72"];
+        args.extend_from_slice(options);
+        let summary = run(&args)?;
+        assert!(
+            summary.contains("HTTP 100 HEAD /mixed HTTP/1.1 Continuation"),
+            "{options:?}: {summary}"
+        );
+    }
+    for desegment in ["TRUE", "FALSE"] {
+        let preference = format!("tcp.desegment_tcp_streams:{desegment}");
+        let follow = run(&["-n", "-q", "-o", &preference, "-z", "follow,http,ascii,23"])?;
+        assert!(
+            follow.contains("\n32\nHEAD /mixed HTTP/1.1\r\nHost: h\n\r\n\n14\nX-After: y\r\n"),
+            "{preference}: {follow}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_retransmitted_request_keeps_the_head_framing() -> Result<(), String> {
     for options in [&[][..], &["-2"]] {
         let rows = field_rows_where(

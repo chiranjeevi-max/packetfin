@@ -498,6 +498,9 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
         StartLine::Response { .. } => None,
     };
     if let Some(framed) = options.framing {
+        // The framer ends the section with `header_section_end`, which keeps
+        // the line rule read above, so the two ends are the same octet.
+        debug_assert_eq!(offset, framed.header_len, "header section ends differ");
         if offset != framed.header_len {
             return None;
         }

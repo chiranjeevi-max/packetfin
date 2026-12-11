@@ -123,10 +123,10 @@ pub(crate) fn parse_start_line(line: &[u8]) -> Option<StartLine<'_>> {
 /// Split one LF-terminated line from `data` at `offset`.
 ///
 /// A line ends at LF and a CR immediately before that LF belongs to the
-/// terminator. A bare LF is accepted because the direct decode path sees
-/// un-reassembled payloads, where the expected output reads lines that way.
-/// Returns the line without its terminator and the bytes consumed, terminator
-/// included.
+/// terminator. A bare LF ends a line as well, as RFC 9112 section 2.2 lets a
+/// recipient accept and as the expected output reads lines, reassembled or
+/// not. Returns the line without its terminator and the bytes consumed,
+/// terminator included.
 pub(crate) fn next_line(data: &[u8], offset: usize) -> Option<(&[u8], usize)> {
     let rest = data.get(offset..)?;
     let index = rest.iter().position(|byte| *byte == b'\n')?;
@@ -139,12 +139,24 @@ pub(crate) fn next_line(data: &[u8], offset: usize) -> Option<(&[u8], usize)> {
 
 /// The offset just past the empty line that ends a header section.
 ///
-/// The reassembler and the follow tap look for the RFC 9112 section 2.1 field
-/// terminator (CRLF CRLF) before they hand bytes to the framer.
+/// Lines end as [`next_line`] splits them, so the empty line is an LF or a
+/// CRLF right after the LF of the line before it (RFC 9112 sections 2.1 and
+/// 2.2). The reassembler, the follow tap and the message decoder therefore
+/// end every header section at the same octet.
 pub(crate) fn header_section_end(data: &[u8]) -> Option<usize> {
-    data.windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| index.saturating_add(4))
+    let mut line_start = 0_usize;
+    loop {
+        let newline = data
+            .get(line_start..)?
+            .iter()
+            .position(|byte| *byte == b'\n')?;
+        line_start = line_start.saturating_add(newline).saturating_add(1);
+        match data.get(line_start..)? {
+            [b'\n', ..] => return Some(line_start.saturating_add(1)),
+            [b'\r', b'\n', ..] => return Some(line_start.saturating_add(2)),
+            _ => {}
+        }
+    }
 }
 
 /// One header field line and the parts the field tree needs.
@@ -305,9 +317,12 @@ impl Framing {
     /// Read the framing facts from a complete header block.
     ///
     /// `block` starts at the start line and ends after the empty line that
-    /// closes the header section. A block without a complete start line
-    /// contributes the facts of an empty one, which is what a caller that has
-    /// already delimited CRLF CRLF can only reach for a block of two CRLFs.
+    /// closes the header section. A block that opens with the empty line
+    /// ignored before a start line (RFC 9112 section 2.2) reads it as an
+    /// empty start line: the real start line then reads as an invalid field
+    /// line, and only the fields frame the body. A block without an LF reads
+    /// as an empty start line and no fields; [`header_section_end`] never
+    /// delimits one.
     pub(crate) fn of_block(block: &[u8]) -> Self {
         let (start, consumed) = next_line(block, 0).unwrap_or((&[], 0));
         Self::of(start, HeaderLines::new(block, consumed))
@@ -653,8 +668,9 @@ pub(crate) fn continuation_at(data: &[u8]) -> Option<Continuation<'_>> {
     continuation(data, Some(newline))
 }
 
-/// The offset of the continuation probe, past one leading CRLF.
-fn probe_start(data: &[u8]) -> usize {
+/// The offset past one leading CRLF, the empty line a recipient ignores
+/// before a start line (RFC 9112 section 2.2) and before a continuation.
+pub(crate) fn probe_start(data: &[u8]) -> usize {
     if data.starts_with(b"\r\n") { 2 } else { 0 }
 }
 
@@ -1220,6 +1236,45 @@ mod tests {
             Some((b"HTTP/1.1 200 OK".as_slice(), 17))
         );
         assert_eq!(header_section_end(b"no terminator"), None);
+    }
+
+    /// The header end the decoder reaches: the start line, then field lines
+    /// up to the first empty one.
+    fn line_reader_header_end(data: &[u8]) -> Option<usize> {
+        let (_, mut offset) = next_line(data, 0)?;
+        loop {
+            let (line, consumed) = next_line(data, offset)?;
+            offset = offset.saturating_add(consumed);
+            if line.is_empty() {
+                return Some(offset);
+            }
+        }
+    }
+
+    #[test]
+    fn the_header_section_ends_where_the_line_reader_finds_an_empty_line() {
+        // RFC 9112 section 2.2 lets a recipient end a line at a bare LF, so
+        // the section can end at LF LF, LF CRLF or CRLF LF as well as at
+        // CRLF CRLF. Every string of up to eight CR, LF and other octets is
+        // checked, which covers every split of every terminator.
+        const ALPHABET: &[u8; 3] = b"\r\nx";
+        let mut data = Vec::new();
+        for length in 0..=8_u32 {
+            for mut code in 0..3_usize.pow(length) {
+                data.clear();
+                for _ in 0..length {
+                    data.push(ALPHABET.get(code % 3).copied().unwrap_or(b'x'));
+                    code /= 3;
+                }
+                assert_eq!(
+                    header_section_end(&data),
+                    line_reader_header_end(&data),
+                    "{data:?}"
+                );
+            }
+        }
+        let mixed = b"HEAD /mixed HTTP/1.1\r\nHost: h\n\r\nX-After: y\r\n\r\n";
+        assert_eq!(header_section_end(mixed), Some(32));
     }
 
     #[test]

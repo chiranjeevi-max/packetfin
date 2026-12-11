@@ -1,7 +1,8 @@
 //! HTTP/1.x message framing for one direction's stream window.
 //!
 //! The framer delimits the message that starts the window: its header
-//! section ends at the first empty line (RFC 9112 section 2.1) and its body
+//! section ends at the first empty line, with lines ended by CRLF or a bare
+//! LF (RFC 9112 sections 2.1 and 2.2), and its body
 //! by the length rules of section 6.3, with a chunked body read by section
 //! 7.1. Every scan caches what it found, relative to the window start, so a
 //! message arriving one byte per segment is still read once.
@@ -10,7 +11,7 @@ use super::{FrameLength, Ulp};
 use crate::http_exchange::{MessageStart, Side};
 use crate::http_syntax::{
     Answer, BodyPlan, ChunkScanner, ChunkStep, Framing, HttpFraming, MAX_HEADER_BYTES,
-    continuation, parse_start_line,
+    continuation, header_section_end, parse_start_line,
 };
 use crate::state::HttpMessageFrame;
 
@@ -106,15 +107,12 @@ impl Http1Framer {
             }
         }
         if self.header.is_none() && self.header_scan < end {
-            // Keep the last three bytes so a CRLFCRLF split across inserts is
-            // still found.
-            let start = self.header_scan.saturating_sub(3);
-            match window
-                .get(start..)
-                .and_then(|rest| rest.windows(4).position(|bytes| bytes == b"\r\n\r\n"))
-            {
-                Some(index) => {
-                    let end = start.saturating_add(index).saturating_add(4);
+            // The empty line ends at most two octets past the LF before it,
+            // so rescan the last two in case an insert split them.
+            let start = self.header_scan.saturating_sub(2);
+            match window.get(start..).and_then(header_section_end) {
+                Some(length) => {
+                    let end = start.saturating_add(length);
                     self.header = window.get(..end).map(|block| Header {
                         end,
                         framing: Framing::of_block(block),
@@ -478,6 +476,31 @@ mod tests {
         assert!(matches!(
             framer.length(message, None, Answer::Other),
             FrameLength::Complete(end) if end == message.len()
+        ));
+    }
+
+    #[test]
+    fn a_bare_lf_empty_line_split_across_scans_ends_the_header() {
+        // The empty line may be a bare LF (RFC 9112 section 2.2). Scanning
+        // one more octet at a time splits it, and the LF before it, at every
+        // position.
+        let message = b"HEAD /mixed HTTP/1.1\r\nHost: h\n\r\nX-After: y\r\n\r\n";
+        let header_len = 32;
+        let mut exchange = ConnectionExchange::default();
+        let mut framer = Http1Framer::default();
+        for end in 1..=message.len() {
+            let window = message.get(..end).unwrap_or_default();
+            framer.scan(window, &mut exchange.side(CLIENT));
+            let framed = framer.message(Answer::Other).map(|frame| frame.framing);
+            let expected = (end >= header_len).then_some(HttpFraming {
+                header_len,
+                body: BodyPlan::Empty,
+            });
+            assert_eq!(framed, expected, "after {end} octets");
+        }
+        assert!(matches!(
+            framer.length(message, None, Answer::Other),
+            FrameLength::Complete(32)
         ));
     }
 

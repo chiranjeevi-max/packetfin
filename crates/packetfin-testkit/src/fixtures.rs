@@ -37330,9 +37330,9 @@ fn build_http_framing_rfc() -> Result<Vec<u8>, String> {
         connection.server(b"HTTP/1.1 202 Accepted\r\nContent-Length: 9\r\n\r\nafter-gap")?;
     }
 
-    // The stream ends this HEAD request at its CRLF CRLF (RFC 9112 section
-    // 2.1), while the bare LF before it reads as an empty line to a decoder
-    // that accepts LF terminators (section 2.2). The request still frames
+    // A field line ended by a bare LF (RFC 9112 section 2.2) is followed by
+    // the empty line that ends this HEAD request, so the field line after it
+    // is a continuation, not part of the request. The request still frames
     // its answer, which carries no body despite its Content-Length.
     {
         let mut connection = ObjectConnection::new(&mut frames, 40_623);

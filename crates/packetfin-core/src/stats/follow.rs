@@ -26,7 +26,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use crate::http_exchange::{MessageStart, PendingRequest};
 use crate::http_syntax::{
     Answer, BodyPlan, ChunkScanner, ChunkStep, Framing, StartLine, header_section_end, next_line,
-    parse_start_line,
+    parse_header_line, parse_start_line, probe_start,
 };
 use crate::state::{HttpPdu, StreamAddress, StreamKey};
 
@@ -998,12 +998,23 @@ fn starts_with_http_start_line(bytes: &[u8]) -> bool {
     parse_start_line(line).is_some()
 }
 
+/// Whether `bytes` opens a message head: past the one leading CRLF that is
+/// ignored (RFC 9112 section 2.2), a complete start line, or a field line
+/// whose name is a token (RFC 9110 sections 5.1 and 5.6.2) continuing a
+/// header section from an earlier segment.
+fn opens_message_head(bytes: &[u8]) -> bool {
+    next_line(bytes, probe_start(bytes)).is_some_and(|(line, _)| {
+        parse_start_line(line).is_some() || parse_header_line(line, 0).valid
+    })
+}
+
 /// Split one un-reassembled HTTP segment into follow records.
 ///
 /// With `tcp.desegment_tcp_streams` disabled the dissector sees one segment
 /// at a time. A request segment is queued whole, while a response header
 /// queues the header and an empty body when the framing announces one. A
-/// body-only segment queues its bytes unchanged. Pipelined start lines are
+/// segment or remainder that opens with neither a start line nor a field
+/// line is file data and queues unchanged. Pipelined start lines are
 /// still separate records, and the body bounds come from the shared
 /// [`Framing::body_plan`] so the tap cannot disagree with the dissector.
 ///
@@ -1037,7 +1048,12 @@ fn split_http_segments(
     while offset < message.len() {
         let rest = message.get(offset..).unwrap_or_default();
         let starts_message = offset > 0 || !continued;
-        let Some(header_length) = header_section_end(rest) else {
+        // Only a message head has a header section to end: a start line, the
+        // rest of one the probe joined, or field lines continuing a section
+        // from an earlier segment. Other bytes are file data, empty lines
+        // included.
+        let head = !starts_message || opens_message_head(rest);
+        let Some(header_length) = head.then(|| header_section_end(rest)).flatten() else {
             // A complete start line already settles the HEAD and CONNECT
             // rules for the answer, although its header section ends in a
             // later segment that will not repeat the line. A status line cut
@@ -1178,8 +1194,8 @@ fn continue_start_line(
 struct PendingTunnel {
     /// The direction that sends the answer.
     direction: u8,
-    /// The answer's last three octets so far: they may begin the CRLF CRLF
-    /// that the next segment completes.
+    /// The answer's last three octets so far: they may begin the empty line,
+    /// or the LF before it, that the next segment completes.
     tail: [u8; 3],
 }
 
@@ -1197,7 +1213,7 @@ fn finish_connect_answer(
 ) -> Vec<Vec<u8>> {
     let mut joined = pending.tail.to_vec();
     joined.extend_from_slice(message);
-    let Some(end) = answer_section_end(&joined) else {
+    let Some(end) = header_section_end(&joined) else {
         exchange.tunnel_pending = Some(PendingTunnel {
             tail: last_three(&joined).unwrap_or(pending.tail),
             ..pending
@@ -1221,23 +1237,6 @@ fn finish_connect_answer(
 /// The last three octets of `bytes`, when it has that many.
 fn last_three(bytes: &[u8]) -> Option<[u8; 3]> {
     bytes.get(bytes.len().checked_sub(3)?..)?.try_into().ok()
-}
-
-/// The offset just past the empty line that ends a CONNECT answer's header
-/// section.
-///
-/// The decoder accepts a bare LF as a line terminator (RFC 9112 section 2.2),
-/// so the tunnel starts after `\n\n` as well as after `\r\n\r\n`; otherwise an
-/// answer the decoder took would never open the tunnel here.
-fn answer_section_end(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(2).enumerate().find_map(|(index, pair)| {
-        let terminator = match pair {
-            [b'\n', b'\n'] => 2,
-            [b'\n', b'\r'] if bytes.get(index.saturating_add(2)) == Some(&b'\n') => 3,
-            _ => return None,
-        };
-        index.checked_add(terminator)
-    })
 }
 
 /// Record the request method a later response answers.
@@ -1267,7 +1266,7 @@ fn note_http_message(header: &[u8], direction: u8, exchange: &mut Exchange) {
     }
     // The tunnel starts after the header section (RFC 9112 section 6.3),
     // which may end in a later segment.
-    if answer_section_end(header).is_some() {
+    if header_section_end(header).is_some() {
         exchange.tunnel = true;
     } else if let Some(tail) = last_three(header) {
         exchange.tunnel_pending = Some(PendingTunnel { direction, tail });
@@ -1645,6 +1644,169 @@ DDDD"
                 output.contains("\t8\njunkMORE\n"),
                 "the answer to HEAD must carry no body: {output}"
             );
+        }
+    }
+
+    /// Follow segments without desegmentation, each sent by direction 0 or
+    /// 1, and list the tap's records as direction and length.
+    fn unsegmented_records(segments: &[(u8, &[u8])]) -> Vec<(u8, usize)> {
+        let mut state = follow("follow,http,ascii,0");
+        state.set_http_desegment(false);
+        let mut sequences = [1_u32; 2];
+        for (direction, segment) in segments {
+            let sender = usize::from(*direction != 0);
+            let stream = if sender == 0 {
+                key(0, 1, 2)
+            } else {
+                reverse_key(0, 2, 1)
+            };
+            let sequence = sequences.get(sender).copied().unwrap_or(1);
+            let acknowledgement = sequences.get(sender ^ 1).copied().unwrap_or(1);
+            state.tcp_event(stream, *direction, sequence, acknowledgement, segment);
+            if let Some(next) = sequences.get_mut(sender) {
+                *next = next.wrapping_add(u32::try_from(segment.len()).unwrap_or(u32::MAX));
+            }
+        }
+        state
+            .records
+            .iter()
+            .map(|record| (record.direction, record.data.len()))
+            .collect()
+    }
+
+    #[test]
+    fn a_body_segment_keeps_its_empty_lines_in_one_record() {
+        // A segment that opens with neither a start line nor a field line
+        // (RFC 9112 section 5) is file data, so an empty line inside it does
+        // not end a header section, whatever its line terminators.
+        let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        for body in [
+            &b"line one\n\nline two\n\nline three\n"[..],
+            b"line one\r\n\r\nline two\r\n\r\n",
+            b"bad name: x\r\n\r\nmore",
+        ] {
+            let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            let records = unsegmented_records(&[(0, request), (1, header.as_bytes()), (1, body)]);
+            assert_eq!(
+                records,
+                [
+                    (0, request.len()),
+                    (1, header.len()),
+                    (1, 0),
+                    (1, body.len())
+                ],
+                "{body:?}"
+            );
+        }
+        // Bytes after a complete message in its segment read the same way.
+        let records = unsegmented_records(&[
+            (0, request),
+            (
+                1,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokjunk\r\n\r\nmore",
+            ),
+        ]);
+        assert_eq!(records, [(0, request.len()), (1, 38), (1, 2), (1, 12)]);
+    }
+
+    #[test]
+    fn a_start_line_inside_a_body_segment_opens_nothing() {
+        // The CONNECT line is body text, so the 200 that follows answers the
+        // POST and opens no tunnel; the next exchange is still followed.
+        for body in [
+            &b"intro\n\nCONNECT h:443 HTTP/1.1\n\n"[..],
+            b"intro\r\n\r\nCONNECT h:443 HTTP/1.1\r\n\r\n",
+        ] {
+            let post = format!(
+                "POST /doc HTTP/1.1\r\nHost: h\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let records = unsegmented_records(&[
+                (0, post.as_bytes()),
+                (0, body),
+                (1, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+                (0, b"GET /after HTTP/1.1\r\nHost: h\r\n\r\n"),
+                (1, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nlater"),
+            ]);
+            assert_eq!(
+                records,
+                [
+                    (0, post.len()),
+                    (0, 0),
+                    (0, body.len()),
+                    (1, 38),
+                    (1, 2),
+                    (0, 32),
+                    (1, 38),
+                    (1, 5)
+                ],
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_segment_opening_with_a_field_line_is_a_header_section() {
+        // Field lines that continue a header section from an earlier segment
+        // end at its empty line, a bare LF one included (RFC 9112 section
+        // 2.2), and their framing bounds the body after them.
+        let records = unsegmented_records(&[
+            (0, b"POST /c HTTP/1.1\r\nHo"),
+            (0, b"st: h\r\nContent-Length: 4\r\n\r\nbody"),
+        ]);
+        assert_eq!(records, [(0, 20), (0, 28), (0, 4)]);
+        let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let records = unsegmented_records(&[
+            (0, request),
+            (1, b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n"),
+            (1, b"Key: v\n\nmore"),
+        ]);
+        assert_eq!(
+            records,
+            [(0, request.len()), (1, 39), (1, 0), (1, 8), (1, 4)]
+        );
+        // A cut before a field line's CRLF leaves the one leading CRLF that
+        // is ignored before a message head (RFC 9112 section 2.2).
+        let records = unsegmented_records(&[
+            (0, b"POST /v HTTP/1.1\r\nHost: h"),
+            (0, b"\r\nContent-Length: 4\r\n\r\nbody"),
+        ]);
+        assert_eq!(records, [(0, 25), (0, 23), (0, 4)]);
+        let records = unsegmented_records(&[
+            (0, request),
+            (1, b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n"),
+            (1, b"\r\nKey: v\r\n\r\nmore"),
+        ]);
+        assert_eq!(
+            records,
+            [(0, request.len()), (1, 39), (1, 0), (1, 12), (1, 4)]
+        );
+        // A cut between CR and LF leaves a bare LF, which is not ignored.
+        let records = unsegmented_records(&[
+            (0, b"POST /x HTTP/1.1\r\nHost: h\r"),
+            (0, b"\nContent-Length: 4\r\n\r\nbody"),
+        ]);
+        assert_eq!(records, [(0, 26), (0, 26)]);
+    }
+
+    #[test]
+    fn one_leading_crlf_before_a_status_line_is_ignored() {
+        // RFC 9112 section 2.2: one empty line before a start line is
+        // ignored, so the answer's header section ends at its own empty
+        // line. A second empty line, or a bare LF, leaves file data.
+        let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let answers = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok\
+                        HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nz";
+        let answer = |lead: &[u8]| [lead, answers].concat();
+        let records = unsegmented_records(&[(0, request), (1, &answer(b"\r\n"))]);
+        assert_eq!(
+            records,
+            [(0, request.len()), (1, 40), (1, 2), (1, 38), (1, 1)]
+        );
+        for lead in [&b"\r\n\r\n"[..], b"\n"] {
+            let answer = answer(lead);
+            let records = unsegmented_records(&[(0, request), (1, &answer)]);
+            assert_eq!(records, [(0, request.len()), (1, answer.len())], "{lead:?}");
         }
     }
 

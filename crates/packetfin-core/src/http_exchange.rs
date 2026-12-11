@@ -187,15 +187,13 @@ impl ConnectionExchange {
     }
 
     fn sender(&self, direction: usize) -> &Sender {
-        self.senders
-            .get(direction)
-            .unwrap_or_else(|| unreachable!("a direction is zero or one"))
+        let [first, second] = &self.senders;
+        if direction == 0 { first } else { second }
     }
 
     fn sender_mut(&mut self, direction: usize) -> &mut Sender {
-        self.senders
-            .get_mut(direction)
-            .unwrap_or_else(|| unreachable!("a direction is zero or one"))
+        let [first, second] = &mut self.senders;
+        if direction == 0 { first } else { second }
     }
 }
 

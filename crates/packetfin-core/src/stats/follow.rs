@@ -639,9 +639,11 @@ impl State {
             self.push(direction, pdu.data.to_vec());
             return;
         };
-        let Some((header, body)) = pdu.data.split_at_checked(framing.header_len) else {
-            return;
-        };
+        // The framer found the header section inside the PDU.
+        let (header, body) = pdu
+            .data
+            .split_at_checked(framing.header_len)
+            .unwrap_or((pdu.data, &[]));
         self.push(direction, header.to_vec());
         if !body.is_empty() {
             let record = if framing.body == BodyPlan::Chunked {

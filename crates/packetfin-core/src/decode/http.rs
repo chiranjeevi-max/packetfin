@@ -173,20 +173,17 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
         let event = parsed.start().event(answer);
         let matched =
             exchange.and_then(|key| record_exchange(context, key, event, parsed.request()));
-        let message = match parsed {
-            Parsed::Message(message) => *message,
-            Parsed::Refused { consumed: 0, .. } => break,
-            Parsed::Refused { consumed, .. } => {
-                // The header budget limits display, not the message extent.
-                offset = offset.saturating_add(consumed);
-                continue;
+        let consumed = match parsed {
+            Parsed::Message(message) => {
+                if !decoded {
+                    enter_layer(context);
+                    decoded = true;
+                }
+                emit_message(context, parent, *message, matched.as_ref(), &mut info)
             }
+            // The header budget limits display, not the message extent.
+            Parsed::Refused { consumed, .. } => consumed,
         };
-        if !decoded {
-            enter_layer(context);
-            decoded = true;
-        }
-        let consumed = emit_message(context, parent, message, matched.as_ref(), &mut info);
         if consumed == 0 {
             break;
         }
@@ -1370,6 +1367,9 @@ fn conversation(context: &DecodeContext<'_>) -> Option<ConversationKey> {
 }
 
 /// Apply a message the framer delimited but the decoder never reads.
+///
+/// The TLS plaintext path reaches this before its own policy check, so the
+/// HTTP policy is checked here.
 pub(crate) fn observe_skipped(context: &mut DecodeContext<'_>, event: HttpExchangeEvent) {
     if !context.quoted
         && context.options.policy.enabled(fields::Protocol::Http)

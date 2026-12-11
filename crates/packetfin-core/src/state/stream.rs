@@ -893,7 +893,7 @@ impl SessionState {
             .unwrap_or_default();
         let answered = conversation.pending.apply(event, request);
         conversation.tunnel |= event.opens_tunnel();
-        if conversation.tunnel || conversation.pending.metadata().is_some() {
+        if conversation.tunnel || conversation.pending.is_outstanding() {
             self.http.put_with(&mut self.budget, key, conversation);
         }
         answered

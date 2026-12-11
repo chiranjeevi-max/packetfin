@@ -83,6 +83,11 @@ impl<T> PendingRequest<T> {
             .map_or(RequestMethod::Other, |(answer, _)| *answer)
     }
 
+    /// Whether a request still waits for its final response.
+    pub(crate) fn is_outstanding(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(crate) fn metadata(&self) -> Option<&T> {
         self.pending.as_ref().map(|(_, metadata)| metadata)
     }
@@ -194,10 +199,10 @@ impl Side<'_> {
     /// The method of the request that this side's next response answers.
     pub(crate) fn answer(&self) -> RequestMethod {
         let peer = self.exchange.sender(self.direction ^ 1);
-        match (peer.request.metadata(), peer.head) {
-            (None, HeadStart::Waiting) => RequestMethod::Head,
-            _ => peer.request.answer(),
+        if !peer.request.is_outstanding() && peer.head == HeadStart::Waiting {
+            return RequestMethod::Head;
         }
+        peer.request.answer()
     }
 
     /// This side's front message opens with a HEAD start line. The framer
@@ -298,14 +303,18 @@ mod tests {
         let response = |status| MessageStart::Response(status).event(RequestMethod::Other);
         let mut slot = PendingRequest::default();
         assert_eq!(slot.apply(response(200), || 0), None);
+        assert!(!slot.is_outstanding());
         assert_eq!(
             slot.apply(HttpExchangeEvent::Request(RequestMethod::Head), || 7),
             None
         );
+        assert!(slot.is_outstanding());
         assert_eq!(slot.answer(), RequestMethod::Head);
         assert_eq!(slot.apply(response(103), || 0), Some(7));
+        assert!(slot.is_outstanding());
         assert_eq!(slot.answer(), RequestMethod::Head);
         assert_eq!(slot.apply(response(200), || 0), Some(7));
+        assert!(!slot.is_outstanding());
         assert_eq!(slot.answer(), RequestMethod::Other);
         assert_eq!(slot.apply(response(200), || 0), None);
     }

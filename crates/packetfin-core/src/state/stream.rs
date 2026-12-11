@@ -1815,10 +1815,8 @@ impl StreamBuffer {
         }
         let covered = contiguous.min(fin_end);
         let (framer, window) = self.http1();
-        let Some(message) = framer
-            .message(window, side)
-            .filter(|message| message.framing.header_len <= covered)
-        else {
+        let (_, message) = framer.frame(window, None, side);
+        let Some(message) = message.filter(|message| message.framing.header_len <= covered) else {
             return;
         };
         // RFC 9112 section 6.3 cases 5 and 8 end a response at FIN. Other
@@ -1902,7 +1900,7 @@ impl StreamBuffer {
                 return;
             }
             let (extent, http_message) = self.frame_length(ulp, state.fin_end, side);
-            let (length, continuation, last) = match extent {
+            let (length, last) = match extent {
                 FrameLength::NeedMore => {
                     self.add_partial(state, None, http_message, report);
                     return;
@@ -1943,9 +1941,10 @@ impl StreamBuffer {
                     self.refuse(side);
                     return;
                 }
-                FrameLength::Complete(length) => (length, false, false),
-                FrameLength::Final(length) => (length, false, true),
-                FrameLength::Continuation(length) => (length, true, false),
+                FrameLength::Complete(length) | FrameLength::Continuation(length) => {
+                    (length, false)
+                }
+                FrameLength::Final(length) => (length, true),
             };
             if length == 0 || self.covered_prefix() < length {
                 self.add_partial(state, Some(length), http_message, report);
@@ -1975,9 +1974,7 @@ impl StreamBuffer {
                 });
             let pdu_size =
                 |exposed: bool| exposed.then(|| u32::try_from(length).unwrap_or(u32::MAX));
-            let http_message = http_message
-                .filter(|_| !continuation)
-                .map(|message| complete_message(side, message));
+            let http_message = http_message.map(|message| complete_message(side, message));
             if standalone {
                 let difference = pdu_start.wrapping_sub(segment_sequence) as i32;
                 let offset = usize::try_from(difference).unwrap_or(0);

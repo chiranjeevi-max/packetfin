@@ -61,7 +61,7 @@ struct Header {
 }
 
 /// Where a message ends, as its framing says (RFC 9112 section 6.3).
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum MessageEnd {
     /// At this offset in the window.
     At(usize),
@@ -82,6 +82,30 @@ enum MessageEnd {
     Unframed,
 }
 
+/// Where the stream's end stands against the covered window.
+#[derive(Clone, Copy, Debug)]
+enum StreamEnd {
+    /// FIN arrived and the covered prefix reaches it, at this offset.
+    Reached(usize),
+    /// FIN arrived, but bytes before it are still missing.
+    Unreached,
+    /// No FIN yet, and the window can still grow.
+    Open,
+    /// No FIN yet, and the window already holds the reassembly limit.
+    Full,
+}
+
+impl StreamEnd {
+    fn of(covered: usize, fin_end: Option<usize>, limit: usize) -> Self {
+        match fin_end {
+            Some(end) if covered >= end => Self::Reached(end),
+            Some(_) => Self::Unreached,
+            None if covered >= limit => Self::Full,
+            None => Self::Open,
+        }
+    }
+}
+
 impl Http1Framer {
     /// Delimit the message `side` sends at the front of `window`, the covered
     /// bytes from its first byte: where it ends, and its framing and exchange
@@ -93,27 +117,32 @@ impl Http1Framer {
         fin_end: Option<usize>,
         side: &mut Side<'_>,
     ) -> (FrameLength, Option<HttpMessageFrame>) {
-        let message = self.message(window, side);
-        (self.length(window, fin_end, side.answer()), message)
-    }
-
-    /// The framing and exchange event of the message `side` sends at the
-    /// front of `window`, once its header section is buffered.
-    pub(super) fn message(
-        &mut self,
-        window: &[u8],
-        side: &mut Side<'_>,
-    ) -> Option<HttpMessageFrame> {
         self.scan(window, side);
-        let header = self.header?;
+        let covered = window.len();
+        if self.continuation == Some(true) {
+            // Bytes that cannot begin a message are a "file data"
+            // continuation. A complete first line is enough; the continuation
+            // consumes the rest of the available bytes.
+            return (FrameLength::Continuation(covered), None);
+        }
+        // A window cut at the stream's FIN can end inside a header section
+        // found before the cut.
+        let Some(header) = self.header.filter(|header| header.end <= covered) else {
+            return (unterminated(covered), None);
+        };
         let answer = side.answer();
-        Some(HttpMessageFrame {
+        let plan = header.framing.body_plan(answer);
+        let limit = Ulp::Http.pdu_limit();
+        let end = self.message_end(window, header, plan, limit);
+        let stream = StreamEnd::of(covered, fin_end, limit);
+        let message = HttpMessageFrame {
             framing: HttpFraming {
                 header_len: header.end,
-                body: header.framing.body_plan(answer),
+                body: plan,
             },
             exchange: self.start.map(|start| start.event(answer)),
-        })
+        };
+        (length(end, header.end, stream, covered), Some(message))
     }
 
     /// Advance the scans over `window`.
@@ -173,110 +202,15 @@ impl Http1Framer {
         }
     }
 
-    /// Where the message in the scanned `window` ends: the header section
-    /// plus its content-length or chunked body.
-    fn length(
-        &mut self,
-        window: &[u8],
-        fin_end: Option<usize>,
-        answer: RequestMethod,
-    ) -> FrameLength {
-        let covered = window.len();
-        let limit = Ulp::Http.pdu_limit();
-        if self.continuation == Some(true) {
-            // Bytes that cannot begin a message are a "file data"
-            // continuation. A complete first line is enough; the continuation
-            // consumes the rest of the available bytes.
-            return FrameLength::Continuation(covered);
-        }
-        let Some(header) = self.header.filter(|header| header.end <= covered) else {
-            // The shared header cap counts the start line as well as the
-            // field lines, like the decoder. Waiting past it could never
-            // produce a header the decoder accepts.
-            if covered >= limit {
-                // A header that never terminates cannot be resynchronised.
-                return if covered > MAX_HEADER_BYTES {
-                    FrameLength::FatalOversized("1 MiB header")
-                } else {
-                    FrameLength::FatalOversized(Ulp::Http.pdu_limit_label())
-                };
-            }
-            return FrameLength::NeedMore;
-        };
-        let header_end = header.end;
-        let end = self.message_end(window, header, answer, limit);
-        // The stream's end, once the covered prefix reaches it; a gap before
-        // it frames nothing.
-        let closed = fin_end.filter(|end| covered >= *end);
-        if header_end > MAX_HEADER_BYTES {
-            // The decoder will not accept this header, but its framing still
-            // says where the message ends. Skip the whole message; never hand
-            // partial framing to the decoder.
-            let skip = |length, last| FrameLength::Oversized {
-                length,
-                reason: "1 MiB header",
-                last,
-            };
-            return match end {
-                MessageEnd::At(end) => skip(end, false),
-                // Nothing after a 2xx answer to CONNECT is a message.
-                MessageEnd::Tunnel => skip(header_end, true),
-                MessageEnd::Close | MessageEnd::Pending => match closed {
-                    Some(end) => skip(end, false),
-                    None if fin_end.is_none() && covered >= limit => {
-                        FrameLength::FatalOversized("1 MiB header")
-                    }
-                    None => FrameLength::NeedMore,
-                },
-                // An end that cannot be found cannot be skipped to.
-                MessageEnd::TooLarge | MessageEnd::BrokenChunks | MessageEnd::Unframed => {
-                    FrameLength::FatalOversized("1 MiB header")
-                }
-            };
-        }
-        match end {
-            // Only a declared length can pass the limit. Skip to its end so a
-            // later message on the same connection still decodes.
-            MessageEnd::At(end) if end > limit => FrameLength::Oversized {
-                length: end,
-                reason: Ulp::Http.pdu_limit_label(),
-                last: false,
-            },
-            MessageEnd::At(end) => FrameLength::Complete(end),
-            // The answer keeps the bytes already buffered, and neither
-            // direction frames a message again.
-            MessageEnd::Tunnel => FrameLength::Final(covered),
-            // Reassembled silently until FIN: waiting keeps a split capture
-            // and a one-segment capture identical.
-            MessageEnd::Close => closed.map_or(FrameLength::NeedMore, FrameLength::Complete),
-            MessageEnd::Pending => match closed {
-                Some(end) => FrameLength::Complete(end),
-                None if fin_end.is_none() && covered >= limit => {
-                    FrameLength::FatalOversized(Ulp::Http.pdu_limit_label())
-                }
-                None => FrameLength::NeedMore,
-            },
-            MessageEnd::TooLarge => FrameLength::FatalOversized(Ulp::Http.pdu_limit_label()),
-            // A broken chunked body ends at the stream's end once that is
-            // known, so a split capture frames it like a one-segment one.
-            MessageEnd::BrokenChunks if fin_end.is_some() => {
-                closed.map_or(FrameLength::NeedMore, FrameLength::Complete)
-            }
-            // Otherwise the covered prefix is the message, and the direction
-            // stops: no later message boundary can be found.
-            MessageEnd::BrokenChunks | MessageEnd::Unframed => FrameLength::Final(covered),
-        }
-    }
-
     /// Where the framing of the message in `window` says it ends.
     fn message_end(
         &mut self,
         window: &[u8],
         header: Header,
-        answer: RequestMethod,
+        plan: BodyPlan,
         limit: usize,
     ) -> MessageEnd {
-        match header.framing.body_plan(answer) {
+        match plan {
             BodyPlan::Empty => MessageEnd::At(header.end),
             BodyPlan::Fixed(length) => MessageEnd::At(header.end.saturating_add(length)),
             BodyPlan::Chunked => self.chunked_body_end(window, header.end, limit),
@@ -365,6 +299,88 @@ pub(super) fn start_line(window: &[u8]) -> Vec<u8> {
     prefix.get(..end).unwrap_or_default().to_vec()
 }
 
+/// How the reassembler takes a message whose header section ends at
+/// `header_end`, where its framing puts the end and where the stream's end
+/// stands. `covered` is the window's length.
+fn length(end: MessageEnd, header_end: usize, stream: StreamEnd, covered: usize) -> FrameLength {
+    if header_end > MAX_HEADER_BYTES {
+        // The decoder will not accept this header, but its framing still says
+        // where the message ends. Skip the whole message; never hand partial
+        // framing to the decoder.
+        let skip = |length, last| FrameLength::Oversized {
+            length,
+            reason: "1 MiB header",
+            last,
+        };
+        return match (end, stream) {
+            (MessageEnd::At(end), _) => skip(end, false),
+            // Nothing after a 2xx answer to CONNECT is a message.
+            (MessageEnd::Tunnel, _) => skip(header_end, true),
+            (MessageEnd::Close | MessageEnd::Pending, StreamEnd::Reached(end)) => skip(end, false),
+            (MessageEnd::Close | MessageEnd::Pending, StreamEnd::Unreached | StreamEnd::Open) => {
+                FrameLength::NeedMore
+            }
+            // An end that cannot be found cannot be skipped to.
+            (MessageEnd::Close | MessageEnd::Pending, StreamEnd::Full)
+            | (MessageEnd::TooLarge | MessageEnd::BrokenChunks | MessageEnd::Unframed, _) => {
+                FrameLength::FatalOversized("1 MiB header")
+            }
+        };
+    }
+    let label = Ulp::Http.pdu_limit_label();
+    match (end, stream) {
+        // Only a declared length can pass the limit. Skip to its end so a
+        // later message on the same connection still decodes.
+        (MessageEnd::At(end), _) if end > Ulp::Http.pdu_limit() => FrameLength::Oversized {
+            length: end,
+            reason: label,
+            last: false,
+        },
+        (MessageEnd::At(end), _) => FrameLength::Complete(end),
+        // The answer keeps the bytes already buffered, and neither direction
+        // frames a message again.
+        (MessageEnd::Tunnel, _) => FrameLength::Final(covered),
+        (
+            MessageEnd::Close | MessageEnd::Pending | MessageEnd::BrokenChunks,
+            StreamEnd::Reached(end),
+        ) => FrameLength::Complete(end),
+        // Reassembled silently until FIN, even at the limit: waiting keeps a
+        // split capture and a one-segment capture identical, and the window
+        // bound skips a body that outgrows it.
+        (MessageEnd::Close, _) => FrameLength::NeedMore,
+        (MessageEnd::Pending, StreamEnd::Unreached | StreamEnd::Open) => FrameLength::NeedMore,
+        (MessageEnd::Pending, StreamEnd::Full) | (MessageEnd::TooLarge, _) => {
+            FrameLength::FatalOversized(label)
+        }
+        // A broken chunked body ends at the stream's end once that is known,
+        // so a split capture frames it like a one-segment one.
+        (MessageEnd::BrokenChunks, StreamEnd::Unreached) => FrameLength::NeedMore,
+        // Otherwise the covered prefix is the message, and the direction
+        // stops: no later message boundary can be found.
+        (MessageEnd::BrokenChunks, StreamEnd::Open | StreamEnd::Full)
+        | (MessageEnd::Unframed, _) => FrameLength::Final(covered),
+    }
+}
+
+/// How the reassembler takes a message whose header section has not ended in
+/// the `covered` window.
+///
+/// The shared header cap counts the start line as well as the field lines,
+/// like the decoder, so waiting past it could never produce a header the
+/// decoder accepts; the window waits up to the reassembly limit, and a header
+/// that has not ended by then cannot be resynchronised.
+fn unterminated(covered: usize) -> FrameLength {
+    const _: () = assert!(
+        MAX_HEADER_BYTES < super::MAX_HTTP_MESSAGE_BYTES,
+        "a window at the limit holds more than the header cap"
+    );
+    if covered >= Ulp::Http.pdu_limit() {
+        FrameLength::FatalOversized("1 MiB header")
+    } else {
+        FrameLength::NeedMore
+    }
+}
+
 /// The index of the first LF in `window` at or after `start`.
 fn find_newline(window: &[u8], start: usize) -> Option<usize> {
     window
@@ -429,6 +445,18 @@ mod tests {
     }
 
     #[test]
+    fn a_continuation_carries_no_framing() {
+        // Bytes whose first line is no start line are file data, even when an
+        // empty line later in them would end a header section.
+        let data = b"junk line\r\n\r\nmore";
+        let mut exchange = answering(RequestMethod::Other);
+        let mut framer = Http1Framer::default();
+        let (length, framed) = framer.frame(data, None, &mut exchange.side(SERVER));
+        assert!(matches!(length, FrameLength::Continuation(end) if end == data.len()));
+        assert_eq!(framed, None);
+    }
+
+    #[test]
     fn the_start_line_is_read_from_the_window_alone() {
         assert_eq!(
             start_line(b"HTTP/1.1 200 OK\r\nA: b\r\n"),
@@ -455,9 +483,8 @@ mod tests {
         let mut framer = Http1Framer::default();
         for end in 1..=message.len() {
             let window = message.get(..end).unwrap_or_default();
-            let framed = framer
-                .message(window, &mut exchange.side(CLIENT))
-                .map(|frame| frame.framing);
+            let (_, framed) = framer.frame(window, None, &mut exchange.side(CLIENT));
+            let framed = framed.map(|frame| frame.framing);
             let expected = (end >= header_len).then_some(HttpFraming {
                 header_len,
                 body: BodyPlan::Empty,
@@ -475,7 +502,8 @@ mod tests {
         let mut exchange = ConnectionExchange::default();
         let mut framer = Http1Framer::default();
         let head = b"HEAD / HTTP/1.1\r\nHo";
-        assert_eq!(framer.message(head, &mut exchange.side(CLIENT)), None);
+        let (_, framed) = framer.frame(head, None, &mut exchange.side(CLIENT));
+        assert_eq!(framed, None);
         assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
     }
 

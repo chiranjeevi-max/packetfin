@@ -1690,7 +1690,7 @@ impl StreamBuffer {
             // same connection still decodes.
             report.oversized = Some(ulp.pdu_limit_label());
             report.error_frame = Some(frame);
-            self.skip_pdu(sequence, end, None, side);
+            self.skip_pdu(sequence, end, None, side, &mut report);
             return report;
         }
         self.ensure(end, window_limit);
@@ -1921,7 +1921,7 @@ impl StreamBuffer {
                         }
                         continue;
                     }
-                    self.skip_pdu(segment_sequence, length, event, side);
+                    self.skip_pdu(segment_sequence, length, event, side, report);
                     return;
                 }
                 FrameLength::FatalOversized(label) => {
@@ -2060,14 +2060,22 @@ impl StreamBuffer {
     }
 
     /// Skip a message whose end lies beyond the window, keeping it pending
-    /// until that end arrives. A skip without an event completes nothing
-    /// there, so the exchange drops the message now.
+    /// until that end arrives.
+    ///
+    /// The exchange holds one outstanding request per direction, so an event
+    /// is applied where it cannot displace another. Responses answer requests
+    /// in order (RFC 9112 section 9.3.2), so a skipped response settles its
+    /// request now, before one pipelined behind it arrives. A request becomes
+    /// outstanding when its end arrives, so one sent before a skipped request
+    /// frames its answer until then. A skip without an event completes
+    /// nothing, so the exchange drops the message now.
     fn skip_pdu(
         &mut self,
         sequence: u32,
         length: usize,
         event: Option<HttpExchangeEvent>,
         side: &mut Side<'_>,
+        report: &mut ReassemblyReport,
     ) {
         let start = self.start.unwrap_or(sequence);
         // TCP sequence comparisons cannot order a skip across half the
@@ -2078,6 +2086,13 @@ impl StreamBuffer {
         else {
             self.refuse(side);
             return;
+        };
+        let event = match event {
+            Some(HttpExchangeEvent::Response { .. }) => {
+                self.report_http_skip(event, side, report);
+                None
+            }
+            event => event,
         };
         if event.is_some() {
             self.reset();
@@ -4135,7 +4150,15 @@ mod tests {
         let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n");
         let outcome = buffer.insert(100, header.as_bytes(), 1);
         assert_eq!(outcome.oversized, Some("64 MiB HTTP"));
-        assert!(outcome.actions.is_empty());
+        assert!(matches!(
+            outcome.actions.as_slice(),
+            [PduAction::HttpSkipped {
+                event: HttpExchangeEvent::Response {
+                    status: 200,
+                    answer: RequestMethod::Other,
+                },
+            }]
+        ));
         assert!(!buffer.has_pending());
         assert!(!buffer.refused);
         let next = 100_u32
@@ -4144,15 +4167,7 @@ mod tests {
         let outcome = buffer.insert(next, small, 2);
         assert!(matches!(
             outcome.actions.as_slice(),
-            [
-                PduAction::HttpSkipped {
-                    event: HttpExchangeEvent::Response {
-                        status: 200,
-                        answer: RequestMethod::Other,
-                    },
-                },
-                PduAction::Standalone { data, .. },
-            ] if data.as_slice() == small
+            [PduAction::Standalone { data, .. }] if data.as_slice() == small
         ));
     }
 
@@ -4295,6 +4310,42 @@ mod tests {
             return;
         };
         assert_eq!(data, small);
+    }
+
+    #[test]
+    fn a_skipped_response_answers_its_request_before_a_pipelined_one() {
+        // Responses answer requests in order (RFC 9112 section 9.3.2): the
+        // skipped one answers the GET, so the HEAD sent while its body is in
+        // flight frames the next.
+        let mut connection = Connection::new();
+        connection.send(0, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        let mut response = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        response.resize(response.len().saturating_add(MAX_HEADER_BYTES), b'a');
+        response.extend_from_slice(b"\r\nContent-Length: 40000\r\n\r\n0123456789");
+        let report = connection.send(1, &response);
+        assert_eq!(report.oversized, Some("1 MiB header"));
+        connection.send(0, b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        let mut rest = vec![b'b'; 40_000 - 10];
+        rest.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+        let report = connection.send(1, &rest);
+        assert!(
+            report.actions.iter().any(|action| matches!(
+                action,
+                PduAction::Standalone {
+                    http_message: Some(HttpMessageFrame {
+                        framing: HttpFraming {
+                            body: BodyPlan::Empty,
+                            ..
+                        },
+                        ..
+                    }),
+                    ..
+                }
+            )),
+            "{:?}",
+            report.actions
+        );
     }
 
     #[test]

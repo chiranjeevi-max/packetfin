@@ -31462,6 +31462,20 @@ impl<'a> ObjectConnection<'a> {
         Ok(())
     }
 
+    /// Repeat bytes at an already-used client sequence (a retransmission).
+    fn client_at(&mut self, sequence: u32, payload: &[u8]) -> Result<(), String> {
+        self.frames.push(tcp_payload_between(
+            T20_CLIENT,
+            T20_SERVER,
+            self.client_port,
+            80,
+            sequence,
+            self.server_sequence,
+            payload,
+        )?);
+        Ok(())
+    }
+
     /// Repeat bytes at an already-used server sequence (a conflicting overlap).
     fn server_at(&mut self, sequence: u32, payload: &[u8]) -> Result<(), String> {
         self.frames.push(tcp_payload_between(
@@ -37324,6 +37338,20 @@ fn build_http_framing_rfc() -> Result<Vec<u8>, String> {
         let mut connection = ObjectConnection::new(&mut frames, 40_623);
         connection.client(b"HEAD /mixed HTTP/1.1\r\nHost: h\n\r\nX-After: y\r\n\r\n")?;
         connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")?;
+    }
+
+    // A copy of a completed request arrives while the HEAD after it is still
+    // incomplete. The copy repeats consumed bytes only, so the HEAD still
+    // frames its answer, which carries no body despite its Content-Length
+    // (RFC 9112 section 6.3 case 1).
+    {
+        let get = b"GET /first HTTP/1.1\r\nHost: h\r\n\r\n";
+        let mut connection = ObjectConnection::new(&mut frames, 40_624);
+        let sequence = connection.client_sequence;
+        connection.client(&[get.as_slice(), b"HEAD /second HTTP/1.1\r\nHost:"].concat())?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst")?;
+        connection.client_at(sequence, get)?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n")?;
     }
 
     link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)

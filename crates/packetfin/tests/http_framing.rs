@@ -694,3 +694,17 @@ fn a_framed_request_the_decoder_cannot_read_still_pairs_its_answer() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn a_retransmitted_request_keeps_the_head_framing() -> Result<(), String> {
+    for options in [&[][..], &["-2"]] {
+        let rows = field_rows_where(
+            options,
+            &["frame.number", "http.response.code", "http.file_data"],
+        )?;
+        let response = row(&rows, "77")?;
+        assert_eq!(column(response, 1)?, "200", "{options:?}");
+        assert_eq!(column(response, 2)?, "", "{options:?}");
+    }
+    Ok(())
+}

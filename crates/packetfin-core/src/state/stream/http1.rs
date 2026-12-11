@@ -11,7 +11,7 @@ use super::{FrameLength, Ulp};
 use crate::http_exchange::{MessageStart, Side};
 use crate::http_syntax::{
     BodyPlan, ChunkScanner, ChunkStep, Framing, HttpFraming, MAX_HEADER_BYTES, RequestMethod,
-    continuation, header_section_end, parse_start_line,
+    continuation, header_section_end, parse_start_line, probe_start,
 };
 use crate::state::HttpMessageFrame;
 
@@ -24,9 +24,10 @@ pub(super) struct Http1Framer {
     start: Option<MessageStart>,
     /// Prefix examined for `first_newline` with no match.
     newline_scan: usize,
-    /// Index of the first LF at or after the continuation probe.
-    continuation_newline: Option<usize>,
-    /// Prefix examined for `continuation_newline`.
+    /// Whether the message is a continuation, decided once the first line
+    /// after one leading CRLF is complete.
+    continuation: Option<bool>,
+    /// Prefix examined for that line's LF with no match.
     continuation_scan: usize,
     /// The header section, once its empty line arrived.
     header: Option<Header>,
@@ -44,6 +45,9 @@ pub(super) struct Http1Framer {
     /// New chunked scanners built for the message (tests only).
     #[cfg(test)]
     chunk_scans: usize,
+    /// Continuation verdicts computed for the message (tests only).
+    #[cfg(test)]
+    continuation_probes: usize,
 }
 
 /// A complete header section.
@@ -88,20 +92,19 @@ impl Http1Framer {
                 None => self.newline_scan = end,
             }
         }
-        // The continuation probe skips one leading CRLF.
-        let probe_start = if window.starts_with(b"\r\n") { 2 } else { 0 };
-        if self
-            .continuation_newline
-            .is_some_and(|index| index < probe_start)
-        {
-            self.continuation_newline = None;
-            self.continuation_scan = self.continuation_scan.max(probe_start);
-        }
-        if self.continuation_newline.is_none() {
-            let start = self.continuation_scan.max(probe_start);
+        // The verdict depends only on the bytes up to that line's LF, which
+        // never change for this message, so the line is parsed once.
+        if self.continuation.is_none() {
+            let start = self.continuation_scan.max(probe_start(window));
             if start < end {
                 match find_newline(window, start) {
-                    Some(newline) => self.continuation_newline = Some(newline),
+                    Some(newline) => {
+                        #[cfg(test)]
+                        {
+                            self.continuation_probes = self.continuation_probes.saturating_add(1);
+                        }
+                        self.continuation = Some(continuation(window, Some(newline)).is_some());
+                    }
                     None => self.continuation_scan = end,
                 }
             }
@@ -179,7 +182,7 @@ impl Http1Framer {
     ) -> FrameLength {
         let covered = window.len();
         let limit = Ulp::Http.pdu_limit();
-        if continuation(window, self.continuation_newline).is_some() {
+        if self.continuation == Some(true) {
             // Bytes that cannot begin a message are a "file data"
             // continuation. A complete first line is enough; the continuation
             // consumes the rest of the available bytes.
@@ -536,6 +539,31 @@ mod tests {
                 last: true,
             } if length == answer.len()
         ));
+    }
+
+    #[test]
+    fn a_long_first_line_is_judged_once() {
+        // Whether the window is a continuation depends only on its first
+        // line, so a hostile line arriving one octet per segment must not be
+        // parsed again on every insert.
+        let mut message = b"GET /".to_vec();
+        message.resize(4096, b'a');
+        message.extend_from_slice(b" HTTP/1.1\r\nHost: h\r\n\r\n");
+        let mut exchange = ConnectionExchange::default();
+        let mut framer = Http1Framer::default();
+        for end in 1..=message.len() {
+            let window = message.get(..end).unwrap_or_default();
+            framer.scan(window, &mut exchange.side(CLIENT));
+            let _ = framer.length(window, None, RequestMethod::Other);
+        }
+        assert!(matches!(
+            framer.length(&message, None, RequestMethod::Other),
+            FrameLength::Complete(end) if end == message.len()
+        ));
+        assert_eq!(
+            framer.continuation_probes, 1,
+            "the first line was judged again"
+        );
     }
 
     #[test]

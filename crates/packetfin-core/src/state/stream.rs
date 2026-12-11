@@ -1287,6 +1287,26 @@ pub(crate) struct ReassemblyReport {
     pub(crate) malformed: Option<&'static str>,
 }
 
+impl ReassemblyReport {
+    /// Report the event of a message the decoder will not see, if it counts.
+    fn skipped(&mut self, event: Option<HttpExchangeEvent>) {
+        if let Some(event) = event {
+            self.actions.push(PduAction::HttpSkipped { event });
+        }
+    }
+}
+
+/// Skip a message whose end the window already holds: it begins and ends
+/// at once.
+fn skip_whole(
+    event: Option<HttpExchangeEvent>,
+    side: &mut Side<'_>,
+    report: &mut ReassemblyReport,
+) {
+    report.skipped(side.skip(event));
+    report.skipped(side.skip_ended());
+}
+
 /// One contribution to the buffered byte window.
 #[derive(Clone, Debug)]
 struct Contribution {
@@ -1613,9 +1633,7 @@ impl StreamBuffer {
             }
             self.skip_end = None;
             self.frontier = Some(end);
-            if let Some(event) = side.skip_ended() {
-                report.actions.push(PduAction::HttpSkipped { event });
-            }
+            report.skipped(side.skip_ended());
         }
         if payload.is_empty() {
             if fin {
@@ -1816,7 +1834,7 @@ impl StreamBuffer {
         if let FrameLength::Oversized { reason, .. } = length {
             report.oversized = Some(reason);
             report.error_frame = Some(frame);
-            self.report_http_skip(message.event, side, report);
+            skip_whole(message.event, side, report);
             self.clear(side);
             return;
         }
@@ -1903,12 +1921,12 @@ impl StreamBuffer {
                     report.error_frame = Some(frame);
                     let event = http_message.and_then(|message| message.event);
                     if last {
-                        self.report_http_skip(event, side, report);
+                        skip_whole(event, side, report);
                         self.refuse(side);
                         return;
                     }
                     if length > 0 && self.covered_prefix() >= length {
-                        self.report_http_skip(event, side, report);
+                        skip_whole(event, side, report);
                         self.consume(length);
                         state.contiguous_before = state.contiguous_before.saturating_sub(length);
                         if let Some(end) = state.fin_end.as_mut() {
@@ -2040,18 +2058,6 @@ impl StreamBuffer {
         }
     }
 
-    /// Apply a delimited message the decoder will not see.
-    fn report_http_skip(
-        &mut self,
-        event: Option<HttpExchangeEvent>,
-        side: &mut Side<'_>,
-        report: &mut ReassemblyReport,
-    ) {
-        if let Some(event) = event.and_then(|event| side.complete(event)) {
-            report.actions.push(PduAction::HttpSkipped { event });
-        }
-    }
-
     /// Skip a message whose end lies beyond the window until that end
     /// arrives; the exchange decides when its event counts.
     fn skip_pdu(
@@ -2073,9 +2079,7 @@ impl StreamBuffer {
             return;
         };
         self.reset();
-        if let Some(event) = side.skip(event) {
-            report.actions.push(PduAction::HttpSkipped { event });
-        }
+        report.skipped(side.skip(event));
         self.skip_end = Some(start.wrapping_add(length));
     }
 

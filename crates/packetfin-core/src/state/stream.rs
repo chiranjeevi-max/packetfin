@@ -1621,7 +1621,7 @@ impl StreamBuffer {
         }
         if payload.is_empty() {
             if fin {
-                self.finish_on_close(ulp, sequence, frame, side, &mut report);
+                self.finish_on_close(ulp, sequence, frame, file, side, &mut report);
             }
             return report;
         }
@@ -1791,6 +1791,7 @@ impl StreamBuffer {
         ulp: Ulp,
         segment_sequence: u32,
         frame: u64,
+        file: u64,
         side: &mut Side<'_>,
         report: &mut ReassemblyReport,
     ) {
@@ -1825,7 +1826,7 @@ impl StreamBuffer {
         let mut segments = self.segment_list(covered, &data);
         segments.push(PduSegment {
             frame,
-            file: frame,
+            file,
             offset: covered,
             length: 0,
             data: Bytes::default(),
@@ -4467,6 +4468,29 @@ mod tests {
             .collect();
         assert_eq!(responses.len(), 1, "{:?}", report.actions.len());
         assert_eq!(responses.first().copied(), Some(small.as_slice()));
+    }
+
+    #[test]
+    fn an_empty_fin_that_ends_a_body_keeps_its_file_number() {
+        // A two-pass recording pass renumbers frames for its read filter,
+        // while annotations stay keyed by the capture's own numbers.
+        let mut buffer = StreamBuffer::default();
+        buffer.set_ulp(Ulp::Http);
+        let mut exchange = ConnectionExchange::default();
+        let response = b"HTTP/1.1 200 OK\r\n\r\nhello";
+        buffer.insert_with_file_and_fin(100, response, 1, 11, false, &mut exchange.side(1));
+        let fin = 100_u32.wrapping_add(u32::try_from(response.len()).unwrap_or(u32::MAX));
+        let report = buffer.insert_with_file_and_fin(fin, &[], 2, 12, true, &mut exchange.side(1));
+        match report.actions.as_slice() {
+            [PduAction::Reassembled { pdu, .. }] => assert_eq!(
+                pdu.segments
+                    .iter()
+                    .map(|segment| (segment.frame, segment.file))
+                    .collect::<Vec<_>>(),
+                [(1, 11), (2, 12)]
+            ),
+            actions => unreachable!("one reassembled message: {actions:?}"),
+        }
     }
 
     #[test]

@@ -200,15 +200,10 @@ impl Side<'_> {
         }
     }
 
-    /// This side's front message opens with a HEAD start line.
-    ///
-    /// The front is scanned again after the window moves, so a start line
-    /// already answered stays answered.
+    /// This side's front message opens with a HEAD start line. The framer
+    /// reports each start line once, before any answer it frames.
     pub(crate) fn start_head(&mut self) {
-        let sender = self.exchange.sender_mut(self.direction);
-        if sender.head == HeadStart::None {
-            sender.head = HeadStart::Waiting;
-        }
+        self.exchange.sender_mut(self.direction).head = HeadStart::Waiting;
     }
 
     /// Apply a complete message this side sent, returning the event that
@@ -334,10 +329,6 @@ mod tests {
         let _ = exchange.side(SERVER).complete(response(103, Answer::Head));
         assert_eq!(exchange.side(SERVER).answer(), Answer::Head);
         let _ = exchange.side(SERVER).complete(response(200, Answer::Head));
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Other);
-
-        // A rescan of the same start line keeps the answer it already has.
-        exchange.side(CLIENT).start_head();
         assert_eq!(exchange.side(SERVER).answer(), Answer::Other);
         let head = request(Answer::Head);
         assert_eq!(exchange.side(CLIENT).complete(head), None);

@@ -36,8 +36,11 @@
 //! rather than aborting. The whole window is charged to the global state
 //! ledger, which remains the real ceiling and evicts with an expert.
 
+mod http1;
+
 use std::mem::size_of;
 
+use self::http1::Http1Framer;
 use super::HttpMessageFrame;
 use super::SessionState;
 use super::budget::StateValue;
@@ -46,10 +49,7 @@ use crate::capture::Timestamp;
 use crate::http_exchange::{
     ConnectionExchange, HttpExchangeEvent, MessageStart, PendingRequest, Side,
 };
-use crate::http_syntax::{
-    Answer, BodyPlan, ChunkScanner, ChunkStep, Framing, HttpFraming, MAX_HEADER_BYTES,
-    continuation, header_section_end, parse_start_line,
-};
+use crate::http_syntax::{Answer, BodyPlan, MAX_HEADER_BYTES, header_section_end};
 use crate::tree::Bytes;
 
 /// DNS's `dns.retransmission_timer` default in nanoseconds.
@@ -1316,8 +1316,13 @@ enum FrameLength {
     Continuation(usize),
     /// The declared length is invalid for the protocol.
     Invalid(&'static str),
-    /// Skip a PDU that exceeds a decoding limit.
-    Oversized { length: usize, reason: &'static str },
+    /// Skip a PDU that exceeds a decoding limit. A tunnel, not a message,
+    /// follows a `last` one, so the direction stops after it.
+    Oversized {
+        length: usize,
+        reason: &'static str,
+        last: bool,
+    },
     /// The message cannot be delimited within the limit; report and stop the
     /// direction rather than skipping into the middle of its body.
     FatalOversized(&'static str),
@@ -1365,34 +1370,9 @@ pub(crate) struct StreamBuffer {
     /// Maintained incrementally so a one-byte-segment flood stays linear
     /// instead of rescanning the whole window on every insert.
     contiguous: usize,
-    /// Absolute index of the pending message's first LF, once found.
-    first_newline: Option<usize>,
-    /// The validated exchange facts from that line, when it is a message.
-    http_start: Option<MessageStart>,
-    /// Absolute prefix examined for `first_newline` with no match.
-    newline_scan: usize,
-    /// Absolute index of the first LF at or after the continuation probe.
-    continuation_newline: Option<usize>,
-    /// Absolute prefix examined for `continuation_newline`.
-    continuation_scan: usize,
-    /// Absolute end of the pending header block (`\r\n\r\n`).
-    header_end: Option<usize>,
-    /// Absolute prefix examined for `header_end` with no match.
-    header_scan: usize,
-    /// Parsed framing of the pending header block.
-    header_framing: Option<Framing>,
-    /// Cursor of the pending chunked-body parser.
-    chunk_parse: Option<ChunkScanner>,
-    /// The pending chunked body's framing was already found unusable.
-    ///
-    /// The scanner cannot continue past an unusable size line or a boundary
-    /// that is not CRLF, and the message ends when the covered prefix or the
-    /// stream does. Remembering that keeps a stream being finished from
-    /// rescanning the body from its first chunk on every insert.
-    chunk_invalid: bool,
-    /// New chunked scanners built for the pending body (tests only).
-    #[cfg(test)]
-    chunk_scans: usize,
+    /// The HTTP/1.x scans of the message at the window start. Their offsets
+    /// are relative to the window, so compaction keeps them.
+    http1: Http1Framer,
     /// Contributions from segments that supplied at least one new byte.
     contributions: Vec<Contribution>,
     /// Novel payload bytes retained outside the vectors above.
@@ -1474,7 +1454,6 @@ impl StreamBuffer {
         self.data.drain(..head);
         self.covered.drain(..head.min(self.covered.len()));
         self.contiguous = self.contiguous.saturating_sub(head);
-        self.reset_http_scan();
         for contribution in &mut self.contributions {
             if contribution.offset >= head {
                 contribution.offset = contribution.offset.saturating_sub(head);
@@ -1541,7 +1520,7 @@ impl StreamBuffer {
         self.heap = 0;
         self.head = 0;
         self.contiguous = 0;
-        self.reset_http_scan();
+        self.http1 = Http1Framer::default();
     }
 
     /// Drop the pending bytes and release large allocations.
@@ -1830,14 +1809,15 @@ impl StreamBuffer {
             return;
         }
         let covered = contiguous.min(fin_end);
-        self.scan_http_prefix(side);
-        let Some(message) = self
-            .http_message(side.answer())
+        let (framer, window) = self.http1();
+        framer.scan(window, side);
+        let Some(message) = framer
+            .message(side.answer())
             .filter(|message| message.framing.header_len <= covered)
         else {
             return;
         };
-        let Some(MessageStart::Response(_)) = self.http_start else {
+        let Some(MessageStart::Response(_)) = framer.start() else {
             return;
         };
         // RFC 9112 section 6.3 cases 5 and 8 end at FIN. Other responses
@@ -1919,16 +1899,13 @@ impl StreamBuffer {
                 return;
             }
             let http_message = if ulp == Ulp::Http {
-                self.scan_http_prefix(side);
-                self.http_message(side.answer())
+                let (framer, window) = self.http1();
+                framer.scan(window, side);
+                framer.message(side.answer())
             } else {
                 None
             };
-            let extent = self.frame_length(
-                ulp,
-                state.fin_end,
-                http_message.map(|message| message.framing),
-            );
+            let extent = self.frame_length(ulp, state.fin_end, side.answer());
             let (length, continuation, last) = match extent {
                 FrameLength::NeedMore => {
                     self.add_partial(state, None, side.answer(), report);
@@ -1939,10 +1916,19 @@ impl StreamBuffer {
                     self.refuse(side);
                     return;
                 }
-                FrameLength::Oversized { length, reason } => {
+                FrameLength::Oversized {
+                    length,
+                    reason,
+                    last,
+                } => {
                     report.oversized = Some(reason);
                     report.error_frame = Some(frame);
                     let event = http_message.and_then(|message| message.exchange);
+                    if last {
+                        self.report_http_skip(event, side, report);
+                        self.refuse(side);
+                        return;
+                    }
                     if length > 0 && self.covered_prefix() >= length {
                         self.report_http_skip(event, side, report);
                         self.consume(length);
@@ -1958,11 +1944,6 @@ impl StreamBuffer {
                 FrameLength::FatalOversized(label) => {
                     report.oversized = Some(label);
                     report.error_frame = Some(frame);
-                    if let Some(message) = http_message
-                        && message.framing.body == BodyPlan::Tunnel
-                    {
-                        self.report_http_skip(message.exchange, side, report);
-                    }
                     self.refuse(side);
                     return;
                 }
@@ -2127,176 +2108,11 @@ impl StreamBuffer {
         });
     }
 
-    /// The framing and exchange event of the message at the window's
-    /// front, once its header section is buffered. `answer` frames a
-    /// response.
-    fn http_message(&self, answer: Answer) -> Option<HttpMessageFrame> {
-        let framing = HttpFraming {
-            header_len: self.relative_header_end()?,
-            body: self.header_framing?.body_plan(answer),
-        };
-        Some(HttpMessageFrame {
-            framing,
-            exchange: self.http_start.map(|start| start.event(answer)),
-        })
-    }
-
-    /// Forget the cached HTTP framing scans for the pending window.
-    fn reset_http_scan(&mut self) {
-        self.first_newline = None;
-        self.http_start = None;
-        self.newline_scan = 0;
-        self.continuation_newline = None;
-        self.continuation_scan = 0;
-        self.header_end = None;
-        self.header_scan = 0;
-        self.header_framing = None;
-        self.chunk_parse = None;
-        self.chunk_invalid = false;
-        // The bounded-rescan test counts the scanners each message builds.
-        #[cfg(test)]
-        let _ = std::mem::take(&mut self.chunk_scans);
-    }
-
-    /// Advance the HTTP framing scans to the covered prefix.
-    ///
-    /// A hostile stream of one-byte segments with no newline must not make
-    /// every insert rescan the whole window; each byte is examined once per
-    /// pending message. A HEAD start line is reported to `side` as soon as it
-    /// is found, because it already frames an answer.
-    fn scan_http_prefix(&mut self, side: &mut Side<'_>) {
-        if self.ulp != Some(Ulp::Http) {
-            return;
-        }
+    /// The HTTP/1.x framer, with the covered window it frames.
+    fn http1(&mut self) -> (&mut Http1Framer, &[u8]) {
         let covered = self.covered_prefix();
-        let end = self.head.saturating_add(covered);
-        if self.first_newline.is_none() && self.newline_scan < end {
-            let start = self.newline_scan.max(self.head);
-            match self
-                .data
-                .get(start..end)
-                .and_then(|window| window.iter().position(|byte| *byte == b'\n'))
-            {
-                Some(index) => {
-                    let newline = start.saturating_add(index);
-                    self.first_newline = Some(newline);
-                    self.http_start = self.data.get(self.head..newline).and_then(|line| {
-                        let line = line.strip_suffix(b"\r").unwrap_or(line);
-                        parse_start_line(line).as_ref().map(MessageStart::of)
-                    });
-                    if self.http_start == Some(MessageStart::Request(Answer::Head)) {
-                        side.start_head();
-                    }
-                }
-                None => self.newline_scan = end,
-            }
-        }
-        // The continuation probe skips one leading CRLF.
-        let probe_start = if self
-            .data
-            .get(self.head..self.head.saturating_add(2))
-            .is_some_and(|prefix| prefix == b"\r\n")
-        {
-            self.head.saturating_add(2)
-        } else {
-            self.head
-        };
-        if self
-            .continuation_newline
-            .is_some_and(|index| index < probe_start)
-        {
-            self.continuation_newline = None;
-            self.continuation_scan = self.continuation_scan.max(probe_start);
-        }
-        if self.continuation_newline.is_none() {
-            let start = self.continuation_scan.max(probe_start);
-            if start < end {
-                match self
-                    .data
-                    .get(start..end)
-                    .and_then(|window| window.iter().position(|byte| *byte == b'\n'))
-                {
-                    Some(index) => {
-                        self.continuation_newline = Some(start.saturating_add(index));
-                    }
-                    None => self.continuation_scan = end,
-                }
-            }
-        }
-        if self.header_end.is_none() && self.header_scan < end {
-            // Keep the last three bytes so a CRLFCRLF split across inserts is
-            // still found.
-            let start = self.header_scan.saturating_sub(3).max(self.head);
-            match self
-                .data
-                .get(start..end)
-                .and_then(|window| window.windows(4).position(|w| w == b"\r\n\r\n"))
-            {
-                Some(index) => {
-                    self.header_end = Some(start.saturating_add(index).saturating_add(4))
-                }
-                None => self.header_scan = end,
-            }
-        }
-        if self.header_framing.is_none()
-            && let Some(header_end) = self.header_end
-        {
-            let header_end = header_end.saturating_sub(self.head);
-            let start_line = self
-                .relative_first_newline()
-                .map(|index| index.saturating_add(1))
-                .unwrap_or(0);
-            if header_end > start_line
-                && let Some(header) = self.data.get(self.head..self.head + header_end)
-            {
-                self.header_framing = Some(Framing::of_block(header));
-            }
-        }
-    }
-
-    /// The cached first newline relative to the current window.
-    fn relative_first_newline(&self) -> Option<usize> {
-        self.first_newline
-            .map(|index| index.saturating_sub(self.head))
-    }
-
-    /// The cached continuation newline relative to the current window.
-    fn relative_continuation_newline(&self) -> Option<usize> {
-        self.continuation_newline
-            .map(|index| index.saturating_sub(self.head))
-    }
-
-    /// The cached header end relative to the current window.
-    fn relative_header_end(&self) -> Option<usize> {
-        self.header_end.map(|index| index.saturating_sub(self.head))
-    }
-
-    /// Whether the pending HTTP message has a Content-Length or chunked body.
-    ///
-    /// A close-delimited response is reassembled silently until FIN; its
-    /// continuation segments show no HTTP start line.
-    fn http_pending_has_body_delimiter(&self, answer: Answer) -> bool {
-        self.http_message(answer).is_some_and(|message| {
-            matches!(message.framing.body, BodyPlan::Fixed(_) | BodyPlan::Chunked)
-        })
-    }
-
-    /// The pending PDU's first line, when one is buffered.
-    ///
-    /// A continuation segment shows the start line even though it arrived in
-    /// an earlier segment; the buffer supplies it.
-    fn partial_start_line(&self) -> Vec<u8> {
-        const MAX_START_LINE: usize = 1024;
-        let Some(data) = self.data.get(..self.covered_prefix()) else {
-            return Vec::new();
-        };
-        let end = self
-            .relative_first_newline()
-            .map(|index| index.saturating_add(1))
-            .unwrap_or(data.len())
-            .min(MAX_START_LINE)
-            .min(data.len());
-        data.get(..end).unwrap_or_default().to_vec()
+        let window = self.data.get(self.head..).unwrap_or_default();
+        (&mut self.http1, window.get(..covered).unwrap_or_default())
     }
 
     /// Add the partial-PDU action for this segment, if it contributed bytes.
@@ -2333,9 +2149,10 @@ impl StreamBuffer {
         let pdu_start = if !started_here
             && segment_offset == state.contiguous_before
             && ulp == Ulp::Http
-            && self.http_pending_has_body_delimiter(answer)
+            && self.http1.declares_body_end(answer)
         {
-            self.partial_start_line()
+            let (framer, window) = self.http1();
+            framer.start_line(window)
         } else {
             Vec::new()
         };
@@ -2412,12 +2229,7 @@ impl StreamBuffer {
     }
 
     /// The declared PDU length once its fixed header is covered.
-    fn frame_length(
-        &mut self,
-        ulp: Ulp,
-        fin_end: Option<usize>,
-        http_framing: Option<HttpFraming>,
-    ) -> FrameLength {
+    fn frame_length(&mut self, ulp: Ulp, fin_end: Option<usize>, answer: Answer) -> FrameLength {
         let covered = self.covered_prefix();
         match ulp {
             Ulp::Dns => {
@@ -2460,7 +2272,10 @@ impl StreamBuffer {
                 // the PDU completes, like any other length.
                 FrameLength::Complete(length)
             }
-            Ulp::Http => self.http_length(covered, fin_end, http_framing),
+            Ulp::Http => {
+                let (framer, window) = self.http1();
+                framer.length(window, fin_end, answer)
+            }
             Ulp::Http2 => self.http2_length(covered),
         }
     }
@@ -2497,266 +2312,6 @@ impl StreamBuffer {
             return FrameLength::Invalid("HTTP/2 frame length is invalid");
         };
         FrameLength::Complete(HTTP2_HEADER_BYTES.saturating_add(length))
-    }
-
-    /// HTTP/1.x: the header block plus its content-length or chunked body.
-    fn http_length(
-        &mut self,
-        covered: usize,
-        fin_end: Option<usize>,
-        framing: Option<HttpFraming>,
-    ) -> FrameLength {
-        let limit = Ulp::Http.pdu_limit();
-        let continuation = {
-            let window = self.window_data();
-            let data = window.get(..covered).unwrap_or_default();
-            continuation(data, self.relative_continuation_newline()).map(|_| data.len())
-        };
-        if let Some(length) = continuation {
-            // Bytes that cannot begin a message are a "file data"
-            // continuation. A complete first line is enough; the continuation
-            // consumes the rest of the available bytes.
-            return FrameLength::Continuation(length);
-        }
-        let Some(header_end) = self.relative_header_end().filter(|end| *end <= covered) else {
-            // The shared header cap counts the start line as well as the
-            // field lines, like the decoder. Waiting past it could never
-            // produce a header the decoder accepts.
-            let header_area = covered;
-            if covered >= limit {
-                // A header that never terminates cannot be resynchronised.
-                return if header_area > MAX_HEADER_BYTES {
-                    FrameLength::FatalOversized("1 MiB header")
-                } else {
-                    FrameLength::FatalOversized(Ulp::Http.pdu_limit_label())
-                };
-            }
-            return FrameLength::NeedMore;
-        };
-        let Some(framing) = framing else {
-            return FrameLength::Oversized {
-                length: limit,
-                reason: Ulp::Http.pdu_limit_label(),
-            };
-        };
-        let plan = framing.body;
-        let response = self.header_framing.is_some_and(|header| header.response);
-        let available = covered.saturating_sub(header_end);
-        if header_end > MAX_HEADER_BYTES {
-            // The decoder will not accept this header, but its framing still
-            // says where the message ends. Skip the whole message; never hand
-            // partial framing to the decoder.
-            let skip = |length| FrameLength::Oversized {
-                length,
-                reason: "1 MiB header",
-            };
-            return match plan {
-                // A bodyless status, or a response to HEAD, ends at the header
-                // section: a declared length describes a body the message does
-                // not carry.
-                BodyPlan::Empty => skip(header_end),
-                // A 2xx answer to CONNECT is followed by tunnel bytes, not by
-                // another message, so nothing after the header can be framed.
-                BodyPlan::Tunnel => FrameLength::FatalOversized("1 MiB header"),
-                BodyPlan::Fixed(length) => skip(header_end.saturating_add(length)),
-                BodyPlan::Chunked => match self.chunked_body_end(header_end, covered, limit) {
-                    ChunkedEnd::Complete(end) => skip(end),
-                    ChunkedEnd::NeedMore => {
-                        if let Some(end) = fin_end {
-                            if covered >= end {
-                                return skip(end);
-                            }
-                            return FrameLength::NeedMore;
-                        }
-                        if covered >= limit {
-                            FrameLength::FatalOversized("1 MiB header")
-                        } else {
-                            FrameLength::NeedMore
-                        }
-                    }
-                    ChunkedEnd::TooLarge | ChunkedEnd::Invalid => {
-                        FrameLength::FatalOversized("1 MiB header")
-                    }
-                },
-                // A response without a declared end, close-delimited or with
-                // an unusable length, needs FIN to know its end.
-                BodyPlan::CloseDelimited => {
-                    if let Some(end) = fin_end {
-                        if covered < end {
-                            return FrameLength::NeedMore;
-                        }
-                        return skip(end);
-                    }
-                    if covered >= limit {
-                        return FrameLength::FatalOversized("1 MiB header");
-                    }
-                    return FrameLength::NeedMore;
-                }
-                BodyPlan::InvalidLength if response => {
-                    if let Some(end) = fin_end {
-                        if covered < end {
-                            return FrameLength::NeedMore;
-                        }
-                        return skip(end);
-                    }
-                    if covered >= limit {
-                        return FrameLength::FatalOversized("1 MiB header");
-                    }
-                    return FrameLength::NeedMore;
-                }
-                // A request is never close-delimited (RFC 9112 section 6.3
-                // note), so an unusable length has no end to skip over.
-                BodyPlan::InvalidLength => FrameLength::FatalOversized("1 MiB header"),
-            };
-        }
-        match plan {
-            BodyPlan::Empty => FrameLength::Complete(header_end),
-            BodyPlan::Tunnel => {
-                // RFC 9112 section 6.3 case 2: a 2xx answer to CONNECT makes
-                // the connection a tunnel right after its header section
-                // (RFC 9110 section 9.3.6). The answer keeps the bytes already
-                // buffered, and neither direction frames a message again.
-                FrameLength::Final(header_end.saturating_add(available))
-            }
-            BodyPlan::Fixed(length) => {
-                let end = header_end.saturating_add(length);
-                if end > limit {
-                    // Skip to the declared end so a later message on the same
-                    // connection still decodes.
-                    FrameLength::Oversized {
-                        length: end,
-                        reason: Ulp::Http.pdu_limit_label(),
-                    }
-                } else {
-                    FrameLength::Complete(end)
-                }
-            }
-            BodyPlan::Chunked => match self.chunked_body_end(header_end, covered, limit) {
-                ChunkedEnd::Complete(end) => FrameLength::Complete(end),
-                ChunkedEnd::NeedMore => match fin_end {
-                    Some(end) if covered < end => FrameLength::NeedMore,
-                    Some(end) => FrameLength::Complete(end.min(covered)),
-                    None if covered >= limit => {
-                        FrameLength::FatalOversized(Ulp::Http.pdu_limit_label())
-                    }
-                    None => FrameLength::NeedMore,
-                },
-                ChunkedEnd::TooLarge => FrameLength::FatalOversized(Ulp::Http.pdu_limit_label()),
-                ChunkedEnd::Invalid => match fin_end {
-                    Some(end) if covered < end => FrameLength::NeedMore,
-                    Some(end) => FrameLength::Complete(end.min(covered)),
-                    // An invalid chunk-size line loses the body's end, so no
-                    // later message boundary can be found on this direction
-                    // (RFC 9112 section 7.1). Emit the covered prefix and
-                    // refuse the direction like an unusable Content-Length.
-                    None => FrameLength::Final(covered),
-                },
-            },
-            BodyPlan::InvalidLength if response => {
-                // An unusable Content-Length leaves a response without a
-                // declared boundary, so the connection close ends its body
-                // (RFC 9112 section 6.3 case 5 makes the framing invalid, and
-                // case 8 bounds it by the close). Waiting for FIN keeps a
-                // split capture and a one-segment capture identical.
-                let Some(end) = fin_end else {
-                    return FrameLength::NeedMore;
-                };
-                if covered < end {
-                    return FrameLength::NeedMore;
-                }
-                FrameLength::Complete(end.min(covered))
-            }
-            BodyPlan::InvalidLength => {
-                // RFC 9112 section 6.3 case 6: an invalid Content-Length makes
-                // the message framing unusable, and the connection cannot be
-                // reused for another message. A request is never
-                // close-delimited, so the captured remainder is the message;
-                // emit it and then stop the direction instead of framing
-                // later bytes as a new message.
-                FrameLength::Final(covered)
-            }
-            BodyPlan::CloseDelimited => {
-                // A response with no length is delimitable only by the
-                // connection close; wait for FIN and require the contiguous
-                // prefix to reach the FIN stream end (a gap exports nothing).
-                let Some(end) = fin_end else {
-                    return FrameLength::NeedMore;
-                };
-                if covered < end {
-                    return FrameLength::NeedMore;
-                }
-                FrameLength::Complete(end.min(covered))
-            }
-        }
-    }
-
-    /// Parse and cache one chunked body incrementally.
-    ///
-    /// The cursor and the pending chunk size survive between inserts, so each
-    /// chunk line is parsed once. Only the contiguous covered prefix is
-    /// trusted; a gap leaves the cursor at the incomplete construct.
-    fn chunked_body_end(&mut self, header_end: usize, covered: usize, limit: usize) -> ChunkedEnd {
-        if self.chunk_invalid {
-            // The body already failed its grammar; its end still depends on the
-            // covered prefix or the stream end, and rescanning the chunks could
-            // not produce a different answer.
-            return ChunkedEnd::Invalid;
-        }
-        let covered_end = self.head.saturating_add(covered);
-        let limit_end = self.head.saturating_add(limit);
-        let mut scanner = match self.chunk_parse {
-            Some(scanner) => scanner,
-            None => {
-                #[cfg(test)]
-                {
-                    self.chunk_scans = self.chunk_scans.saturating_add(1);
-                }
-                ChunkScanner::new(self.head.saturating_add(header_end))
-            }
-        };
-        loop {
-            match scanner.step(&self.data, covered_end) {
-                ChunkStep::Data { boundary_ok, .. } => {
-                    if !boundary_ok {
-                        // RFC 9112 section 7.1 requires CRLF; a message that
-                        // breaks the chunk framing cannot be delimited, so the
-                        // available prefix completes it.
-                        self.chunk_parse = None;
-                        self.chunk_invalid = true;
-                        return ChunkedEnd::Invalid;
-                    }
-                }
-                ChunkStep::Last | ChunkStep::Trailer { .. } => {}
-                ChunkStep::TrailerEnd { end, .. } => {
-                    self.chunk_parse = None;
-                    return if end > limit_end {
-                        ChunkedEnd::TooLarge
-                    } else {
-                        ChunkedEnd::Complete(end.saturating_sub(self.head))
-                    };
-                }
-                ChunkStep::Incomplete {
-                    pending, restart, ..
-                } => {
-                    // A declared chunk that cannot fit the reassembly limit is
-                    // refused before its bytes are buffered.
-                    let over = pending.is_some_and(|pending| {
-                        pending.data.saturating_add(pending.size).saturating_add(2) > limit_end
-                    }) || restart > limit_end;
-                    if over {
-                        self.chunk_parse = None;
-                        return ChunkedEnd::TooLarge;
-                    }
-                    self.chunk_parse = Some(scanner);
-                    return ChunkedEnd::NeedMore;
-                }
-                ChunkStep::Invalid { .. } => {
-                    self.chunk_parse = None;
-                    self.chunk_invalid = true;
-                    return ChunkedEnd::Invalid;
-                }
-            }
-        }
     }
 
     /// The number of contiguous covered bytes from the window start.
@@ -2832,7 +2387,7 @@ impl StreamBuffer {
     /// prefix later, so emitting many PDUs from one window stays linear.
     fn consume(&mut self, length: usize) {
         self.head = self.head.saturating_add(length);
-        self.reset_http_scan();
+        self.http1 = Http1Framer::default();
         self.start = self
             .start
             .map(|start| start.wrapping_add(u32::try_from(length).unwrap_or(u32::MAX)));
@@ -2955,14 +2510,6 @@ fn complete_message(side: &mut Side<'_>, message: HttpMessageFrame) -> HttpMessa
     }
 }
 
-/// Where a chunked body ends.
-enum ChunkedEnd {
-    Complete(usize),
-    NeedMore,
-    Invalid,
-    TooLarge,
-}
-
 /// Both directions of one conversation, each with its own reassembly limit.
 #[derive(Debug, Default)]
 pub(crate) struct ConversationStreams {
@@ -3044,6 +2591,7 @@ impl ConversationStreams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_syntax::HttpFraming;
     use crate::state::DEFAULT_STATE_BUDGET;
 
     #[test]
@@ -4645,6 +4193,80 @@ mod tests {
         ));
     }
 
+    /// Deliver `first` and then `second` in order on one HTTP direction.
+    fn insert_twice(first: &[u8], second: &[u8]) -> [ReassemblyReport; 2] {
+        let mut buffer = StreamBuffer::default();
+        buffer.set_ulp(Ulp::Http);
+        let next = 100_u32.wrapping_add(u32::try_from(first.len()).unwrap_or(u32::MAX));
+        let first = buffer.insert(100, first, 1);
+        let second = buffer.insert(next, second, 2);
+        assert!(!buffer.has_pending(), "{:?}", second.actions);
+        [first, second]
+    }
+
+    /// The bytes of the message an insert completed after earlier
+    /// segments.
+    fn reassembled(report: &ReassemblyReport) -> &[u8] {
+        match report.actions.as_slice() {
+            [PduAction::Reassembled { pdu, .. }] => pdu.data.as_ref(),
+            actions => unreachable!("one reassembled message: {actions:?}"),
+        }
+    }
+
+    /// Prefix `message` with a complete one, so the next insert begins by
+    /// compacting the window it starts.
+    fn after_a_message(message: &[u8]) -> Vec<u8> {
+        [GET_RESPONSE, message].concat()
+    }
+
+    #[test]
+    fn a_chunk_scan_resumes_after_the_window_compacts() {
+        let message =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        // Cut inside the second chunk's data, so the scan holds a pending
+        // chunk when the window moves.
+        let (head, tail) = message.split_at(message.len() - 11);
+        assert_eq!(tail, b"orld\r\n0\r\n\r\n");
+        let [_, completed] = insert_twice(&after_a_message(head), tail);
+        assert_eq!(reassembled(&completed), message);
+    }
+
+    #[test]
+    fn a_header_end_split_after_a_completed_message_is_found() {
+        let message = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        // The empty line's CR LF CR arrives behind the message the window
+        // compacts away; its final LF arrives next.
+        let (head, tail) = message.split_at(message.len() - 3);
+        assert_eq!(tail, b"\nok");
+        let [_, completed] = insert_twice(&after_a_message(head), tail);
+        assert_eq!(reassembled(&completed), message);
+    }
+
+    #[test]
+    fn a_continuation_segment_shows_the_start_line_after_compaction() {
+        let message = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef";
+        let (head, tail) = message.split_at(message.len() - 4);
+        let mut buffer = StreamBuffer::default();
+        buffer.set_ulp(Ulp::Http);
+        let first = after_a_message(head);
+        let next = 100_u32.wrapping_add(u32::try_from(first.len()).unwrap_or(u32::MAX));
+        buffer.insert(100, &first, 1);
+        let (middle, last) = tail.split_at(2);
+        let partial = buffer.insert(next, middle, 2);
+        match partial.actions.as_slice() {
+            [
+                PduAction::Partial {
+                    started_here: false,
+                    pdu_start,
+                    ..
+                },
+            ] => assert_eq!(pdu_start, b"HTTP/1.1 200 OK\r\n"),
+            actions => unreachable!("one continuation segment: {actions:?}"),
+        }
+        let completed = buffer.insert(next.wrapping_add(2), last, 3);
+        assert_eq!(reassembled(&completed), message);
+    }
+
     #[test]
     fn an_oversized_header_keeps_the_direction_alive() {
         let mut buffer = StreamBuffer::default();
@@ -4749,35 +4371,6 @@ mod tests {
         };
         assert_eq!(pdu.data.len(), expected);
         assert_eq!(pdu.data, message);
-    }
-
-    #[test]
-    fn an_unusable_chunk_body_is_not_scanned_again() {
-        // Once the chunk grammar fails, the message can only end at the
-        // covered prefix or at the stream close; rescanning the body from its
-        // first chunk on every later insert would be quadratic on a hostile
-        // stream.
-        let mut message = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
-        message.extend_from_slice(b"1\r\naXX");
-        let header_end = header_section_end(&message).unwrap_or_default();
-        let mut buffer = StreamBuffer::default();
-        buffer.set_ulp(Ulp::Http);
-        buffer.data = message;
-        buffer.covered = vec![true; buffer.data.len()];
-        buffer.contiguous = buffer.data.len();
-        let covered = buffer.data.len();
-        assert!(matches!(
-            buffer.chunked_body_end(header_end, covered, MAX_PDU_BYTES),
-            ChunkedEnd::Invalid
-        ));
-        let scans = buffer.chunk_scans;
-        assert_eq!(scans, 1, "the body must be scanned once");
-        // A later call for the same pending message reuses the failed result.
-        assert!(matches!(
-            buffer.chunked_body_end(header_end, covered, MAX_PDU_BYTES),
-            ChunkedEnd::Invalid
-        ));
-        assert_eq!(buffer.chunk_scans, scans, "the body was scanned again");
     }
 
     #[test]

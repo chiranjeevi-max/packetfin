@@ -12085,6 +12085,12 @@ static FIXTURES: &[Fixture] = &[
         case_specs: &[],
     },
     Fixture {
+        name: "tls12-gcm-excess",
+        extension: "pcap",
+        builder: build_tls12_gcm_excess,
+        case_specs: &[],
+    },
+    Fixture {
         name: "tls12-cbc-etm",
         extension: "pcap",
         builder: build_tls12_cbc_etm,
@@ -33536,6 +33542,40 @@ fn build_tls12(suite_id: u16, encrypt_then_mac: bool) -> Result<Vec<u8>, String>
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
     );
     tls_exchange(443, &exchanges)
+}
+
+/// One bodyless answer followed by a line that opens no message, sent in
+/// clear on port 80 and again in TLS on port 443. The answer ends at its
+/// header section (RFC 9112 section 6.3 case 1), so the line is excess data
+/// on both connections. The TLS keys are those of `tls12-gcm-keys`.
+fn build_tls12_gcm_excess() -> Result<Vec<u8>, String> {
+    let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+    let response = b"HTTP/1.1 204 No Content\r\n\r\njunk line\r\n";
+    let mut frames = Vec::new();
+    let mut client_sequence = 30_000_u32;
+    let mut server_sequence = 70_000_u32;
+    http_objects_push(
+        T20_CLIENT,
+        T20_SERVER,
+        40_000,
+        80,
+        &mut client_sequence,
+        request,
+        &mut frames,
+    )?;
+    http_objects_push(
+        T20_SERVER,
+        T20_CLIENT,
+        80,
+        40_000,
+        &mut server_sequence,
+        response,
+        &mut frames,
+    )?;
+    let mut writer = tls::Tls12Writer::new(0xc030, false);
+    let exchanges = tls12_exchanges(&mut writer, &[0x91; 32], None, false, request, response);
+    frames.extend(tls_frames_from(443, 40_001, &exchanges)?);
+    link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
 }
 
 fn build_tls12_keys(suite_id: u16, encrypt_then_mac: bool) -> Result<Vec<u8>, String> {

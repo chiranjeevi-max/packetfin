@@ -1609,12 +1609,7 @@ fn decode_stream_pdus(
                     );
                     break;
                 }
-                let framed = StreamPdu {
-                    bytes: data,
-                    fin: *fin,
-                    excess: *offset > 0,
-                    http: *http_message,
-                };
+                let framed = StreamPdu::standalone(data, *offset, *fin, *http_message);
                 let base = payload_offset.saturating_add(*offset);
                 run_decoder(
                     context,
@@ -1644,12 +1639,7 @@ fn decode_stream_pdus(
                 } else {
                     None
                 };
-                let framed = StreamPdu {
-                    bytes: &pdu.data,
-                    fin: *fin,
-                    excess: false,
-                    http: *http_message,
-                };
+                let framed = StreamPdu::reassembled(&pdu.data, *fin, *http_message);
                 let before = node.children.len();
                 run_decoder(
                     context,

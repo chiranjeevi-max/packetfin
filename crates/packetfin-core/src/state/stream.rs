@@ -1270,6 +1270,19 @@ pub(crate) enum PduAction {
     },
 }
 
+impl PduAction {
+    /// The upper protocol the action belongs to: its PDU's, or HTTP for a
+    /// skipped message.
+    pub(crate) fn ulp(&self) -> Option<Ulp> {
+        match self {
+            Self::Standalone { ulp, .. } | Self::Partial { ulp, .. } => Some(*ulp),
+            Self::Reassembled { pdu, .. } => Some(pdu.ulp),
+            Self::HttpSkipped { .. } => Some(Ulp::Http),
+            Self::SegmentData { .. } => None,
+        }
+    }
+}
+
 /// Everything one segment did to the reassembly state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReassemblyReport {

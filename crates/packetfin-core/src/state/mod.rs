@@ -146,12 +146,46 @@ pub(crate) struct StreamPdu<'a> {
     /// The segment completing the PDU carried FIN.
     pub(crate) fin: bool,
     /// The PDU starts after other bytes of its segment.
-    pub(crate) excess: bool,
+    excess: bool,
     /// How the HTTP/1.x framer delimited a complete message.
     pub(crate) http: Option<HttpMessageFrame>,
 }
 
 impl<'a> StreamPdu<'a> {
+    /// A PDU that lies inside one segment, `offset` bytes into its payload.
+    pub(crate) fn standalone(
+        bytes: &'a crate::tree::Bytes,
+        offset: usize,
+        fin: bool,
+        http: Option<HttpMessageFrame>,
+    ) -> Self {
+        Self {
+            bytes,
+            fin,
+            excess: offset > 0,
+            http,
+        }
+    }
+
+    /// A PDU completed from earlier segments; it starts its window.
+    pub(crate) fn reassembled(
+        bytes: &'a crate::tree::Bytes,
+        fin: bool,
+        http: Option<HttpMessageFrame>,
+    ) -> Self {
+        Self {
+            bytes,
+            fin,
+            excess: false,
+            http,
+        }
+    }
+
+    /// Whether the PDU starts after other bytes of its segment.
+    pub(crate) fn excess(self) -> bool {
+        self.excess
+    }
+
     /// The PDU's captured bytes.
     pub(crate) fn data(self) -> &'a [u8] {
         self.bytes.as_slice()

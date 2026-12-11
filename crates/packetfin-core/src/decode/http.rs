@@ -285,7 +285,7 @@ fn decode_continuation(
         parent,
         continuation.body,
         base.saturating_add(continuation.skip),
-        pdu.excess,
+        pdu.excess(),
     );
     leave_layer(context, "Continuation".to_string());
 }

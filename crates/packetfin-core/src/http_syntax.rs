@@ -266,20 +266,21 @@ impl HeaderBudget {
     }
 }
 
-/// The method facts of the request a response answers.
+/// A request's method, as far as it frames the response.
 ///
 /// A response to HEAD carries no body, and a successful response to CONNECT
-/// turns the connection into a tunnel (RFC 9112 section 6.3).
+/// turns the connection into a tunnel (RFC 9112 section 6.3); every other
+/// method frames its response alike.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Answer {
+pub(crate) enum RequestMethod {
     #[default]
     Other,
     Head,
     Connect,
 }
 
-impl Answer {
-    pub(crate) fn for_method(method: &str) -> Self {
+impl RequestMethod {
+    pub(crate) fn of(method: &str) -> Self {
         // HTTP method tokens are case-sensitive (RFC 9110 section 9.1).
         match method {
             "HEAD" => Self::Head,
@@ -395,13 +396,13 @@ impl Framing {
 
     /// Whether this is the response to a HEAD request (RFC 9112 section 6.3,
     /// case 1): the response never carries the body its headers describe.
-    pub(crate) fn answers_head(&self, answer: Answer) -> bool {
-        self.response && answer == Answer::Head
+    pub(crate) fn answers_head(&self, answer: RequestMethod) -> bool {
+        self.response && answer == RequestMethod::Head
     }
 
     /// Whether this is a 2xx response to CONNECT (RFC 9110 section 9.3.6):
     /// after the header section the connection carries the tunnel.
-    pub(crate) fn answers_connect(&self, answer: Answer) -> bool {
+    pub(crate) fn answers_connect(&self, answer: RequestMethod) -> bool {
         self.response
             && self
                 .code
@@ -409,7 +410,7 @@ impl Framing {
     }
 
     /// The body-length rule of RFC 9112 section 6.3 in its precedence order.
-    pub(crate) fn body_plan(&self, answer: Answer) -> BodyPlan {
+    pub(crate) fn body_plan(&self, answer: RequestMethod) -> BodyPlan {
         if self.answers_connect(answer) {
             // Any 2xx CONNECT response switches to the tunnel at the end of
             // the header section, including a bodyless 204 (RFC 9110 section
@@ -892,16 +893,16 @@ mod tests {
         Framing::of_block(block)
     }
 
-    fn plan(block: &[u8], answer: Answer) -> BodyPlan {
+    fn plan(block: &[u8], answer: RequestMethod) -> BodyPlan {
         framing(block).body_plan(answer)
     }
 
     #[test]
     fn only_uppercase_head_and_connect_change_response_framing() {
-        assert_eq!(Answer::for_method("HEAD"), Answer::Head);
-        assert_eq!(Answer::for_method("CONNECT"), Answer::Connect);
+        assert_eq!(RequestMethod::of("HEAD"), RequestMethod::Head);
+        assert_eq!(RequestMethod::of("CONNECT"), RequestMethod::Connect);
         for method in ["head", "connect", "GET"] {
-            assert_eq!(Answer::for_method(method), Answer::Other);
+            assert_eq!(RequestMethod::of(method), RequestMethod::Other);
         }
     }
 
@@ -924,7 +925,7 @@ mod tests {
         let facts = framing(block);
         assert!(facts.chunked);
         assert_eq!(facts.content_length, Some(5));
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Chunked);
+        assert_eq!(facts.body_plan(RequestMethod::default()), BodyPlan::Chunked);
     }
 
     #[test]
@@ -934,13 +935,25 @@ mod tests {
         // length. Case 4 then leaves a response to the connection close; a
         // request that carries such a coding cannot be framed at all.
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: gzip\r\n\r\n";
-        assert_eq!(plan(response, Answer::default()), BodyPlan::CloseDelimited);
+        assert_eq!(
+            plan(response, RequestMethod::default()),
+            BodyPlan::CloseDelimited
+        );
         let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n";
-        assert_eq!(plan(response, Answer::default()), BodyPlan::CloseDelimited);
+        assert_eq!(
+            plan(response, RequestMethod::default()),
+            BodyPlan::CloseDelimited
+        );
         let request = b"POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: gzip\r\n\r\n";
-        assert_eq!(plan(request, Answer::default()), BodyPlan::InvalidLength);
+        assert_eq!(
+            plan(request, RequestMethod::default()),
+            BodyPlan::InvalidLength
+        );
         let request = b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n";
-        assert_eq!(plan(request, Answer::default()), BodyPlan::InvalidLength);
+        assert_eq!(
+            plan(request, RequestMethod::default()),
+            BodyPlan::InvalidLength
+        );
     }
 
     #[test]
@@ -951,7 +964,10 @@ mod tests {
         let facts = framing(block);
         assert!(!facts.chunked);
         assert!(!facts.transfer_coding);
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Fixed(4));
+        assert_eq!(
+            facts.body_plan(RequestMethod::default()),
+            BodyPlan::Fixed(4)
+        );
     }
 
     #[test]
@@ -964,7 +980,7 @@ mod tests {
             let facts = framing(block.as_bytes());
             assert!(facts.transfer_coding, "value {value:?}");
             assert!(facts.chunked, "value {value:?}");
-            assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Chunked);
+            assert_eq!(facts.body_plan(RequestMethod::default()), BodyPlan::Chunked);
         }
         for value in ["chunked, gzip", "chunked,chunked, gzip", "xchunked", "gzip"] {
             let block = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {value}\r\n\r\n");
@@ -972,7 +988,7 @@ mod tests {
             assert!(facts.transfer_coding, "value {value:?}");
             assert!(!facts.chunked, "value {value:?}");
             assert_eq!(
-                facts.body_plan(Answer::default()),
+                facts.body_plan(RequestMethod::default()),
                 BodyPlan::CloseDelimited,
                 "value {value:?}"
             );
@@ -999,7 +1015,7 @@ mod tests {
         let facts = framing(block);
         assert!(facts.transfer_coding);
         assert!(facts.chunked);
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Chunked);
+        assert_eq!(facts.body_plan(RequestMethod::default()), BodyPlan::Chunked);
         // The replacement character inside the quoted string keeps the quoted
         // comma with its coding, so the next element is still the final one.
         let block = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: example; p=\"\xff,a\", chunked\r\n\r\n";
@@ -1018,13 +1034,19 @@ mod tests {
         let facts = framing(block.as_bytes());
         assert!(facts.invalid_length);
         assert_eq!(facts.content_length, None);
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::InvalidLength);
+        assert_eq!(
+            facts.body_plan(RequestMethod::default()),
+            BodyPlan::InvalidLength
+        );
 
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: \t 5 \t\r\n\r\n";
         let facts = framing(block);
         assert!(!facts.invalid_length);
         assert_eq!(facts.content_length, Some(5));
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Fixed(5));
+        assert_eq!(
+            facts.body_plan(RequestMethod::default()),
+            BodyPlan::Fixed(5)
+        );
     }
 
     #[test]
@@ -1038,7 +1060,7 @@ mod tests {
             let facts = framing(block.as_bytes());
             assert!(facts.chunked, "value {value:?}");
             assert_eq!(
-                facts.body_plan(Answer::default()),
+                facts.body_plan(RequestMethod::default()),
                 BodyPlan::Chunked,
                 "value {value:?}"
             );
@@ -1057,9 +1079,9 @@ mod tests {
     #[test]
     fn content_length_is_the_body_length_when_nothing_overrides_it() {
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n";
-        assert_eq!(plan(block, Answer::default()), BodyPlan::Fixed(17));
+        assert_eq!(plan(block, RequestMethod::default()), BodyPlan::Fixed(17));
         let block = b"POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n";
-        assert_eq!(plan(block, Answer::default()), BodyPlan::Fixed(3));
+        assert_eq!(plan(block, RequestMethod::default()), BodyPlan::Fixed(3));
     }
 
     #[test]
@@ -1071,15 +1093,18 @@ mod tests {
         let facts = framing(same);
         assert!(!facts.invalid_length);
         assert_eq!(facts.content_length, Some(5));
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Fixed(5));
+        assert_eq!(
+            facts.body_plan(RequestMethod::default()),
+            BodyPlan::Fixed(5)
+        );
 
         // "05" and "5" carry the same decimal value.
         let padded = b"HTTP/1.1 200 OK\r\nContent-Length: 05\r\nContent-Length: 5\r\n\r\n";
-        assert_eq!(plan(padded, Answer::default()), BodyPlan::Fixed(5));
+        assert_eq!(plan(padded, RequestMethod::default()), BodyPlan::Fixed(5));
 
         // A single field may list identical decimal values.
         let listed = b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\n";
-        assert_eq!(plan(listed, Answer::default()), BodyPlan::Fixed(5));
+        assert_eq!(plan(listed, RequestMethod::default()), BodyPlan::Fixed(5));
 
         for block in [
             b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\n".as_slice(),
@@ -1094,7 +1119,7 @@ mod tests {
             assert!(facts.invalid_length, "{block:?}");
             assert_eq!(facts.content_length, None, "{block:?}");
             assert_eq!(
-                facts.body_plan(Answer::default()),
+                facts.body_plan(RequestMethod::default()),
                 BodyPlan::InvalidLength,
                 "{block:?}"
             );
@@ -1112,11 +1137,15 @@ mod tests {
             b"HTTP/1.1 304 Not Modified\r\n\r\n",
             b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
         ] {
-            assert_eq!(plan(line, Answer::default()), BodyPlan::Empty, "{line:?}");
+            assert_eq!(
+                plan(line, RequestMethod::default()),
+                BodyPlan::Empty,
+                "{line:?}"
+            );
         }
         // A response to HEAD describes the body a GET answer would carry and
         // carries none of it.
-        let head = Answer::Head;
+        let head = RequestMethod::Head;
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
         assert_eq!(plan(block, head), BodyPlan::Empty);
         assert_eq!(plan(b"HTTP/1.1 200 OK\r\n\r\n", head), BodyPlan::Empty);
@@ -1126,7 +1155,7 @@ mod tests {
     fn only_a_connect_tunnel_owns_its_captured_bytes() {
         // RFC 9110 section 9.3.6: a 2xx answer to CONNECT turns the connection
         // into a tunnel, and every captured trailing byte belongs to it.
-        let connect = Answer::Connect;
+        let connect = RequestMethod::Connect;
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
         assert_eq!(plan(block, connect), BodyPlan::Tunnel);
         assert_eq!(plan(b"HTTP/1.1 200 OK\r\n\r\n", connect), BodyPlan::Tunnel);
@@ -1138,9 +1167,12 @@ mod tests {
     #[test]
     fn a_close_delimited_response_and_a_bodyless_request() {
         let response = b"HTTP/1.1 200 OK\r\n\r\n";
-        assert_eq!(plan(response, Answer::default()), BodyPlan::CloseDelimited);
+        assert_eq!(
+            plan(response, RequestMethod::default()),
+            BodyPlan::CloseDelimited
+        );
         let request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
-        assert_eq!(plan(request, Answer::default()), BodyPlan::Empty);
+        assert_eq!(plan(request, RequestMethod::default()), BodyPlan::Empty);
     }
 
     #[test]
@@ -1192,14 +1224,14 @@ mod tests {
         }
         block.extend_from_slice(b"Content-Length: 7\r\n\r\n");
         assert_eq!(
-            framing(&block).body_plan(Answer::default()),
+            framing(&block).body_plan(RequestMethod::default()),
             BodyPlan::Fixed(7)
         );
         let mut block = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
         block.resize(MAX_HEADER_BYTES, b'a');
         block.extend_from_slice(b"\r\n\r\n");
         assert_eq!(
-            framing(&block).body_plan(Answer::default()),
+            framing(&block).body_plan(RequestMethod::default()),
             BodyPlan::CloseDelimited
         );
     }
@@ -1459,13 +1491,16 @@ mod tests {
             let block = format!(
                 "HTTP/1.1 {status} Status\r\nContent-Length: 1, 2\r\nTransfer-Encoding: chunked\r\n\r\n"
             );
-            assert_eq!(plan(block.as_bytes(), Answer::default()), BodyPlan::Empty);
+            assert_eq!(
+                plan(block.as_bytes(), RequestMethod::default()),
+                BodyPlan::Empty
+            );
         }
         let block =
             b"HTTP/1.1 200 OK\r\nContent-Length: invalid\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert_eq!(plan(block, Answer::Head), BodyPlan::Empty);
-        assert_eq!(plan(block, Answer::Connect), BodyPlan::Tunnel);
-        assert_eq!(plan(block, Answer::default()), BodyPlan::Chunked);
+        assert_eq!(plan(block, RequestMethod::Head), BodyPlan::Empty);
+        assert_eq!(plan(block, RequestMethod::Connect), BodyPlan::Tunnel);
+        assert_eq!(plan(block, RequestMethod::default()), BodyPlan::Chunked);
     }
 
     #[test]
@@ -1477,7 +1512,7 @@ mod tests {
             ] {
                 let block = format!("POST / HTTP/1.1\r\n{fields}\r\n");
                 assert_eq!(
-                    plan(block.as_bytes(), Answer::default()),
+                    plan(block.as_bytes(), RequestMethod::default()),
                     BodyPlan::InvalidLength,
                     "{fields:?}"
                 );
@@ -1492,7 +1527,7 @@ mod tests {
                 "POST / HTTP/1.1\r\nContent-Length: {value}\r\nContent-Length: {expected}\r\n\r\n"
             );
             assert_eq!(
-                plan(block.as_bytes(), Answer::default()),
+                plan(block.as_bytes(), RequestMethod::default()),
                 BodyPlan::Fixed(expected)
             );
         }

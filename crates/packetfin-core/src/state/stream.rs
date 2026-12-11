@@ -49,7 +49,7 @@ use crate::capture::Timestamp;
 use crate::http_exchange::{
     ConnectionExchange, HttpExchangeEvent, MessageStart, PendingRequest, Side,
 };
-use crate::http_syntax::{Answer, BodyPlan, MAX_HEADER_BYTES, header_section_end};
+use crate::http_syntax::{BodyPlan, MAX_HEADER_BYTES, RequestMethod, header_section_end};
 use crate::tree::Bytes;
 
 /// DNS's `dns.retransmission_timer` default in nanoseconds.
@@ -900,10 +900,12 @@ impl SessionState {
     }
 
     /// Request context for the next HTTP response.
-    pub(crate) fn http_pending_answer(&mut self, key: ConversationKey) -> Answer {
+    pub(crate) fn http_pending_answer(&mut self, key: ConversationKey) -> RequestMethod {
         self.http
             .get_with(&mut self.budget, &key)
-            .map_or(Answer::Other, |conversation| conversation.pending.answer())
+            .map_or(RequestMethod::Other, |conversation| {
+                conversation.pending.answer()
+            })
     }
 
     /// Whether a 2xx answer to CONNECT made the conversation a tunnel.
@@ -2120,7 +2122,7 @@ impl StreamBuffer {
         &mut self,
         state: InsertState<'_>,
         length: Option<usize>,
-        answer: Answer,
+        answer: RequestMethod,
         report: &mut ReassemblyReport,
     ) {
         let InsertState {
@@ -2229,7 +2231,12 @@ impl StreamBuffer {
     }
 
     /// The declared PDU length once its fixed header is covered.
-    fn frame_length(&mut self, ulp: Ulp, fin_end: Option<usize>, answer: Answer) -> FrameLength {
+    fn frame_length(
+        &mut self,
+        ulp: Ulp,
+        fin_end: Option<usize>,
+        answer: RequestMethod,
+    ) -> FrameLength {
         let covered = self.covered_prefix();
         match ulp {
             Ulp::Dns => {
@@ -2599,25 +2606,25 @@ mod tests {
         let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
         let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 8080);
         // A plain request on its own connection is forgotten entirely.
-        let _ = session.http_exchange(key, request(Answer::Head), || info(1));
+        let _ = session.http_exchange(key, request(RequestMethod::Head), || info(1));
         session.discard_early_application(key);
-        assert_eq!(session.http_pending_answer(key), Answer::Other);
+        assert_eq!(session.http_pending_answer(key), RequestMethod::Other);
 
         // Beneath TLS inside a CONNECT tunnel, the 0-RTT request goes but the
         // tunnel the plaintext exchange opened stays.
-        let _ = session.http_exchange(key, request(Answer::Connect), || info(2));
-        let _ = session.http_exchange(key, response(200, Answer::Connect), || info(0));
-        let _ = session.http_exchange(key, request(Answer::Head), || info(4));
+        let _ = session.http_exchange(key, request(RequestMethod::Connect), || info(2));
+        let _ = session.http_exchange(key, response(200, RequestMethod::Connect), || info(0));
+        let _ = session.http_exchange(key, request(RequestMethod::Head), || info(4));
         session.discard_early_application(key);
-        assert_eq!(session.http_pending_answer(key), Answer::Other);
+        assert_eq!(session.http_pending_answer(key), RequestMethod::Other);
         assert!(session.http_tunnel(key));
     }
 
-    fn request(answer: Answer) -> HttpExchangeEvent {
+    fn request(answer: RequestMethod) -> HttpExchangeEvent {
         HttpExchangeEvent::Request(answer)
     }
 
-    fn response(status: u32, answer: Answer) -> HttpExchangeEvent {
+    fn response(status: u32, answer: RequestMethod) -> HttpExchangeEvent {
         HttpExchangeEvent::Response { status, answer }
     }
 
@@ -2638,7 +2645,7 @@ mod tests {
         let unused = || unreachable!("a response builds no request");
         assert!(
             session
-                .http_exchange(key, response(200, Answer::Other), unused)
+                .http_exchange(key, response(200, RequestMethod::Other), unused)
                 .is_none()
         );
         assert_eq!(
@@ -2649,15 +2656,15 @@ mod tests {
 
         assert!(
             session
-                .http_exchange(key, request(Answer::Head), || info(3))
+                .http_exchange(key, request(RequestMethod::Head), || info(3))
                 .is_none()
         );
-        assert_eq!(session.http_pending_answer(key), Answer::Head);
-        let early = session.http_exchange(key, response(103, Answer::Head), unused);
+        assert_eq!(session.http_pending_answer(key), RequestMethod::Head);
+        let early = session.http_exchange(key, response(103, RequestMethod::Head), unused);
         assert_eq!(early.and_then(|request| request.uri), Some("/3".into()));
-        let last = session.http_exchange(key, response(200, Answer::Head), unused);
+        let last = session.http_exchange(key, response(200, RequestMethod::Head), unused);
         assert_eq!(last.map(|request| request.frame), Some(3));
-        assert_eq!(session.http_pending_answer(key), Answer::Other);
+        assert_eq!(session.http_pending_answer(key), RequestMethod::Other);
         assert_eq!(session.http.len(), 0, "a consumed request leaves nothing");
     }
 
@@ -2669,7 +2676,7 @@ mod tests {
         // not captured (RFC 9110 section 9.3.6).
         assert!(
             session
-                .http_exchange(key, response(200, Answer::Connect), || info(0))
+                .http_exchange(key, response(200, RequestMethod::Connect), || info(0))
                 .is_none()
         );
         assert!(session.http_tunnel(key));
@@ -2680,11 +2687,11 @@ mod tests {
         let unused = || unreachable!("a suspended state builds no request");
         assert!(
             quoted
-                .http_exchange(key, request(Answer::Head), unused)
+                .http_exchange(key, request(RequestMethod::Head), unused)
                 .is_none()
         );
         let _ = quoted.set_suspended(false);
-        assert_eq!(quoted.http_pending_answer(key), Answer::Other);
+        assert_eq!(quoted.http_pending_answer(key), RequestMethod::Other);
     }
 
     #[test]
@@ -3903,7 +3910,7 @@ mod tests {
             exchange_events(&early),
             [Some(HttpExchangeEvent::Response {
                 status: 103,
-                answer: Answer::Head,
+                answer: RequestMethod::Head,
             })]
         );
         let response = connection.send(1, HEAD_RESPONSE);
@@ -3976,14 +3983,14 @@ mod tests {
             exchange_events(&connection.send(1, GET_RESPONSE)),
             [Some(HttpExchangeEvent::Response {
                 status: 200,
-                answer: Answer::Other,
+                answer: RequestMethod::Other,
             })]
         );
         // The skip ends after the far segment; the next request counts.
         let request = connection.deliver(0, far.wrapping_add(1), LATER_REQUEST);
         assert_eq!(
             exchange_events(&request),
-            [Some(HttpExchangeEvent::Request(Answer::Other))]
+            [Some(HttpExchangeEvent::Request(RequestMethod::Other))]
         );
     }
 
@@ -4032,14 +4039,14 @@ mod tests {
         let request = connection.send(0, CONNECT);
         assert_eq!(
             exchange_events(&request),
-            [Some(HttpExchangeEvent::Request(Answer::Connect))]
+            [Some(HttpExchangeEvent::Request(RequestMethod::Connect))]
         );
         let early = connection.send(1, b"HTTP/1.1 100 Continue\r\n\r\n");
         assert_eq!(
             exchange_events(&early),
             [Some(HttpExchangeEvent::Response {
                 status: 100,
-                answer: Answer::Connect,
+                answer: RequestMethod::Connect,
             })]
         );
         let answer = connection.send(1, b"HTTP/1.1 200 Connection established\r\n\r\n");
@@ -4047,7 +4054,7 @@ mod tests {
             exchange_events(&answer),
             [Some(HttpExchangeEvent::Response {
                 status: 200,
-                answer: Answer::Connect,
+                answer: RequestMethod::Connect,
             })]
         );
     }
@@ -4146,7 +4153,7 @@ mod tests {
                 PduAction::HttpSkipped {
                     event: HttpExchangeEvent::Response {
                         status: 200,
-                        answer: Answer::Other,
+                        answer: RequestMethod::Other,
                     },
                 },
                 PduAction::Standalone { data, .. },
@@ -4188,7 +4195,7 @@ mod tests {
         assert!(matches!(
             report.actions.as_slice(),
             [PduAction::HttpSkipped {
-                event: HttpExchangeEvent::Request(Answer::Other)
+                event: HttpExchangeEvent::Request(RequestMethod::Other)
             }]
         ));
     }
@@ -4312,7 +4319,7 @@ mod tests {
                 PduAction::HttpSkipped {
                     event: HttpExchangeEvent::Response {
                         status: 200,
-                        answer: Answer::Head,
+                        answer: RequestMethod::Head,
                     },
                 },
                 PduAction::Standalone {
@@ -4462,7 +4469,7 @@ mod tests {
             [PduAction::HttpSkipped {
                 event: HttpExchangeEvent::Response {
                     status: 200,
-                    answer: Answer::Other,
+                    answer: RequestMethod::Other,
                 },
             }]
         ));

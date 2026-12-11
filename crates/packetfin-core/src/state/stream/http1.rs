@@ -10,7 +10,7 @@
 use super::{FrameLength, Ulp};
 use crate::http_exchange::{MessageStart, Side};
 use crate::http_syntax::{
-    Answer, BodyPlan, ChunkScanner, ChunkStep, Framing, HttpFraming, MAX_HEADER_BYTES,
+    BodyPlan, ChunkScanner, ChunkStep, Framing, HttpFraming, MAX_HEADER_BYTES, RequestMethod,
     continuation, header_section_end, parse_start_line,
 };
 use crate::state::HttpMessageFrame;
@@ -81,7 +81,7 @@ impl Http1Framer {
                         let line = line.strip_suffix(b"\r").unwrap_or(line);
                         parse_start_line(line).as_ref().map(MessageStart::of)
                     });
-                    if self.start == Some(MessageStart::Request(Answer::Head)) {
+                    if self.start == Some(MessageStart::Request(RequestMethod::Head)) {
                         side.start_head();
                     }
                 }
@@ -130,7 +130,7 @@ impl Http1Framer {
 
     /// The message's framing and exchange event, once its header section is
     /// buffered. `answer` frames a response.
-    pub(super) fn message(&self, answer: Answer) -> Option<HttpMessageFrame> {
+    pub(super) fn message(&self, answer: RequestMethod) -> Option<HttpMessageFrame> {
         let header = self.header?;
         Some(HttpMessageFrame {
             framing: HttpFraming {
@@ -145,7 +145,7 @@ impl Http1Framer {
     ///
     /// A close-delimited response is reassembled silently until FIN; its
     /// continuation segments show no start line.
-    pub(super) fn declares_body_end(&self, answer: Answer) -> bool {
+    pub(super) fn declares_body_end(&self, answer: RequestMethod) -> bool {
         self.header.is_some_and(|header| {
             matches!(
                 header.framing.body_plan(answer),
@@ -175,7 +175,7 @@ impl Http1Framer {
         &mut self,
         window: &[u8],
         fin_end: Option<usize>,
-        answer: Answer,
+        answer: RequestMethod,
     ) -> FrameLength {
         let covered = window.len();
         let limit = Ulp::Http.pdu_limit();
@@ -437,7 +437,9 @@ fn find_newline(window: &[u8], start: usize) -> Option<usize> {
 mod tests {
     use super::{ChunkedEnd, FrameLength, Http1Framer};
     use crate::http_exchange::{ConnectionExchange, HttpExchangeEvent, MessageStart};
-    use crate::http_syntax::{Answer, BodyPlan, HttpFraming, MAX_HEADER_BYTES, header_section_end};
+    use crate::http_syntax::{
+        BodyPlan, HttpFraming, MAX_HEADER_BYTES, RequestMethod, header_section_end,
+    };
     use crate::state::HttpMessageFrame;
     use crate::state::stream::MAX_PDU_BYTES;
 
@@ -454,14 +456,14 @@ mod tests {
         let (head, _) = message.split_at(header_len - 1);
         framer.scan(head, &mut exchange.side(SERVER));
         assert_eq!(framer.start(), Some(MessageStart::Response(200)));
-        assert_eq!(framer.message(Answer::Other), None);
+        assert_eq!(framer.message(RequestMethod::Other), None);
         assert!(matches!(
-            framer.length(head, None, Answer::Other),
+            framer.length(head, None, RequestMethod::Other),
             FrameLength::NeedMore
         ));
         framer.scan(message, &mut exchange.side(SERVER));
         assert_eq!(
-            framer.message(Answer::Head),
+            framer.message(RequestMethod::Head),
             Some(HttpMessageFrame {
                 framing: HttpFraming {
                     header_len,
@@ -469,12 +471,12 @@ mod tests {
                 },
                 exchange: Some(HttpExchangeEvent::Response {
                     status: 200,
-                    answer: Answer::Head,
+                    answer: RequestMethod::Head,
                 }),
             })
         );
         assert!(matches!(
-            framer.length(message, None, Answer::Other),
+            framer.length(message, None, RequestMethod::Other),
             FrameLength::Complete(end) if end == message.len()
         ));
     }
@@ -491,7 +493,9 @@ mod tests {
         for end in 1..=message.len() {
             let window = message.get(..end).unwrap_or_default();
             framer.scan(window, &mut exchange.side(CLIENT));
-            let framed = framer.message(Answer::Other).map(|frame| frame.framing);
+            let framed = framer
+                .message(RequestMethod::Other)
+                .map(|frame| frame.framing);
             let expected = (end >= header_len).then_some(HttpFraming {
                 header_len,
                 body: BodyPlan::Empty,
@@ -499,7 +503,7 @@ mod tests {
             assert_eq!(framed, expected, "after {end} octets");
         }
         assert!(matches!(
-            framer.length(message, None, Answer::Other),
+            framer.length(message, None, RequestMethod::Other),
             FrameLength::Complete(32)
         ));
     }
@@ -509,8 +513,8 @@ mod tests {
         let mut exchange = ConnectionExchange::default();
         let mut framer = Http1Framer::default();
         framer.scan(b"HEAD / HTTP/1.1\r\nHo", &mut exchange.side(CLIENT));
-        assert_eq!(framer.message(Answer::Other), None);
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Head);
+        assert_eq!(framer.message(RequestMethod::Other), None);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
     }
 
     #[test]
@@ -525,7 +529,7 @@ mod tests {
         let mut framer = Http1Framer::default();
         framer.scan(&answer, &mut exchange.side(SERVER));
         assert!(matches!(
-            framer.length(&answer, None, Answer::Connect),
+            framer.length(&answer, None, RequestMethod::Connect),
             FrameLength::Oversized {
                 length,
                 reason: "1 MiB header",

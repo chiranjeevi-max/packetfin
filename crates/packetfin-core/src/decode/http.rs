@@ -22,9 +22,9 @@ use crate::export::ObjectName;
 use crate::fields;
 use crate::http_exchange::{HttpExchangeEvent, MessageStart};
 use crate::http_syntax::{
-    Answer, BodyPlan, ChunkInvalid, ChunkScanner, ChunkStep, Framing, HeaderBudget, HeaderLine,
-    HttpFraming, StartLine, content_length_value, continuation_at, next_line, parse_header_line,
-    parse_start_line,
+    BodyPlan, ChunkInvalid, ChunkScanner, ChunkStep, Framing, HeaderBudget, HeaderLine,
+    HttpFraming, RequestMethod, StartLine, content_length_value, continuation_at, next_line,
+    parse_header_line, parse_start_line,
 };
 use crate::state::{ConversationKey, HttpMessageFrame, HttpPdu, HttpRequestInfo};
 use crate::tree::{Bytes, ExpertInfo, Group, HexShowname, Node, Range, Severity, Value};
@@ -154,7 +154,9 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
     let mut info = String::new();
     let mut decoded = false;
     while offset < data.len() {
-        let answer = exchange.map_or(Answer::Other, |key| context.state.http_pending_answer(key));
+        let answer = exchange.map_or(RequestMethod::Other, |key| {
+            context.state.http_pending_answer(key)
+        });
         let Some(parsed) = parse_message(
             data.get(offset..).unwrap_or_default(),
             base.saturating_add(offset),
@@ -249,7 +251,7 @@ fn decode_framed(
         base,
         &MessageOptions {
             tls_plaintext: context.tls_plaintext,
-            answer: Answer::Other,
+            answer: RequestMethod::Other,
             framing: Some(frame.framing),
             export: context.objects.is_some(),
             fin: pdu.fin,
@@ -419,7 +421,7 @@ struct RequestMeta {
 /// Options controlling one message parse.
 struct MessageOptions<'a> {
     tls_plaintext: bool,
-    answer: Answer,
+    answer: RequestMethod,
     framing: Option<HttpFraming>,
     export: bool,
     fin: bool,
@@ -1737,7 +1739,7 @@ mod tests {
             0,
             &MessageOptions {
                 tls_plaintext: false,
-                answer: Answer::Other,
+                answer: RequestMethod::Other,
                 framing: None,
                 export: false,
                 fin,
@@ -1760,7 +1762,7 @@ mod tests {
             0,
             &MessageOptions {
                 tls_plaintext: false,
-                answer: Answer::Connect,
+                answer: RequestMethod::Connect,
                 framing: None,
                 export: false,
                 fin: false,
@@ -1854,7 +1856,7 @@ mod tests {
                 0,
                 &MessageOptions {
                     tls_plaintext: false,
-                    answer: Answer::Other,
+                    answer: RequestMethod::Other,
                     framing: None,
                     export: false,
                     fin: false,

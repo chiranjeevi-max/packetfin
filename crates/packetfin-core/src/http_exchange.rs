@@ -6,13 +6,13 @@
 //! [`ConnectionExchange`] is the framer's view, which also covers a HEAD
 //! answered before its own header section completes.
 
-use crate::http_syntax::{Answer, StartLine};
+use crate::http_syntax::{RequestMethod, StartLine};
 
 /// What a message's start line says about its exchange (RFC 9112 section 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MessageStart {
-    /// A request, by the method facts that frame its answer.
-    Request(Answer),
+    /// A request with this method.
+    Request(RequestMethod),
     /// A response with this status code.
     Response(u32),
 }
@@ -20,14 +20,14 @@ pub(crate) enum MessageStart {
 impl MessageStart {
     pub(crate) fn of(line: &StartLine<'_>) -> Self {
         match line {
-            StartLine::Request { method, .. } => Self::Request(Answer::for_method(method)),
+            StartLine::Request { method, .. } => Self::Request(RequestMethod::of(method)),
             StartLine::Response { code, .. } => Self::Response(*code),
         }
     }
 
-    /// The event this message completes. `answer` holds the method facts of
-    /// the request a response answers; a request ignores it.
-    pub(crate) fn event(self, answer: Answer) -> HttpExchangeEvent {
+    /// The event this message completes. `answer` is the method of the
+    /// request a response answers; a request ignores it.
+    pub(crate) fn event(self, answer: RequestMethod) -> HttpExchangeEvent {
         match self {
             Self::Request(request) => HttpExchangeEvent::Request(request),
             Self::Response(status) => HttpExchangeEvent::Response { status, answer },
@@ -38,11 +38,11 @@ impl MessageStart {
 /// What one complete message did to its exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HttpExchangeEvent {
-    /// A request with these method facts.
-    Request(Answer),
-    /// A response, framed as the answer to a request with the method facts
+    /// A request with this method.
+    Request(RequestMethod),
+    /// A response, framed as the answer to a request with the method
     /// `answer`.
-    Response { status: u32, answer: Answer },
+    Response { status: u32, answer: RequestMethod },
 }
 
 impl HttpExchangeEvent {
@@ -63,7 +63,7 @@ fn is_informational(status: u32) -> bool {
 /// the transport's byte state.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingRequest<T> {
-    pending: Option<(Answer, T)>,
+    pending: Option<(RequestMethod, T)>,
 }
 
 impl<T> Default for PendingRequest<T> {
@@ -73,14 +73,14 @@ impl<T> Default for PendingRequest<T> {
 }
 
 impl<T> PendingRequest<T> {
-    fn record(&mut self, answer: Answer, metadata: T) {
+    fn record(&mut self, answer: RequestMethod, metadata: T) {
         self.pending = Some((answer, metadata));
     }
 
-    pub(crate) fn answer(&self) -> Answer {
+    pub(crate) fn answer(&self) -> RequestMethod {
         self.pending
             .as_ref()
-            .map_or(Answer::Other, |(answer, _)| *answer)
+            .map_or(RequestMethod::Other, |(answer, _)| *answer)
     }
 
     pub(crate) fn metadata(&self) -> Option<&T> {
@@ -191,11 +191,11 @@ pub(crate) struct Side<'a> {
 }
 
 impl Side<'_> {
-    /// The method facts that frame the next response this side sends.
-    pub(crate) fn answer(&self) -> Answer {
+    /// The method of the request that this side's next response answers.
+    pub(crate) fn answer(&self) -> RequestMethod {
         let peer = self.exchange.sender(self.direction ^ 1);
         match (peer.request.metadata(), peer.head) {
-            (None, HeadStart::Waiting) => Answer::Head,
+            (None, HeadStart::Waiting) => RequestMethod::Head,
             _ => peer.request.answer(),
         }
     }
@@ -220,7 +220,7 @@ impl Side<'_> {
             HttpExchangeEvent::Response { status, answer } => {
                 let peer = self.exchange.sender_mut(self.direction ^ 1);
                 if peer.request.respond(status).is_none()
-                    && answer == Answer::Head
+                    && answer == RequestMethod::Head
                     && !is_informational(status)
                     && peer.head == HeadStart::Waiting
                 {
@@ -241,16 +241,16 @@ impl Side<'_> {
 #[cfg(test)]
 mod tests {
     use super::{ConnectionExchange, HttpExchangeEvent, MessageStart, PendingRequest};
-    use crate::http_syntax::{Answer, parse_start_line};
+    use crate::http_syntax::{RequestMethod, parse_start_line};
 
     const CLIENT: usize = 0;
     const SERVER: usize = 1;
 
-    fn request(answer: Answer) -> HttpExchangeEvent {
+    fn request(answer: RequestMethod) -> HttpExchangeEvent {
         HttpExchangeEvent::Request(answer)
     }
 
-    fn response(status: u32, answer: Answer) -> HttpExchangeEvent {
+    fn response(status: u32, answer: RequestMethod) -> HttpExchangeEvent {
         HttpExchangeEvent::Response { status, answer }
     }
 
@@ -262,15 +262,15 @@ mod tests {
     fn a_start_line_keeps_only_the_facts_that_frame_an_answer() {
         assert_eq!(
             start(b"HEAD / HTTP/1.1"),
-            Some(MessageStart::Request(Answer::Head))
+            Some(MessageStart::Request(RequestMethod::Head))
         );
         assert_eq!(
             start(b"CONNECT h:443 HTTP/1.1"),
-            Some(MessageStart::Request(Answer::Connect))
+            Some(MessageStart::Request(RequestMethod::Connect))
         );
         assert_eq!(
             start(b"head / HTTP/1.1"),
-            Some(MessageStart::Request(Answer::Other))
+            Some(MessageStart::Request(RequestMethod::Other))
         );
         assert_eq!(
             start(b"HTTP/1.1 204 No Content"),
@@ -281,70 +281,80 @@ mod tests {
     #[test]
     fn only_a_successful_connect_answer_opens_the_tunnel() {
         let tunnel = |status, answer| MessageStart::Response(status).event(answer).opens_tunnel();
-        assert!(tunnel(200, Answer::Connect));
-        assert!(tunnel(204, Answer::Connect));
-        assert!(!tunnel(199, Answer::Connect));
-        assert!(!tunnel(300, Answer::Connect));
-        assert!(!tunnel(200, Answer::Other));
-        assert!(!tunnel(200, Answer::Head));
+        assert!(tunnel(200, RequestMethod::Connect));
+        assert!(tunnel(204, RequestMethod::Connect));
+        assert!(!tunnel(199, RequestMethod::Connect));
+        assert!(!tunnel(300, RequestMethod::Connect));
+        assert!(!tunnel(200, RequestMethod::Other));
+        assert!(!tunnel(200, RequestMethod::Head));
         assert_eq!(
-            MessageStart::Request(Answer::Connect).event(Answer::Connect),
-            HttpExchangeEvent::Request(Answer::Connect)
+            MessageStart::Request(RequestMethod::Connect).event(RequestMethod::Connect),
+            HttpExchangeEvent::Request(RequestMethod::Connect)
         );
     }
 
     #[test]
     fn informational_answers_leave_the_request_outstanding() {
-        let response = |status| MessageStart::Response(status).event(Answer::Other);
+        let response = |status| MessageStart::Response(status).event(RequestMethod::Other);
         let mut slot = PendingRequest::default();
         assert_eq!(slot.apply(response(200), || 0), None);
         assert_eq!(
-            slot.apply(HttpExchangeEvent::Request(Answer::Head), || 7),
+            slot.apply(HttpExchangeEvent::Request(RequestMethod::Head), || 7),
             None
         );
-        assert_eq!(slot.answer(), Answer::Head);
+        assert_eq!(slot.answer(), RequestMethod::Head);
         assert_eq!(slot.apply(response(103), || 0), Some(7));
-        assert_eq!(slot.answer(), Answer::Head);
+        assert_eq!(slot.answer(), RequestMethod::Head);
         assert_eq!(slot.apply(response(200), || 0), Some(7));
-        assert_eq!(slot.answer(), Answer::Other);
+        assert_eq!(slot.answer(), RequestMethod::Other);
         assert_eq!(slot.apply(response(200), || 0), None);
     }
 
     #[test]
     fn a_response_is_framed_by_the_request_its_peer_sent() {
         let mut exchange = ConnectionExchange::default();
-        let head = request(Answer::Head);
+        let head = request(RequestMethod::Head);
         assert_eq!(exchange.side(CLIENT).complete(head), Some(head));
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Head);
-        assert_eq!(exchange.side(CLIENT).answer(), Answer::Other);
-        let _ = exchange.side(SERVER).complete(response(200, Answer::Head));
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Other);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+        assert_eq!(exchange.side(CLIENT).answer(), RequestMethod::Other);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(200, RequestMethod::Head));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
     }
 
     #[test]
     fn a_head_start_frames_one_final_answer_and_drops_its_request() {
         let mut exchange = ConnectionExchange::default();
         exchange.side(CLIENT).start_head();
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Head);
-        let _ = exchange.side(SERVER).complete(response(103, Answer::Head));
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Head);
-        let _ = exchange.side(SERVER).complete(response(200, Answer::Head));
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Other);
-        let head = request(Answer::Head);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(103, RequestMethod::Head));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(200, RequestMethod::Head));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+        let head = request(RequestMethod::Head);
         assert_eq!(exchange.side(CLIENT).complete(head), None);
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Other);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
         assert_eq!(exchange.side(CLIENT).complete(head), Some(head));
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Head);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
     }
 
     #[test]
     fn a_complete_request_is_answered_before_a_head_start() {
         let mut exchange = ConnectionExchange::default();
-        let _ = exchange.side(CLIENT).complete(request(Answer::Other));
+        let _ = exchange
+            .side(CLIENT)
+            .complete(request(RequestMethod::Other));
         exchange.side(CLIENT).start_head();
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Other);
-        let _ = exchange.side(SERVER).complete(response(200, Answer::Other));
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Head);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(200, RequestMethod::Other));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
     }
 
     #[test]
@@ -353,32 +363,38 @@ mod tests {
         // a HEAD; it was framed without that HEAD and cannot answer it.
         let mut exchange = ConnectionExchange::default();
         exchange.side(CLIENT).start_head();
-        let _ = exchange.side(SERVER).complete(response(200, Answer::Other));
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Head);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(200, RequestMethod::Other));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
     }
 
     #[test]
     fn an_abandoned_head_start_frames_nothing() {
         let mut exchange = ConnectionExchange::default();
         exchange.side(CLIENT).start_head();
-        let _ = exchange.side(SERVER).complete(response(200, Answer::Head));
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(200, RequestMethod::Head));
         exchange.side(CLIENT).abandon();
-        assert_eq!(exchange.side(SERVER).answer(), Answer::Other);
-        let head = request(Answer::Head);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+        let head = request(RequestMethod::Head);
         assert_eq!(exchange.side(CLIENT).complete(head), Some(head));
     }
 
     #[test]
     fn a_successful_connect_answer_makes_the_connection_a_tunnel() {
         let mut exchange = ConnectionExchange::default();
-        let _ = exchange.side(CLIENT).complete(request(Answer::Connect));
+        let _ = exchange
+            .side(CLIENT)
+            .complete(request(RequestMethod::Connect));
         let _ = exchange
             .side(SERVER)
-            .complete(response(100, Answer::Connect));
+            .complete(response(100, RequestMethod::Connect));
         assert!(!exchange.tunnel());
         let _ = exchange
             .side(SERVER)
-            .complete(response(200, Answer::Connect));
+            .complete(response(200, RequestMethod::Connect));
         assert!(exchange.tunnel());
     }
 }

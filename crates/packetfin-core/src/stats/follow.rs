@@ -25,8 +25,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::http_exchange::{MessageStart, PendingRequest};
 use crate::http_syntax::{
-    Answer, BodyPlan, ChunkScanner, ChunkStep, Framing, StartLine, header_section_end, next_line,
-    parse_header_line, parse_start_line, probe_start,
+    BodyPlan, ChunkScanner, ChunkStep, Framing, RequestMethod, StartLine, header_section_end,
+    next_line, parse_header_line, parse_start_line, probe_start,
 };
 use crate::state::{HttpPdu, StreamAddress, StreamKey};
 
@@ -1068,7 +1068,7 @@ fn split_http_segments(
             exchange
                 .requests
                 .get(direction_of_answer(direction))
-                .map_or(Answer::Other, PendingRequest::answer),
+                .map_or(RequestMethod::Other, PendingRequest::answer),
         );
         records.push(header.to_vec());
         if starts_message {

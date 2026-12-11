@@ -1609,7 +1609,7 @@ fn decode_stream_pdus(
                     );
                     break;
                 }
-                let framed = HttpPdu {
+                let framed = http::FramedPdu {
                     data,
                     message: *http_message,
                     fin: *fin,
@@ -1645,7 +1645,7 @@ fn decode_stream_pdus(
                 } else {
                     None
                 };
-                let framed = HttpPdu {
+                let framed = http::FramedPdu {
                     data: &pdu.data,
                     message: *http_message,
                     fin: *fin,
@@ -1851,7 +1851,7 @@ fn decode_ulp(
     context: &mut DecodeContext<'_>,
     node: &mut Node,
     ulp: Ulp,
-    pdu: HttpPdu<'_>,
+    pdu: http::FramedPdu<'_>,
     base: usize,
 ) {
     match ulp {
@@ -1860,7 +1860,7 @@ fn decode_ulp(
         Ulp::Bgp => bgp(context, node, pdu.data, base),
         Ulp::Http => {
             http::decode_pdu(context, node, pdu, base);
-            notify_http_pdu(context, pdu);
+            notify_http_pdu(context, pdu.observed());
         }
         Ulp::Http2 => crate::decode::http2::decode(context, node, pdu.data, base),
     }

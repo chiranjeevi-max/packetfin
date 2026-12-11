@@ -635,7 +635,7 @@ impl State {
         let Some(direction) = self.reassembled_http_direction(key) else {
             return;
         };
-        let Some(framing) = pdu.message.map(|message| message.framing) else {
+        let Some(framing) = pdu.framing else {
             self.push(direction, pdu.data.to_vec());
             return;
         };
@@ -1420,16 +1420,10 @@ DDDD"
             reverse_key(0, 2, 1),
             &HttpPdu {
                 data: &message,
-                message: Some(crate::state::HttpMessageFrame {
-                    framing: crate::http_syntax::HttpFraming {
-                        header_len: header.len(),
-                        body: BodyPlan::Tunnel,
-                    },
-                    exchange: None,
+                framing: Some(crate::http_syntax::HttpFraming {
+                    header_len: header.len(),
+                    body: BodyPlan::Tunnel,
                 }),
-                fin: false,
-                buffer: None,
-                excess: false,
             },
         );
         let records: Vec<_> = state

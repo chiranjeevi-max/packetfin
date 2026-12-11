@@ -215,11 +215,38 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
     leave_layer(context, info);
 }
 
+/// One HTTP/1.x PDU the stream framer delimited, with what decoding it
+/// needs beyond its bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct FramedPdu<'a> {
+    /// Captured bytes of the PDU, including any in-segment tunnel data.
+    pub(crate) data: &'a [u8],
+    /// The framer's reading of a complete message; none for a continuation.
+    pub(crate) message: Option<HttpMessageFrame>,
+    /// The segment completing the PDU carried FIN.
+    pub(crate) fin: bool,
+    /// The reassembly buffer holding exactly `data`, which decoded bodies
+    /// share instead of copying.
+    pub(crate) buffer: Option<&'a Bytes>,
+    /// The PDU starts after other bytes of its segment.
+    pub(crate) excess: bool,
+}
+
+impl<'a> FramedPdu<'a> {
+    /// The PDU as a stream observer sees it.
+    pub(crate) fn observed(self) -> HttpPdu<'a> {
+        HttpPdu {
+            data: self.data,
+            framing: self.message.map(|message| message.framing),
+        }
+    }
+}
+
 /// Decode one PDU the stream framer delimited.
 pub(crate) fn decode_pdu(
     context: &mut DecodeContext<'_>,
     parent: &mut Node,
-    pdu: HttpPdu<'_>,
+    pdu: FramedPdu<'_>,
     base: usize,
 ) {
     match pdu.message {
@@ -235,7 +262,7 @@ pub(crate) fn decode_pdu(
 fn decode_framed(
     context: &mut DecodeContext<'_>,
     parent: &mut Node,
-    pdu: HttpPdu<'_>,
+    pdu: FramedPdu<'_>,
     frame: HttpMessageFrame,
     base: usize,
 ) {
@@ -273,7 +300,7 @@ fn decode_framed(
 fn decode_continuation(
     context: &mut DecodeContext<'_>,
     parent: &mut Node,
-    pdu: HttpPdu<'_>,
+    pdu: FramedPdu<'_>,
     base: usize,
 ) {
     if context.quoted || inside_raw_tunnel(context, conversation(context)) {

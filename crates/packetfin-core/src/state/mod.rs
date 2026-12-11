@@ -131,15 +131,9 @@ pub struct StreamKey {
 pub struct HttpPdu<'a> {
     /// Captured bytes of the PDU, including any in-segment tunnel data.
     pub data: &'a [u8],
-    /// The framer's reading of a complete message; none for a continuation.
-    pub(crate) message: Option<HttpMessageFrame>,
-    /// The segment completing the PDU carried FIN.
-    pub(crate) fin: bool,
-    /// The reassembly buffer holding exactly `data`, which decoded bodies
-    /// share instead of copying.
-    pub(crate) buffer: Option<&'a crate::tree::Bytes>,
-    /// The PDU starts after other bytes of its segment.
-    pub(crate) excess: bool,
+    /// Where a complete message's header section and body lie in `data`;
+    /// none for a continuation.
+    pub(crate) framing: Option<crate::http_syntax::HttpFraming>,
 }
 
 /// How the stream framer delimited one complete HTTP/1.x message.

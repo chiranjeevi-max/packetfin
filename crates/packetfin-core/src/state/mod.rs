@@ -129,9 +129,11 @@ pub struct StreamKey {
 }
 
 /// One HTTP/1.x PDU accepted by stream reassembly.
+#[derive(Clone, Copy)]
 pub struct HttpPdu<'a> {
     /// Captured bytes of the PDU, including any in-segment tunnel data.
     pub data: &'a [u8],
+    /// No framing for a continuation PDU.
     pub(crate) framing: Option<crate::http_syntax::HttpFraming>,
 }
 

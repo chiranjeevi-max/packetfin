@@ -25,7 +25,7 @@ use crate::http_syntax::{
     HttpFraming, StartLine, content_length_value, continuation_at, next_line, parse_header_line,
     parse_start_line,
 };
-use crate::state::ConversationKey;
+use crate::state::{ConversationKey, HttpPdu};
 use crate::tree::{Bytes, ExpertInfo, Group, HexShowname, Node, Range, Severity, Value};
 
 /// Unnamed start-line or chunk field, which PDML prints with `name=""`.
@@ -137,50 +137,92 @@ pub(crate) fn partial_info(data: &[u8]) -> Option<String> {
     }
 }
 
-/// Decode every complete HTTP message in the data handed over by TCP.
+/// Decode HTTP from a segment without reassembly framing.
 pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &[u8], base: usize) {
-    let conversation = conversation(context);
-    // After a 2xx answer to CONNECT the connection is a tunnel (RFC 9112
-    // section 6.3), so its raw bytes are not messages even when a segment
-    // reaches the decoder on its own, with desegmentation off. Plaintext
-    // decrypted from TLS records inside the tunnel carries messages again.
-    if !context.quoted
+    decode_messages(context, parent, data, base, None);
+}
+
+pub(crate) fn decode_pdu(
+    context: &mut DecodeContext<'_>,
+    parent: &mut Node,
+    pdu: HttpPdu<'_>,
+    base: usize,
+    fin: bool,
+    source: Option<&Bytes>,
+    excess: bool,
+) {
+    if let Some(framing) = pdu.framing {
+        decode_messages(
+            context,
+            parent,
+            pdu.data,
+            base,
+            Some(FramedMessage {
+                framing,
+                fin,
+                source,
+            }),
+        );
+    } else if !context.quoted
+        && !inside_raw_tunnel(context, conversation(context))
+        && let Some(continuation) = continuation_at(pdu.data)
+    {
+        context.depth = context.depth.saturating_add(1);
+        context
+            .protocol_stack
+            .push(fields::HTTP_PROTOCOL.filter_name);
+        add_continuation(
+            context,
+            parent,
+            continuation.body,
+            base.saturating_add(continuation.skip),
+            excess,
+        );
+        context.columns.info = Some("Continuation".to_string());
+        context.depth = context.depth.saturating_sub(1);
+    }
+}
+
+struct FramedMessage<'a> {
+    framing: HttpFraming,
+    fin: bool,
+    source: Option<&'a Bytes>,
+}
+
+fn inside_raw_tunnel(
+    context: &mut DecodeContext<'_>,
+    conversation: Option<ConversationKey>,
+) -> bool {
+    // CONNECT switches the transport to a tunnel (RFC 9112 section 6.3).
+    // TLS inside that tunnel may carry a new HTTP exchange.
+    !context.quoted
         && !context.tls_plaintext
         && conversation.is_some_and(|key| context.state.http_tunnel(key))
-    {
+}
+
+fn decode_messages(
+    context: &mut DecodeContext<'_>,
+    parent: &mut Node,
+    data: &[u8],
+    base: usize,
+    framed: Option<FramedMessage<'_>>,
+) {
+    let conversation = conversation(context);
+    if inside_raw_tunnel(context, conversation) {
         return;
     }
     let mut offset = 0_usize;
     let mut info = String::new();
     let mut decoded = false;
     let export = context.objects.is_some();
-    if context.http_continuation {
-        // The stream classified this PDU, so the decoder must not try the
-        // message grammar and then reclassify it.
-        if !context.quoted {
-            context.depth = context.depth.saturating_add(1);
-            context
-                .protocol_stack
-                .push(fields::HTTP_PROTOCOL.filter_name);
-            if let Some(continuation) = continuation_at(data) {
-                let excess = context.http_pdu_offset > 0;
-                add_continuation(
-                    context,
-                    parent,
-                    continuation.body,
-                    base.saturating_add(continuation.skip),
-                    excess,
-                );
-                context.columns.info = Some("Continuation".to_string());
-            }
-            context.depth = context.depth.saturating_sub(1);
-        }
-        return;
-    }
+    let track_exchange = !context.quoted
+        && framed
+            .as_ref()
+            .is_none_or(|pdu| !pdu.framing.answered_request);
     while offset < data.len() {
         let message_base = base.saturating_add(offset);
         let answer = conversation
-            .filter(|_| !context.quoted && context.http_framing.is_none())
+            .filter(|_| !context.quoted && framed.is_none())
             .map_or(Answer::Other, |key| context.state.http_pending_answer(key));
         let mut message = match parse_message(
             data.get(offset..).unwrap_or(&[]),
@@ -188,19 +230,20 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
             &MessageOptions {
                 tls_plaintext: context.tls_plaintext,
                 answer,
-                framing: context.http_framing,
+                framing: framed.as_ref().map(|pdu| pdu.framing),
                 export,
-                fin: context.http_fin,
-                source: context.pdu_bytes.as_ref().map(|bytes| (bytes, offset)),
+                fin: framed.as_ref().is_some_and(|pdu| pdu.fin),
+                source: framed
+                    .as_ref()
+                    .and_then(|pdu| pdu.source)
+                    .map(|bytes| (bytes, offset)),
             },
         ) {
             Some(Parsed::Message(message)) => *message,
             Some(Parsed::Refused { consumed, event }) if consumed > 0 => {
-                // The refused message stays undecoded, but the next message
-                // starts after its framed length (see `HeaderBudget`), and
-                // its exchange stays in step.
+                // The header budget limits display, not the message extent.
                 if let Some(key) = conversation
-                    && !context.quoted
+                    && track_exchange
                 {
                     record_refused(context, key, event);
                 }
@@ -218,7 +261,7 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
         decoded = true;
         let mut matched = None;
         if let Some(key) = conversation
-            && !context.quoted
+            && track_exchange
         {
             matched = record_state(context, key, &mut message);
         }
@@ -240,11 +283,11 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
             break;
         }
         offset = offset.saturating_add(consumed);
-        if context.http_framing.is_some() {
+        if framed.is_some() {
             break;
         }
     }
-    if decoded && context.http_framing.is_none() && offset < data.len() {
+    if decoded && framed.is_none() && offset < data.len() {
         // A completed message ends the decode loop when the bytes after it
         // cannot start another message. The reassembler presents those bytes
         // as their own continuation PDU; a direct decode has them in the same
@@ -1286,11 +1329,7 @@ pub(crate) fn observe_skipped(context: &mut DecodeContext<'_>, event: HttpExchan
     }
 }
 
-/// Keep the exchange in step across a message the header budget refused.
-///
-/// Its fields are not decoded, but a refused HEAD or CONNECT still frames its
-/// answer, and a refused answer consumes the request it answers (RFC 9112
-/// section 6.3). The target is not kept: it may be what overran the budget.
+/// Track exchanges for messages that exceed a decoding limit.
 fn record_refused(context: &mut DecodeContext<'_>, key: ConversationKey, event: HttpExchangeEvent) {
     match event {
         HttpExchangeEvent::Request(answer) => context.state.http_request(

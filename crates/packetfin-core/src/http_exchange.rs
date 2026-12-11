@@ -30,6 +30,10 @@ impl Answer {
     }
 }
 
+pub(crate) fn is_informational(status: u32) -> bool {
+    (100..200).contains(&status)
+}
+
 /// The request currently tracked for one response direction.
 ///
 /// The caller supplies any metadata needed to link the request and owns
@@ -66,7 +70,7 @@ impl<T> PendingRequest<T> {
     {
         // An informational response leaves the request outstanding (RFC 9112
         // section 9.2). The first final response consumes it.
-        if (100..200).contains(&status) {
+        if is_informational(status) {
             self.metadata().cloned()
         } else {
             self.pending.take().map(|(_, metadata)| metadata)

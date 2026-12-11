@@ -646,3 +646,31 @@ fn a_partial_pipelined_request_leaves_head_outstanding() -> Result<(), String> {
     assert!(follow.contains("\t11\nsecond-body"), "{follow}");
     Ok(())
 }
+
+#[test]
+fn a_captured_head_start_line_frames_only_its_own_response() -> Result<(), String> {
+    for options in [&[][..], &["-2"]] {
+        let rows = field_rows_where(
+            options,
+            &[
+                "frame.number",
+                "http.response.code",
+                "http.request_in",
+                "http.request.uri",
+                "http.file_data",
+            ],
+        )?;
+        for (frame, status, body) in [("70", "200", ""), ("71", "202", "61667465722d676170")] {
+            let response = row(&rows, frame)?;
+            assert_eq!(column(response, 1)?, status, "{options:?} frame {frame}");
+            assert_eq!(column(response, 2)?, "", "{options:?} frame {frame}");
+            assert_eq!(column(response, 3)?, "", "{options:?} frame {frame}");
+            assert_eq!(column(response, 4)?, body, "{options:?} frame {frame}");
+        }
+    }
+    let follow = run(&["-n", "-q", "-z", "follow,http,ascii,22"])?;
+    assert!(follow.contains("HTTP/1.1 200 OK\r\n"), "{follow}");
+    assert!(follow.contains("HTTP/1.1 202 Accepted\r\n"), "{follow}");
+    assert!(follow.contains("\n9\nafter-gap\n"), "{follow}");
+    Ok(())
+}

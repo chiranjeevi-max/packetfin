@@ -37290,8 +37290,8 @@ fn build_http_framing_rfc() -> Result<Vec<u8>, String> {
         connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?;
     }
 
-    // A partially captured pipelined request must not replace the complete
-    // HEAD as the request the server answers first (RFC 9112 section 9.2).
+    // The HEAD response arrives before the next request's headers finish
+    // (RFC 9112 section 9.2).
     {
         let mut connection = ObjectConnection::new(&mut frames, 40_621);
         connection.client(
@@ -37301,6 +37301,19 @@ fn build_http_framing_rfc() -> Result<Vec<u8>, String> {
         connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n")?;
         connection.client(b" h\r\n\r\n")?;
         connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nsecond-body")?;
+    }
+
+    // The capture retains the HEAD start line but misses the rest of its
+    // headers and the later GET. The server's ACKs still cover those bytes.
+    {
+        let mut connection = ObjectConnection::new(&mut frames, 40_622);
+        connection.client(b"HEAD /gap-head HTTP/1.1\r\nHost:")?;
+        connection.client(b" h\r\n\r\n")?;
+        let _ = connection.frames.pop();
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n")?;
+        connection.client(b"GET /gap-get HTTP/1.1\r\nHost: h\r\n\r\n")?;
+        let _ = connection.frames.pop();
+        connection.server(b"HTTP/1.1 202 Accepted\r\nContent-Length: 9\r\n\r\nafter-gap")?;
     }
 
     link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)

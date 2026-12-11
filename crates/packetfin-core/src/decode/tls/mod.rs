@@ -30,7 +30,7 @@ use crate::decode::DecodeContext;
 use crate::decode::bytes::{hex_lower, read_u16_be, read_u24_be, read_u32_be};
 use crate::decode::http;
 use crate::fields;
-use crate::state::{ConversationKey, PduAction, PlaintextAlpn};
+use crate::state::{ConversationKey, HttpPdu, PduAction, PlaintextAlpn};
 use crate::tree::{Field, Node, Range, RawField, RawSource, Value};
 
 use self::cipher::{Suite, suite};
@@ -785,22 +785,20 @@ fn decode_plaintext_actions(
     mut info: Option<String>,
 ) -> Option<String> {
     for action in actions {
-        let (ulp, data, framing, continuation, fin) = match action {
+        let (ulp, data, framing, fin) = match action {
             PduAction::Standalone {
                 ulp,
                 data,
                 http_framing,
-                continuation,
                 fin,
                 ..
-            } => (ulp, data, http_framing, continuation, fin),
+            } => (ulp, data, http_framing, fin),
             PduAction::Reassembled {
                 pdu,
                 http_framing,
-                continuation,
                 fin,
                 ..
-            } => (pdu.ulp, pdu.data, http_framing, continuation, fin),
+            } => (pdu.ulp, pdu.data, http_framing, fin),
             PduAction::HttpSkipped { event } => {
                 http::observe_skipped(context, event);
                 continue;
@@ -824,14 +822,11 @@ fn decode_plaintext_actions(
         if ulp == crate::state::Ulp::Http2 {
             crate::decode::http2::decode(context, parent, &data, 0);
         } else {
-            let previous_framing = std::mem::replace(&mut context.http_framing, framing);
-            let previous_continuation =
-                std::mem::replace(&mut context.http_continuation, continuation);
-            let previous_fin = std::mem::replace(&mut context.http_fin, fin);
-            http::decode(context, parent, &data, 0);
-            context.http_framing = previous_framing;
-            context.http_continuation = previous_continuation;
-            context.http_fin = previous_fin;
+            let pdu = HttpPdu {
+                data: &data,
+                framing,
+            };
+            http::decode_pdu(context, parent, pdu, 0, fin, None, false);
         }
         context.tls_plaintext = previous;
         let current = context.columns.info.take();

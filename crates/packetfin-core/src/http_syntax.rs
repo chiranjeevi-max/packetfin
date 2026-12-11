@@ -422,6 +422,8 @@ impl Framing {
 pub(crate) struct HttpFraming {
     pub(crate) header_len: usize,
     pub(crate) body: BodyPlan,
+    /// A final response already used this request's tentative HEAD hint.
+    pub(crate) answered_request: bool,
 }
 
 /// How the bytes after the header section are delimited (RFC 9112 section

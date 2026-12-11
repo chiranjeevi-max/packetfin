@@ -635,18 +635,16 @@ impl State {
         let Some(direction) = self.reassembled_http_direction(key) else {
             return;
         };
-        let framed = pdu.framing.as_ref().and_then(|framing| {
-            pdu.data
-                .split_at_checked(framing.header_len)
-                .map(|(header, body)| (header, body, framing.body))
-        });
-        let Some((header, body, plan)) = framed else {
+        let Some(framing) = pdu.framing else {
             self.push(direction, pdu.data.to_vec());
+            return;
+        };
+        let Some((header, body)) = pdu.data.split_at_checked(framing.header_len) else {
             return;
         };
         self.push(direction, header.to_vec());
         if !body.is_empty() {
-            let record = if plan == BodyPlan::Chunked {
+            let record = if framing.body == BodyPlan::Chunked {
                 dechunk(body).0
             } else {
                 body.to_vec()
@@ -1527,6 +1525,7 @@ DDDD"
                 framing: Some(crate::http_syntax::HttpFraming {
                     header_len: header.len(),
                     body: BodyPlan::Tunnel,
+                    answered_request: false,
                 }),
             },
         );

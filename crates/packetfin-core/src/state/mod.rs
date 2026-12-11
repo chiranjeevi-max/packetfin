@@ -168,13 +168,8 @@ pub trait StreamObserver {
     /// One UDP datagram payload, in arrival order.
     fn udp_payload(&mut self, _key: StreamKey, _direction: u8, _payload: &[u8]) {}
 
-    /// One complete HTTP/1.x message (header block plus body).
-    fn http_message(&mut self, _key: StreamKey, _direction: u8, _message: &[u8]) {}
-
     /// One HTTP/1.x PDU with the stream framer's decision.
-    fn http_pdu(&mut self, key: StreamKey, direction: u8, pdu: HttpPdu<'_>) {
-        self.http_message(key, direction, pdu.data);
-    }
+    fn http_pdu(&mut self, _key: StreamKey, _direction: u8, _pdu: HttpPdu<'_>) {}
 }
 
 /// A [`StreamObserver`] that ignores every event.

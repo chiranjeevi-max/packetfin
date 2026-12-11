@@ -645,22 +645,11 @@ impl State {
         self.push(direction, header.to_vec());
         if !body.is_empty() {
             let record = if framing.body == BodyPlan::Chunked {
-                dechunk(body).0
+                dechunk(body)
             } else {
                 body.to_vec()
             };
             self.push(direction, record);
-        }
-    }
-
-    /// Feed HTTP bytes from an observer caller that supplies no framing.
-    pub(crate) fn http_event(&mut self, key: StreamKey, message: &[u8]) {
-        let Some(direction) = self.reassembled_http_direction(key) else {
-            return;
-        };
-        let records = split_http_records(message, direction, &mut self.exchange);
-        for data in records {
-            self.push(direction, data);
         }
     }
 
@@ -1284,82 +1273,14 @@ fn announces_body(plan: BodyPlan) -> bool {
     }
 }
 
-/// Split an HTTP byte run supplied without reassembly framing.
-///
-/// A message contributes its header lines as one record and its body as a
-/// second; a chunked body is de-chunked into one record even when it is
-/// empty. Pipelined messages in one delivery are split at each complete
-/// header, so a desegmented segment that carries two requests still prints
-/// two records. The body bounds come from the shared [`Framing::body_plan`].
-fn split_http_records(message: &[u8], direction: u8, exchange: &mut Exchange) -> Vec<Vec<u8>> {
-    let mut records = Vec::new();
-    let mut offset = 0_usize;
-    while offset < message.len() {
-        let rest = message.get(offset..).unwrap_or_default();
-        let Some(header_length) = header_section_end(rest) else {
-            // A message cut short still answers by its complete start line.
-            note_http_message(rest, direction, exchange);
-            records.push(rest.to_vec());
-            break;
-        };
-        let header = rest.get(..header_length).unwrap_or_default();
-        records.push(header.to_vec());
-        let body = rest.get(header_length..).unwrap_or_default();
-        if body.is_empty() {
-            note_http_message(header, direction, exchange);
-            break;
-        }
-        let plan = Framing::of_block(header).body_plan(
-            exchange
-                .requests
-                .get(direction_of_answer(direction))
-                .map_or(Answer::Other, PendingRequest::answer),
-        );
-        note_http_message(header, direction, exchange);
-        match plan {
-            BodyPlan::Chunked => {
-                let (data, consumed) = dechunk(body);
-                records.push(data);
-                if consumed == 0 {
-                    break;
-                }
-                offset = offset
-                    .saturating_add(header_length)
-                    .saturating_add(consumed);
-            }
-            BodyPlan::Empty => {
-                // The header section is the whole message; the following bytes
-                // are the next message or a continuation record.
-                offset = offset.saturating_add(header_length);
-            }
-            BodyPlan::Fixed(length) => {
-                let take = length.min(body.len());
-                if take > 0 {
-                    records.push(body.get(..take).unwrap_or_default().to_vec());
-                }
-                offset = offset.saturating_add(header_length).saturating_add(take);
-            }
-            BodyPlan::Tunnel | BodyPlan::InvalidLength | BodyPlan::CloseDelimited => {
-                // Every remaining byte belongs to this message.
-                records.push(body.to_vec());
-                offset = message.len();
-            }
-        }
-    }
-    records
-}
-
-/// Concatenate one chunked body's data and report the bytes consumed.
+/// Concatenate the data of one chunked body.
 ///
 /// The de-chunked body is one record, not one per chunk, so a two-chunk
 /// response prints a single data block. An empty chunked body still queues
-/// an empty record. An incomplete size line ends the record where it starts;
-/// an incomplete trailer section consumes the bytes the segment carries, so
-/// the record after it does not reprint trailer text as a message. A malformed
-/// chunk boundary or an unusable chunk size keeps the data read so far and
-/// consumes the supplied remainder, because RFC 9112 section 7.1 gives
-/// nothing after it a frame.
-fn dechunk(body: &[u8]) -> (Vec<u8>, usize) {
+/// an empty record. A malformed chunk boundary, an unusable chunk size or a
+/// body cut short keeps the data read so far, because RFC 9112 section 7.1
+/// gives nothing after it a frame.
+fn dechunk(body: &[u8]) -> Vec<u8> {
     let mut data = Vec::new();
     let mut scanner = ChunkScanner::new(0);
     loop {
@@ -1368,24 +1289,15 @@ fn dechunk(body: &[u8]) -> (Vec<u8>, usize) {
                 bytes, boundary_ok, ..
             } => {
                 data.extend_from_slice(bytes);
+                // RFC 9112 section 7.1 requires CRLF after the chunk data.
                 if !boundary_ok {
-                    // RFC 9112 section 7.1 requires CRLF after the chunk data.
-                    // Nothing after a malformed boundary can be framed, so the
-                    // bytes read so far stay and the supplied remainder is
-                    // consumed, matching the reassembled parser.
-                    return (data, body.len());
+                    return data;
                 }
             }
             ChunkStep::Last | ChunkStep::Trailer { .. } => {}
-            ChunkStep::TrailerEnd { end, .. } => return (data, end),
-            ChunkStep::Incomplete {
-                restart, trailers, ..
-            } => {
-                return (data, if trailers { body.len() } else { restart });
-            }
-            // An unusable size line loses the body's end, so the reassembled
-            // parser consumes the remainder too.
-            ChunkStep::Invalid { .. } => return (data, body.len()),
+            ChunkStep::TrailerEnd { .. }
+            | ChunkStep::Incomplete { .. }
+            | ChunkStep::Invalid { .. } => return data,
         }
     }
 }
@@ -1561,35 +1473,16 @@ DDDD"
     fn a_malformed_chunk_boundary_ends_the_dechunk() {
         // RFC 9112 section 7.1 requires CRLF after the chunk data. Nothing
         // after a malformed boundary can be framed, so only the first chunk's
-        // data is kept and every supplied byte is consumed, as the
-        // reassembled parser does.
-        let body = b"1\r\naXX1\r\nb\r\n0\r\n\r\n";
-        let (data, consumed) = dechunk(body);
-        assert_eq!(data, b"a");
-        assert_eq!(consumed, body.len());
+        // data is kept.
+        assert_eq!(dechunk(b"1\r\naXX1\r\nb\r\n0\r\n\r\n"), b"a");
     }
 
     #[test]
     fn an_unusable_chunk_size_ends_the_dechunked_record() {
         // `zz` is not a chunk size (RFC 9112 section 7.1), so nothing after
         // it has a frame. The record keeps the first chunk's data, and the
-        // rejected framing does not reappear as a record of its own.
-        let body = b"1\r\na\r\nzz\r\n";
-        let (data, consumed) = dechunk(body);
-        assert_eq!(data, b"a");
-        assert_eq!(consumed, body.len());
-
-        let mut message = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
-        message.extend_from_slice(body);
-        let mut exchange = Exchange::default();
-        let records = split_http_records(&message, 1, &mut exchange);
-        assert_eq!(
-            records,
-            vec![
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
-                b"a".to_vec(),
-            ]
-        );
+        // rejected framing does not reappear in it.
+        assert_eq!(dechunk(b"1\r\na\r\nzz\r\n"), b"a");
     }
 
     /// Follow one no-desegmentation exchange: the client segments in order,

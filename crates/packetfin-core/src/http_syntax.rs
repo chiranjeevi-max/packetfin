@@ -737,8 +737,6 @@ pub(crate) enum ChunkStep<'a> {
         restart: usize,
         /// The chunk whose data is still arriving.
         pending: Option<PendingChunk>,
-        /// The stop is inside the trailer section.
-        trailers: bool,
     },
     /// A size line is not a usable hexadecimal length.
     Invalid {
@@ -789,7 +787,6 @@ impl ChunkScanner {
                     return ChunkStep::Incomplete {
                         restart: self.position,
                         pending: None,
-                        trailers: true,
                     };
                 };
                 self.line_scan = 0;
@@ -815,7 +812,6 @@ impl ChunkScanner {
                     return ChunkStep::Incomplete {
                         restart: pending.data,
                         pending: Some(pending),
-                        trailers: false,
                     };
                 }
                 let bytes = data.get(pending.data..data_end).unwrap_or_default();
@@ -838,7 +834,6 @@ impl ChunkScanner {
                 return ChunkStep::Incomplete {
                     restart: self.position,
                     pending: None,
-                    trailers: false,
                 };
             };
             self.line_scan = 0;
@@ -1324,7 +1319,6 @@ mod tests {
             ChunkStep::Incomplete {
                 restart: 0,
                 pending: None,
-                trailers: false
             }
         ));
         let step = scanner.step(body, body.len());
@@ -1362,13 +1356,11 @@ mod tests {
         let ChunkStep::Incomplete {
             restart,
             pending: Some(pending),
-            trailers,
         } = step
         else {
             unreachable!("the step was asserted to carry a pending chunk");
         };
         assert_eq!(restart, 3);
-        assert!(!trailers);
         assert_eq!(pending.data, 3);
         assert_eq!(pending.size, 5);
         // The reassembler uses the pending size to refuse a chunk longer than
@@ -1448,13 +1440,12 @@ mod tests {
         ));
         let step = scanner.step(body, body.len());
         assert!(
-            matches!(step, ChunkStep::Incomplete { trailers: true, .. }),
+            matches!(step, ChunkStep::Incomplete { pending: None, .. }),
             "an unterminated trailer section must wait for bytes: {step:?}"
         );
         let ChunkStep::Incomplete {
             restart,
             pending: None,
-            trailers: true,
         } = step
         else {
             unreachable!("the step was asserted to be an incomplete trailer section");

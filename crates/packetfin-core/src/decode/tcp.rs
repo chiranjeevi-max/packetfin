@@ -764,11 +764,6 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
         context.transport_ports = saved_ports;
         context.tcp_stream = saved_stream;
         context.tcp_sequence = saved_sequence;
-        if detected_ulp == Some(Ulp::Http)
-            && (context.quoted || !context.options.preferences.tcp_desegment_tcp_streams)
-        {
-            notify_http(context, state.stream, payload);
-        }
     }
     parent.add_child(node);
     context.depth = context.depth.saturating_sub(1);
@@ -779,12 +774,6 @@ fn notify_http_pdu(context: &mut DecodeContext<'_>, pdu: HttpPdu<'_>) {
         && let Some((key, direction)) = http_stream_key(context, index)
     {
         context.observer.http_pdu(key, direction, pdu);
-    }
-}
-
-fn notify_http(context: &mut DecodeContext<'_>, index: u32, message: &[u8]) {
-    if let Some((key, direction)) = http_stream_key(context, index) {
-        context.observer.http_message(key, direction, message);
     }
 }
 

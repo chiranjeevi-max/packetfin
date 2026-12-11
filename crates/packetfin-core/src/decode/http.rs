@@ -520,11 +520,6 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
     let plan = options
         .framing
         .map_or_else(|| framing.body_plan(answer), |framed| framed.body);
-    let opens_tunnel = plan == BodyPlan::Tunnel;
-    let bodyless = (framing.response && matches!(plan, BodyPlan::Empty | BodyPlan::Tunnel))
-        || method == Some("HEAD");
-    let bodyless_tunnel = opens_tunnel && framing.status_bodyless();
-
     let mut body = None;
     let consumed;
     match plan {
@@ -535,10 +530,13 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             consumed = offset;
         }
         BodyPlan::Tunnel => {
+            // The connection is a tunnel right after the header section
+            // (RFC 9110 section 9.3.6), so the answer owns the segment. The
+            // tunnel bytes the segment carries still show as the answer's
+            // file data, unless its status has no content (a 204, section
+            // 15.3.5); that answer ends at its header section.
             consumed = data.len();
-            // RFC 9110 section 9.3.6 puts these bytes outside HTTP. Keep
-            // the existing capture artifact for non-bodyless CONNECT statuses.
-            if !bodyless_tunnel {
+            if !framing.status_bodyless() {
                 let bytes = data.get(offset..)?;
                 body = Some(Body {
                     offset,
@@ -638,7 +636,8 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
         return Some(Parsed::Refused { consumed, start });
     }
 
-    let message_end = if bodyless_tunnel { offset } else { consumed };
+    // The layer spans the header section and the body it shows.
+    let message_end = body.as_ref().map_or(offset, |body| body.end);
     let mut node = Node::new(&fields::HTTP_PROTOCOL, Range::new(base, message_end));
     let mut info = String::new();
     let mut request = None;
@@ -862,14 +861,15 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             response_code,
             content_type,
             content_encoding,
-            body: (!bodyless_tunnel).then(|| Body {
+            body: Some(Body {
                 offset: header.offset,
                 end: data.len(),
                 bytes: shared_bytes(source, header.offset, body_bytes),
                 chunked: false,
                 // Export the malformed-header continuation as file data,
                 // named from the request URI.
-                exportable: !bodyless,
+                exportable: method != Some("HEAD")
+                    && !(framing.response && matches!(plan, BodyPlan::Empty | BodyPlan::Tunnel)),
                 chunks: Vec::new(),
                 trailer_end: None,
                 trailers: Vec::new(),
@@ -1751,6 +1751,68 @@ mod tests {
             Parsed::Message(message) => Some(*message),
             Parsed::Refused { .. } => None,
         }
+    }
+
+    /// Parse an answer to CONNECT.
+    fn parse_connect_answer(message: &[u8]) -> Option<HttpMessage> {
+        match parse_message(
+            message,
+            0,
+            &MessageOptions {
+                tls_plaintext: false,
+                answer: Answer::Connect,
+                framing: None,
+                export: false,
+                fin: false,
+                source: None,
+            },
+        )? {
+            Parsed::Message(message) => Some(*message),
+            Parsed::Refused { .. } => None,
+        }
+    }
+
+    #[test]
+    fn a_tunnel_answer_spans_the_bytes_it_shows() {
+        // A 2xx answer to CONNECT opens the tunnel after its header section
+        // (RFC 9110 section 9.3.6). The 200 still shows the tunnel bytes its
+        // segment carries as file data; a 204 has no content (section
+        // 15.3.5), so it ends at its header section. Both own the segment.
+        for (answer, shown) in [
+            (
+                &b"HTTP/1.1 200 Connection established\r\n\r\ntunnel"[..],
+                true,
+            ),
+            (b"HTTP/1.1 204 No Content\r\n\r\ntunnel", false),
+        ] {
+            let Some(message) = parse_connect_answer(answer) else {
+                unreachable!("a complete answer to CONNECT decodes");
+            };
+            let header = answer.len() - b"tunnel".len();
+            let end = if shown { answer.len() } else { header };
+            assert_eq!(message.consumed, answer.len());
+            assert_eq!(message.node.range.length, end);
+            assert_eq!(
+                message.body.map(|body| body.bytes.to_vec()),
+                shown.then(|| b"tunnel".to_vec())
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_without_a_colon_in_a_tunnel_answer_shows_the_rest() {
+        // A field line needs a colon (RFC 9112 section 5). From the first
+        // line without one, the rest of the segment is file data, even in a
+        // tunnel answer whose status has no content.
+        let answer = b"HTTP/1.1 204 No Content\r\nBad Line\r\nX: y\r\n\r\nopaque";
+        let Some(message) = parse_connect_answer(answer) else {
+            unreachable!("a complete answer to CONNECT decodes");
+        };
+        assert_eq!(message.info, "HTTP/1.1 204 No Content Continuation");
+        assert_eq!(
+            message.body.map(|body| body.bytes.to_vec()),
+            Some(b"Bad Line\r\nX: y\r\n\r\nopaque".to_vec())
+        );
     }
 
     /// The framed length of a message the header budget refused.

@@ -40,15 +40,13 @@ mod http1;
 
 use std::mem::size_of;
 
-use self::http1::Http1Framer;
+use self::http1::{Http1Framer, start_line};
 use super::HttpMessageFrame;
 use super::SessionState;
 use super::budget::StateValue;
 use super::conversation::ConversationKey;
 use crate::capture::Timestamp;
-use crate::http_exchange::{
-    ConnectionExchange, HttpExchangeEvent, MessageStart, PendingRequest, Side,
-};
+use crate::http_exchange::{ConnectionExchange, HttpExchangeEvent, PendingRequest, Side};
 use crate::http_syntax::{BodyPlan, MAX_HEADER_BYTES, RequestMethod, header_section_end};
 use crate::tree::Bytes;
 
@@ -1817,22 +1815,20 @@ impl StreamBuffer {
         }
         let covered = contiguous.min(fin_end);
         let (framer, window) = self.http1();
-        framer.scan(window, side);
         let Some(message) = framer
-            .message(side.answer())
+            .message(window, side)
             .filter(|message| message.framing.header_len <= covered)
         else {
             return;
         };
-        let Some(MessageStart::Response(_)) = framer.start() else {
-            return;
-        };
-        // RFC 9112 section 6.3 cases 5 and 8 end at FIN. Other responses
-        // had a framing delimiter and were already emitted.
-        if !matches!(
+        // RFC 9112 section 6.3 cases 5 and 8 end a response at FIN. Other
+        // messages had a framing delimiter and were already emitted.
+        let response = matches!(message.exchange, Some(HttpExchangeEvent::Response { .. }));
+        let close_delimited = matches!(
             message.framing.body,
             BodyPlan::CloseDelimited | BodyPlan::InvalidLength
-        ) {
+        );
+        if !response || !close_delimited {
             return;
         }
         if message.framing.header_len > MAX_HEADER_BYTES {
@@ -1905,17 +1901,10 @@ impl StreamBuffer {
                 self.refuse(side);
                 return;
             }
-            let http_message = if ulp == Ulp::Http {
-                let (framer, window) = self.http1();
-                framer.scan(window, side);
-                framer.message(side.answer())
-            } else {
-                None
-            };
-            let extent = self.frame_length(ulp, state.fin_end, side.answer());
+            let (extent, http_message) = self.frame_length(ulp, state.fin_end, side);
             let (length, continuation, last) = match extent {
                 FrameLength::NeedMore => {
-                    self.add_partial(state, None, side.answer(), report);
+                    self.add_partial(state, None, http_message, report);
                     return;
                 }
                 FrameLength::Invalid(message) => {
@@ -1959,7 +1948,7 @@ impl StreamBuffer {
                 FrameLength::Continuation(length) => (length, true, false),
             };
             if length == 0 || self.covered_prefix() < length {
-                self.add_partial(state, Some(length), side.answer(), report);
+                self.add_partial(state, Some(length), http_message, report);
                 return;
             }
             let grouped = self.short_start && !grouping_used && self.covered_prefix() > length;
@@ -2127,7 +2116,7 @@ impl StreamBuffer {
         &mut self,
         state: InsertState<'_>,
         length: Option<usize>,
-        answer: RequestMethod,
+        http_message: Option<HttpMessageFrame>,
         report: &mut ReassemblyReport,
     ) {
         let InsertState {
@@ -2153,16 +2142,19 @@ impl StreamBuffer {
             // segment.
             return;
         }
-        let pdu_start = if !started_here
-            && segment_offset == state.contiguous_before
-            && ulp == Ulp::Http
-            && self.http1.declares_body_end(answer)
-        {
-            let (framer, window) = self.http1();
-            framer.start_line(window)
-        } else {
-            Vec::new()
-        };
+        // A continuation segment of an HTTP message shows its start line,
+        // unless the message is a close-delimited response: that is
+        // reassembled silently until FIN.
+        let declares_body_end = http_message.is_some_and(|message| {
+            matches!(message.framing.body, BodyPlan::Fixed(_) | BodyPlan::Chunked)
+        });
+        let pdu_start =
+            if !started_here && segment_offset == state.contiguous_before && declares_body_end {
+                let (_, window) = self.http1();
+                start_line(window)
+            } else {
+                Vec::new()
+            };
         report.actions.push(PduAction::Partial {
             ulp,
             segment_data: piece,
@@ -2235,61 +2227,57 @@ impl StreamBuffer {
         })
     }
 
-    /// The declared PDU length once its fixed header is covered.
+    /// The PDU at the window's front: its declared length once its fixed
+    /// header is covered, with the framing of an HTTP/1.x message.
     fn frame_length(
         &mut self,
         ulp: Ulp,
         fin_end: Option<usize>,
-        answer: RequestMethod,
-    ) -> FrameLength {
+        side: &mut Side<'_>,
+    ) -> (FrameLength, Option<HttpMessageFrame>) {
         let covered = self.covered_prefix();
-        match ulp {
-            Ulp::Dns => {
-                if covered < DNS_LENGTH_BYTES {
-                    return FrameLength::NeedMore;
-                }
-                match read_u16(self.window_data(), 0) {
-                    Some(length) => FrameLength::Complete(2 + usize::from(length)),
-                    None => FrameLength::NeedMore,
-                }
-            }
-            Ulp::Tls => {
-                if covered < TLS_HEADER_BYTES {
-                    return FrameLength::NeedMore;
-                }
-                match read_u16(self.window_data(), 3) {
-                    Some(length) => FrameLength::Complete(5 + usize::from(length)),
-                    None => FrameLength::NeedMore,
-                }
-            }
-            Ulp::Bgp => {
-                if covered < BGP_HEADER_BYTES {
-                    return FrameLength::NeedMore;
-                }
-                if !self
-                    .window_data()
-                    .get(..BGP_MARKER_BYTES)
-                    .is_some_and(|marker| marker.iter().all(|byte| *byte == 0xff))
-                {
-                    return FrameLength::Invalid("BGP marker is invalid");
-                }
-                let Some(length) = read_u16(self.window_data(), 16).map(usize::from) else {
-                    return FrameLength::NeedMore;
-                };
-                if length < BGP_HEADER_BYTES {
-                    return FrameLength::Invalid("BGP message length is invalid");
-                }
-                // An over-long message keeps its header, length and
-                // invalid-length expert; the body still has to arrive before
-                // the PDU completes, like any other length.
-                FrameLength::Complete(length)
-            }
+        let length = match ulp {
+            Ulp::Dns if covered < DNS_LENGTH_BYTES => FrameLength::NeedMore,
+            Ulp::Dns => read_u16(self.window_data(), 0).map_or(FrameLength::NeedMore, |length| {
+                FrameLength::Complete(2 + usize::from(length))
+            }),
+            Ulp::Tls if covered < TLS_HEADER_BYTES => FrameLength::NeedMore,
+            Ulp::Tls => read_u16(self.window_data(), 3).map_or(FrameLength::NeedMore, |length| {
+                FrameLength::Complete(5 + usize::from(length))
+            }),
+            Ulp::Bgp => self.bgp_length(covered),
             Ulp::Http => {
                 let (framer, window) = self.http1();
-                framer.length(window, fin_end, answer)
+                return framer.frame(window, fin_end, side);
             }
             Ulp::Http2 => self.http2_length(covered),
+        };
+        (length, None)
+    }
+
+    /// BGP: the 16-octet marker, then the message length (RFC 4271 section
+    /// 4.1).
+    fn bgp_length(&self, covered: usize) -> FrameLength {
+        if covered < BGP_HEADER_BYTES {
+            return FrameLength::NeedMore;
         }
+        if !self
+            .window_data()
+            .get(..BGP_MARKER_BYTES)
+            .is_some_and(|marker| marker.iter().all(|byte| *byte == 0xff))
+        {
+            return FrameLength::Invalid("BGP marker is invalid");
+        }
+        let Some(length) = read_u16(self.window_data(), 16).map(usize::from) else {
+            return FrameLength::NeedMore;
+        };
+        if length < BGP_HEADER_BYTES {
+            return FrameLength::Invalid("BGP message length is invalid");
+        }
+        // An over-long message keeps its header, length and invalid-length
+        // expert; the body still has to arrive before the PDU completes, like
+        // any other length.
+        FrameLength::Complete(length)
     }
 
     /// HTTP/2: the connection preface, then one frame per PDU.

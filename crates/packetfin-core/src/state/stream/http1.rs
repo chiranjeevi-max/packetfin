@@ -4,8 +4,9 @@
 //! section ends at the first empty line, with lines ended by CRLF or a bare
 //! LF (RFC 9112 sections 2.1 and 2.2), and its body
 //! by the length rules of section 6.3, with a chunked body read by section
-//! 7.1. Every scan caches what it found, relative to the window start, so a
-//! message arriving one byte per segment is still read once.
+//! 7.1. Each call first scans what arrived since the last one and caches
+//! what it found, relative to the window start, so a message arriving one
+//! byte per segment is still read once.
 
 use super::{FrameLength, Ulp};
 use crate::http_exchange::{MessageStart, Side};
@@ -18,11 +19,11 @@ use crate::state::HttpMessageFrame;
 /// What the scans found in the message at the window's front.
 #[derive(Debug, Default)]
 pub(super) struct Http1Framer {
-    /// Index of the message's first LF, once found.
-    first_newline: Option<usize>,
-    /// The exchange facts of the line before it, when that is a start line.
+    /// Whether the message's first line is complete, so `start` is known.
+    first_line: bool,
+    /// The exchange facts of that line, when it is a start line.
     start: Option<MessageStart>,
-    /// Prefix examined for `first_newline` with no match.
+    /// Prefix examined for the first line's LF with no match.
     newline_scan: usize,
     /// Whether the message is a continuation, decided once the first line
     /// after one leading CRLF is complete.
@@ -82,19 +83,51 @@ enum MessageEnd {
 }
 
 impl Http1Framer {
-    /// Advance the scans over `window`, the covered bytes from the message's
-    /// first byte.
+    /// Delimit the message `side` sends at the front of `window`, the covered
+    /// bytes from its first byte: where it ends, and its framing and exchange
+    /// event once its header section is buffered. `fin_end` is the stream's
+    /// end within the window, once FIN arrived.
+    pub(super) fn frame(
+        &mut self,
+        window: &[u8],
+        fin_end: Option<usize>,
+        side: &mut Side<'_>,
+    ) -> (FrameLength, Option<HttpMessageFrame>) {
+        let message = self.message(window, side);
+        (self.length(window, fin_end, side.answer()), message)
+    }
+
+    /// The framing and exchange event of the message `side` sends at the
+    /// front of `window`, once its header section is buffered.
+    pub(super) fn message(
+        &mut self,
+        window: &[u8],
+        side: &mut Side<'_>,
+    ) -> Option<HttpMessageFrame> {
+        self.scan(window, side);
+        let header = self.header?;
+        let answer = side.answer();
+        Some(HttpMessageFrame {
+            framing: HttpFraming {
+                header_len: header.end,
+                body: header.framing.body_plan(answer),
+            },
+            exchange: self.start.map(|start| start.event(answer)),
+        })
+    }
+
+    /// Advance the scans over `window`.
     ///
     /// A hostile stream of one-byte segments with no newline must not make
     /// every insert rescan the whole window; each byte is examined once per
     /// message. A HEAD start line is reported to `side` as soon as it is
     /// found, because it already frames an answer.
-    pub(super) fn scan(&mut self, window: &[u8], side: &mut Side<'_>) {
+    fn scan(&mut self, window: &[u8], side: &mut Side<'_>) {
         let end = window.len();
-        if self.first_newline.is_none() && self.newline_scan < end {
+        if !self.first_line && self.newline_scan < end {
             match find_newline(window, self.newline_scan) {
                 Some(newline) => {
-                    self.first_newline = Some(newline);
+                    self.first_line = true;
                     self.start = window.get(..newline).and_then(|line| {
                         let line = line.strip_suffix(b"\r").unwrap_or(line);
                         parse_start_line(line).as_ref().map(MessageStart::of)
@@ -140,55 +173,9 @@ impl Http1Framer {
         }
     }
 
-    /// The exchange facts of the message's start line.
-    pub(super) fn start(&self) -> Option<MessageStart> {
-        self.start
-    }
-
-    /// The message's framing and exchange event, once its header section is
-    /// buffered. `answer` frames a response.
-    pub(super) fn message(&self, answer: RequestMethod) -> Option<HttpMessageFrame> {
-        let header = self.header?;
-        Some(HttpMessageFrame {
-            framing: HttpFraming {
-                header_len: header.end,
-                body: header.framing.body_plan(answer),
-            },
-            exchange: self.start.map(|start| start.event(answer)),
-        })
-    }
-
-    /// Whether the message's header section says where its body ends.
-    ///
-    /// A close-delimited response is reassembled silently until FIN; its
-    /// continuation segments show no start line.
-    pub(super) fn declares_body_end(&self, answer: RequestMethod) -> bool {
-        self.header.is_some_and(|header| {
-            matches!(
-                header.framing.body_plan(answer),
-                BodyPlan::Fixed(_) | BodyPlan::Chunked
-            )
-        })
-    }
-
-    /// The message's first line, bounded to a kilobyte.
-    ///
-    /// A continuation segment shows the start line even though it arrived in
-    /// an earlier segment; the window supplies it.
-    pub(super) fn start_line(&self, window: &[u8]) -> Vec<u8> {
-        const MAX_START_LINE: usize = 1024;
-        let end = self
-            .first_newline
-            .map_or(window.len(), |index| index.saturating_add(1))
-            .min(MAX_START_LINE)
-            .min(window.len());
-        window.get(..end).unwrap_or_default().to_vec()
-    }
-
-    /// Where the message in `window` ends: the header section plus its
-    /// content-length or chunked body. `fin_end` is the stream's end within
-    /// the window, once FIN arrived.
-    pub(super) fn length(
+    /// Where the message in the scanned `window` ends: the header section
+    /// plus its content-length or chunked body.
+    fn length(
         &mut self,
         window: &[u8],
         fin_end: Option<usize>,
@@ -367,6 +354,17 @@ impl Http1Framer {
     }
 }
 
+/// A message's first line, bounded to a kilobyte.
+///
+/// A continuation segment shows the start line even though it arrived in an
+/// earlier segment; the window supplies it.
+pub(super) fn start_line(window: &[u8]) -> Vec<u8> {
+    const MAX_START_LINE: usize = 1024;
+    let prefix = window.get(..MAX_START_LINE).unwrap_or(window);
+    let end = find_newline(prefix, 0).map_or(prefix.len(), |newline| newline.saturating_add(1));
+    prefix.get(..end).unwrap_or_default().to_vec()
+}
+
 /// The index of the first LF in `window` at or after `start`.
 fn find_newline(window: &[u8], start: usize) -> Option<usize> {
     window
@@ -378,8 +376,8 @@ fn find_newline(window: &[u8], start: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameLength, Http1Framer, MessageEnd};
-    use crate::http_exchange::{ConnectionExchange, HttpExchangeEvent, MessageStart};
+    use super::{FrameLength, Http1Framer, MessageEnd, start_line};
+    use crate::http_exchange::{ConnectionExchange, HttpExchangeEvent};
     use crate::http_syntax::{
         BodyPlan, HttpFraming, MAX_HEADER_BYTES, RequestMethod, header_section_end,
     };
@@ -389,39 +387,61 @@ mod tests {
     const CLIENT: usize = 0;
     const SERVER: usize = 1;
 
+    /// A connection whose client sent one request with the method `answer`.
+    fn answering(answer: RequestMethod) -> ConnectionExchange {
+        let mut exchange = ConnectionExchange::default();
+        exchange
+            .side(CLIENT)
+            .complete(HttpExchangeEvent::Request(answer));
+        exchange
+    }
+
     #[test]
-    fn a_message_is_framed_once_its_header_section_is_scanned() {
+    fn a_message_is_framed_without_a_prior_scan() {
         let message = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
         let header_len = message.len() - 2;
-        let mut exchange = ConnectionExchange::default();
-        let mut framer = Http1Framer::default();
         // The empty line's last LF is still missing.
         let (head, _) = message.split_at(header_len - 1);
-        framer.scan(head, &mut exchange.side(SERVER));
-        assert_eq!(framer.start(), Some(MessageStart::Response(200)));
-        assert_eq!(framer.message(RequestMethod::Other), None);
-        assert!(matches!(
-            framer.length(head, None, RequestMethod::Other),
-            FrameLength::NeedMore
-        ));
-        framer.scan(message, &mut exchange.side(SERVER));
+        let mut exchange = answering(RequestMethod::Other);
+        let (length, framed) = Http1Framer::default().frame(head, None, &mut exchange.side(SERVER));
+        assert!(matches!(length, FrameLength::NeedMore));
+        assert_eq!(framed, None);
+        for answer in [RequestMethod::Other, RequestMethod::Head] {
+            let mut exchange = answering(answer);
+            let mut framer = Http1Framer::default();
+            let (length, framed) = framer.frame(message, None, &mut exchange.side(SERVER));
+            let (end, body) = match answer {
+                RequestMethod::Head => (header_len, BodyPlan::Empty),
+                _ => (message.len(), BodyPlan::Fixed(2)),
+            };
+            assert!(matches!(length, FrameLength::Complete(at) if at == end));
+            assert_eq!(
+                framed,
+                Some(HttpMessageFrame {
+                    framing: HttpFraming { header_len, body },
+                    exchange: Some(HttpExchangeEvent::Response {
+                        status: 200,
+                        answer
+                    }),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn the_start_line_is_read_from_the_window_alone() {
         assert_eq!(
-            framer.message(RequestMethod::Head),
-            Some(HttpMessageFrame {
-                framing: HttpFraming {
-                    header_len,
-                    body: BodyPlan::Empty,
-                },
-                exchange: Some(HttpExchangeEvent::Response {
-                    status: 200,
-                    answer: RequestMethod::Head,
-                }),
-            })
+            start_line(b"HTTP/1.1 200 OK\r\nA: b\r\n"),
+            b"HTTP/1.1 200 OK\r\n"
         );
-        assert!(matches!(
-            framer.length(message, None, RequestMethod::Other),
-            FrameLength::Complete(end) if end == message.len()
-        ));
+        assert_eq!(start_line(b"GET / HTTP/1.1"), b"GET / HTTP/1.1");
+        let mut long = b"GET /".to_vec();
+        long.resize(4096, b'a');
+        long.extend_from_slice(b" HTTP/1.1\r\n");
+        assert_eq!(start_line(&long), long.get(..1024).unwrap_or_default());
+        long.truncate(1023);
+        long.push(b'\n');
+        assert_eq!(start_line(&long).len(), 1024);
     }
 
     #[test]
@@ -435,9 +455,8 @@ mod tests {
         let mut framer = Http1Framer::default();
         for end in 1..=message.len() {
             let window = message.get(..end).unwrap_or_default();
-            framer.scan(window, &mut exchange.side(CLIENT));
             let framed = framer
-                .message(RequestMethod::Other)
+                .message(window, &mut exchange.side(CLIENT))
                 .map(|frame| frame.framing);
             let expected = (end >= header_len).then_some(HttpFraming {
                 header_len,
@@ -446,7 +465,7 @@ mod tests {
             assert_eq!(framed, expected, "after {end} octets");
         }
         assert!(matches!(
-            framer.length(message, None, RequestMethod::Other),
+            framer.frame(message, None, &mut exchange.side(CLIENT)).0,
             FrameLength::Complete(32)
         ));
     }
@@ -455,8 +474,8 @@ mod tests {
     fn a_head_start_line_frames_its_answer_before_the_header_completes() {
         let mut exchange = ConnectionExchange::default();
         let mut framer = Http1Framer::default();
-        framer.scan(b"HEAD / HTTP/1.1\r\nHo", &mut exchange.side(CLIENT));
-        assert_eq!(framer.message(RequestMethod::Other), None);
+        let head = b"HEAD / HTTP/1.1\r\nHo";
+        assert_eq!(framer.message(head, &mut exchange.side(CLIENT)), None);
         assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
     }
 
@@ -468,11 +487,10 @@ mod tests {
         let mut answer = b"HTTP/1.1 200 Connection established\r\nX-Pad: ".to_vec();
         answer.resize(answer.len().saturating_add(MAX_HEADER_BYTES), b'a');
         answer.extend_from_slice(b"\r\n\r\n");
-        let mut exchange = ConnectionExchange::default();
+        let mut exchange = answering(RequestMethod::Connect);
         let mut framer = Http1Framer::default();
-        framer.scan(&answer, &mut exchange.side(SERVER));
         assert!(matches!(
-            framer.length(&answer, None, RequestMethod::Connect),
+            framer.frame(&answer, None, &mut exchange.side(SERVER)).0,
             FrameLength::Oversized {
                 length,
                 reason: "1 MiB header",
@@ -493,11 +511,10 @@ mod tests {
         let mut framer = Http1Framer::default();
         for end in 1..=message.len() {
             let window = message.get(..end).unwrap_or_default();
-            framer.scan(window, &mut exchange.side(CLIENT));
-            let _ = framer.length(window, None, RequestMethod::Other);
+            let _ = framer.frame(window, None, &mut exchange.side(CLIENT));
         }
         assert!(matches!(
-            framer.length(&message, None, RequestMethod::Other),
+            framer.frame(&message, None, &mut exchange.side(CLIENT)).0,
             FrameLength::Complete(end) if end == message.len()
         ));
         assert_eq!(
@@ -524,26 +541,27 @@ mod tests {
     /// How the framer hands on `message` before and after the stream's FIN
     /// at its end.
     fn outcomes(message: &[u8], answer: RequestMethod) -> [String; 2] {
-        let mut exchange = ConnectionExchange::default();
+        let mut exchange = answering(answer);
         let mut framer = Http1Framer::default();
-        framer.scan(message, &mut exchange.side(SERVER));
-        [None, Some(message.len())].map(|fin_end| match framer.length(message, fin_end, answer) {
-            FrameLength::NeedMore => "need more".to_string(),
-            FrameLength::Complete(end) => format!("complete at {end}"),
-            FrameLength::Final(end) => format!("final at {end}"),
-            FrameLength::Continuation(end) => format!("continuation to {end}"),
-            FrameLength::Invalid(reason) => format!("invalid: {reason}"),
-            FrameLength::Oversized {
-                length,
-                reason,
-                last,
-            } => {
-                format!(
-                    "skip {length}: {reason}{}",
-                    if last { ", last" } else { "" }
-                )
+        [None, Some(message.len())].map(|fin_end| {
+            match framer.frame(message, fin_end, &mut exchange.side(SERVER)).0 {
+                FrameLength::NeedMore => "need more".to_string(),
+                FrameLength::Complete(end) => format!("complete at {end}"),
+                FrameLength::Final(end) => format!("final at {end}"),
+                FrameLength::Continuation(end) => format!("continuation to {end}"),
+                FrameLength::Invalid(reason) => format!("invalid: {reason}"),
+                FrameLength::Oversized {
+                    length,
+                    reason,
+                    last,
+                } => {
+                    format!(
+                        "skip {length}: {reason}{}",
+                        if last { ", last" } else { "" }
+                    )
+                }
+                FrameLength::FatalOversized(reason) => format!("fatal: {reason}"),
             }
-            FrameLength::FatalOversized(reason) => format!("fatal: {reason}"),
         })
     }
 

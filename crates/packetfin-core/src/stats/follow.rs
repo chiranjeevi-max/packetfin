@@ -1528,6 +1528,9 @@ DDDD"
                     },
                     exchange: None,
                 }),
+                fin: false,
+                buffer: None,
+                excess: false,
             },
         );
         let records: Vec<_> = state

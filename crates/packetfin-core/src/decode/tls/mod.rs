@@ -825,8 +825,11 @@ fn decode_plaintext_actions(
             let pdu = HttpPdu {
                 data: &data,
                 message,
+                fin,
+                buffer: None,
+                excess: false,
             };
-            http::decode_pdu(context, parent, pdu, 0, fin, None, false);
+            http::decode_pdu(context, parent, pdu, 0);
         }
         context.tls_plaintext = previous;
         let current = context.columns.info.take();

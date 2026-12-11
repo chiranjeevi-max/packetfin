@@ -139,51 +139,158 @@ pub(crate) fn partial_info(data: &[u8]) -> Option<String> {
 }
 
 /// Decode HTTP from a segment without reassembly framing.
+///
+/// The segment may hold several messages; each response is framed as the
+/// answer to the request the conversation has outstanding. Bytes after the
+/// last message that cannot begin another are continuation file data.
 pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &[u8], base: usize) {
-    decode_messages(context, parent, data, base, None);
+    let conversation = conversation(context);
+    if inside_raw_tunnel(context, conversation) {
+        return;
+    }
+    // A quoted message is a copy and never joins the exchange.
+    let exchange = conversation.filter(|_| !context.quoted);
+    let mut offset = 0_usize;
+    let mut info = String::new();
+    let mut decoded = false;
+    while offset < data.len() {
+        let answer = exchange.map_or(Answer::Other, |key| context.state.http_pending_answer(key));
+        let Some(parsed) = parse_message(
+            data.get(offset..).unwrap_or_default(),
+            base.saturating_add(offset),
+            &MessageOptions {
+                tls_plaintext: context.tls_plaintext,
+                answer,
+                framing: None,
+                export: context.objects.is_some(),
+                fin: false,
+                source: None,
+            },
+        ) else {
+            break;
+        };
+        let event = parsed.start().event(answer);
+        let matched =
+            exchange.and_then(|key| record_exchange(context, key, event, parsed.request()));
+        let message = match parsed {
+            Parsed::Message(message) => *message,
+            Parsed::Refused { consumed: 0, .. } => break,
+            Parsed::Refused { consumed, .. } => {
+                // The header budget limits display, not the message extent.
+                offset = offset.saturating_add(consumed);
+                continue;
+            }
+        };
+        if !decoded {
+            enter_layer(context);
+            decoded = true;
+        }
+        let consumed = emit_message(context, parent, message, matched.as_ref(), &mut info);
+        if consumed == 0 {
+            break;
+        }
+        offset = offset.saturating_add(consumed);
+    }
+    if !decoded {
+        return;
+    }
+    // A completed message ends the decode loop when the bytes after it
+    // cannot start another message. The reassembler presents those bytes as
+    // their own continuation PDU; a direct decode has them in the same
+    // segment and must reach the same fields, or a bodyless response would
+    // silently drop everything after its header section (RFC 9112 section
+    // 6.3 case 1).
+    if let Some(continuation) = data.get(offset..).and_then(continuation_at) {
+        add_continuation(
+            context,
+            parent,
+            continuation.body,
+            base.saturating_add(offset)
+                .saturating_add(continuation.skip),
+            true,
+        );
+        info.push_str("Continuation");
+    }
+    leave_layer(context, info);
 }
 
+/// Decode one PDU the stream framer delimited.
 pub(crate) fn decode_pdu(
     context: &mut DecodeContext<'_>,
     parent: &mut Node,
     pdu: HttpPdu<'_>,
     base: usize,
-    fin: bool,
-    source: Option<&Bytes>,
-    excess: bool,
 ) {
-    if let Some(frame) = pdu.message {
-        decode_messages(
-            context,
-            parent,
-            pdu.data,
-            base,
-            Some(FramedMessage { frame, fin, source }),
-        );
-    } else if !context.quoted
-        && !inside_raw_tunnel(context, conversation(context))
-        && let Some(continuation) = continuation_at(pdu.data)
-    {
-        context.depth = context.depth.saturating_add(1);
-        context
-            .protocol_stack
-            .push(fields::HTTP_PROTOCOL.filter_name);
-        add_continuation(
-            context,
-            parent,
-            continuation.body,
-            base.saturating_add(continuation.skip),
-            excess,
-        );
-        context.columns.info = Some("Continuation".to_string());
-        context.depth = context.depth.saturating_sub(1);
+    match pdu.message {
+        Some(frame) => decode_framed(context, parent, pdu, frame, base),
+        None => decode_continuation(context, parent, pdu, base),
     }
 }
 
-struct FramedMessage<'a> {
+/// Decode the one message `frame` delimits.
+///
+/// The framer's body plan frames the message, and its exchange event stands
+/// even when the decoder cannot read the message.
+fn decode_framed(
+    context: &mut DecodeContext<'_>,
+    parent: &mut Node,
+    pdu: HttpPdu<'_>,
     frame: HttpMessageFrame,
-    fin: bool,
-    source: Option<&'a Bytes>,
+    base: usize,
+) {
+    let conversation = conversation(context);
+    if inside_raw_tunnel(context, conversation) {
+        return;
+    }
+    // A quoted message is a copy and never joins the exchange.
+    let exchange = conversation.filter(|_| !context.quoted);
+    let parsed = parse_message(
+        pdu.data,
+        base,
+        &MessageOptions {
+            tls_plaintext: context.tls_plaintext,
+            answer: Answer::Other,
+            framing: Some(frame.framing),
+            export: context.objects.is_some(),
+            fin: pdu.fin,
+            source: pdu.buffer.map(|buffer| (buffer, 0)),
+        },
+    );
+    let request = parsed.as_ref().and_then(Parsed::request);
+    let matched = exchange
+        .zip(frame.exchange)
+        .and_then(|(key, event)| record_exchange(context, key, event, request));
+    let Some(Parsed::Message(message)) = parsed else {
+        return;
+    };
+    enter_layer(context);
+    let mut info = String::new();
+    emit_message(context, parent, *message, matched.as_ref(), &mut info);
+    leave_layer(context, info);
+}
+
+/// Decode bytes after a message that cannot begin another.
+fn decode_continuation(
+    context: &mut DecodeContext<'_>,
+    parent: &mut Node,
+    pdu: HttpPdu<'_>,
+    base: usize,
+) {
+    if context.quoted || inside_raw_tunnel(context, conversation(context)) {
+        return;
+    }
+    let Some(continuation) = continuation_at(pdu.data) else {
+        return;
+    };
+    enter_layer(context);
+    add_continuation(
+        context,
+        parent,
+        continuation.body,
+        base.saturating_add(continuation.skip),
+        pdu.excess,
+    );
+    leave_layer(context, "Continuation".to_string());
 }
 
 fn inside_raw_tunnel(
@@ -197,122 +304,46 @@ fn inside_raw_tunnel(
         && conversation.is_some_and(|key| context.state.http_tunnel(key))
 }
 
-fn decode_messages(
+/// Open the HTTP layer of the packet's protocol stack.
+fn enter_layer(context: &mut DecodeContext<'_>) {
+    context.depth = context.depth.saturating_add(1);
+    context
+        .protocol_stack
+        .push(fields::HTTP_PROTOCOL.filter_name);
+}
+
+/// Close the HTTP layer with the Info text of everything it decoded.
+fn leave_layer(context: &mut DecodeContext<'_>, info: String) {
+    context.columns.info = Some(info);
+    context.depth = context.depth.saturating_sub(1);
+}
+
+/// Add one decoded message: link it to the request it answers, export its
+/// body, then append its node and Info text. Returns the octets it owns.
+fn emit_message(
     context: &mut DecodeContext<'_>,
     parent: &mut Node,
-    data: &[u8],
-    base: usize,
-    framed: Option<FramedMessage<'_>>,
-) {
-    let conversation = conversation(context);
-    if inside_raw_tunnel(context, conversation) {
-        return;
+    mut message: HttpMessage,
+    matched: Option<&HttpRequestInfo>,
+    info: &mut String,
+) -> usize {
+    if let Some(matched) = matched {
+        link_response(context, &mut message, matched);
     }
-    // A quoted message is a copy and never joins the exchange.
-    let exchange = conversation.filter(|_| !context.quoted);
-    let mut offset = 0_usize;
-    let mut info = String::new();
-    let mut decoded = false;
-    let export = context.objects.is_some();
-    while offset < data.len() {
-        let message_base = base.saturating_add(offset);
-        let answer = exchange
-            .filter(|_| framed.is_none())
-            .map_or(Answer::Other, |key| context.state.http_pending_answer(key));
-        let parsed = parse_message(
-            data.get(offset..).unwrap_or(&[]),
-            message_base,
-            &MessageOptions {
-                tls_plaintext: context.tls_plaintext,
-                answer,
-                framing: framed.as_ref().map(|pdu| pdu.frame.framing),
-                export,
-                fin: framed.as_ref().is_some_and(|pdu| pdu.fin),
-                source: framed
-                    .as_ref()
-                    .and_then(|pdu| pdu.source)
-                    .map(|bytes| (bytes, offset)),
-            },
-        );
-        let (start, request) = match &parsed {
-            Some(Parsed::Message(message)) => (Some(message.start), message.request.as_ref()),
-            Some(Parsed::Refused { start, .. }) => (Some(*start), None),
-            None => (None, None),
+    if context.objects.is_some() {
+        context.http_last_uri = match (&message.request, matched) {
+            (Some(request), _) => Some(request.uri.clone()),
+            (None, Some(matched)) => matched.uri.clone(),
+            (None, None) => None,
         };
-        // The framer's event stands even when the decoder cannot read the
-        // message it delimited.
-        let event = match &framed {
-            Some(pdu) => pdu.frame.exchange,
-            None => start.map(|start| start.event(answer)),
-        };
-        let matched = exchange
-            .zip(event)
-            .and_then(|(key, event)| record_exchange(context, key, event, request));
-        let mut message = match parsed {
-            Some(Parsed::Message(message)) => *message,
-            Some(Parsed::Refused { consumed, .. }) if consumed > 0 => {
-                // The header budget limits display, not the message extent.
-                offset = offset.saturating_add(consumed);
-                continue;
-            }
-            Some(Parsed::Refused { .. }) | None => break,
-        };
-        if !decoded {
-            context.depth = context.depth.saturating_add(1);
-            context
-                .protocol_stack
-                .push(fields::HTTP_PROTOCOL.filter_name);
-        }
-        decoded = true;
-        if let Some(matched) = &matched {
-            link_response(context, &mut message, matched);
-        }
-        if context.objects.is_some() {
-            context.http_last_uri = match (&message.request, matched.as_ref()) {
-                (Some(request), _) => Some(request.uri.clone()),
-                (None, Some(matched)) => matched.uri.clone(),
-                (None, None) => None,
-            };
-        }
-        // Export from the shared body before the field tree references it;
-        // both the export and the field value share the reassembly buffer.
-        export_object(context, &message, matched.as_ref());
-        add_body_fields(&mut message);
-        let consumed = message.consumed;
-        info.push_str(&message.info);
-        parent.add_child(message.node);
-        if consumed == 0 {
-            break;
-        }
-        offset = offset.saturating_add(consumed);
-        if framed.is_some() {
-            break;
-        }
     }
-    if decoded && framed.is_none() && offset < data.len() {
-        // A completed message ends the decode loop when the bytes after it
-        // cannot start another message. The reassembler presents those bytes
-        // as their own continuation PDU; a direct decode has them in the same
-        // segment and must reach the same fields, or a bodyless response
-        // would silently drop everything after its header section (RFC 9112
-        // section 6.3 case 1).
-        let rest = data.get(offset..).unwrap_or_default();
-        if let Some(continuation) = continuation_at(rest) {
-            add_continuation(
-                context,
-                parent,
-                continuation.body,
-                base.saturating_add(offset)
-                    .saturating_add(continuation.skip),
-                true,
-            );
-            info.push_str("Continuation");
-        }
-    }
-    if decoded {
-        context.columns.info = Some(info);
-        context.depth = context.depth.saturating_sub(1);
-    }
+    // Export from the shared body before the field tree references it;
+    // both the export and the field value share the reassembly buffer.
+    export_object(context, &message, matched);
+    add_body_fields(&mut message);
+    info.push_str(&message.info);
+    parent.add_child(message.node);
+    message.consumed
 }
 
 /// A reassembly buffer and the message offset within it.
@@ -406,6 +437,24 @@ enum Parsed {
         consumed: usize,
         start: MessageStart,
     },
+}
+
+impl Parsed {
+    /// The exchange facts of the message's start line.
+    fn start(&self) -> MessageStart {
+        match self {
+            Self::Message(message) => message.start,
+            Self::Refused { start, .. } => *start,
+        }
+    }
+
+    /// What the decoder read of a request.
+    fn request(&self) -> Option<&RequestMeta> {
+        match self {
+            Self::Message(message) => message.request.as_ref(),
+            Self::Refused { .. } => None,
+        }
+    }
 }
 
 /// Parse one message, or return `None` when it does not fit the segment.

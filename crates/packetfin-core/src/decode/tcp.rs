@@ -1620,6 +1620,13 @@ fn decode_stream_pdus(
                     );
                     break;
                 }
+                let framed = HttpPdu {
+                    data,
+                    message: *http_message,
+                    fin: *fin,
+                    buffer: None,
+                    excess: *offset > 0,
+                };
                 let base = payload_offset.saturating_add(*offset);
                 run_decoder(
                     context,
@@ -1627,18 +1634,7 @@ fn decode_stream_pdus(
                     *ulp,
                     segment_sequence.saturating_add(*offset as u32),
                     &mut info,
-                    |context, node| {
-                        if *ulp == Ulp::Http {
-                            let pdu = HttpPdu {
-                                data,
-                                message: *http_message,
-                            };
-                            http::decode_pdu(context, node, pdu, base, *fin, None, *offset > 0);
-                            notify_http_pdu(context, pdu);
-                        } else {
-                            decode_ulp(context, node, *ulp, data, base);
-                        }
-                    },
+                    |context, node| decode_ulp(context, node, *ulp, framed, base),
                 );
             }
             Some(PduAction::Reassembled {
@@ -1660,6 +1656,13 @@ fn decode_stream_pdus(
                 } else {
                     None
                 };
+                let framed = HttpPdu {
+                    data: &pdu.data,
+                    message: *http_message,
+                    fin: *fin,
+                    buffer: Some(&pdu.data),
+                    excess: false,
+                };
                 let before = node.children.len();
                 run_decoder(
                     context,
@@ -1667,26 +1670,7 @@ fn decode_stream_pdus(
                     pdu.ulp,
                     segment_sequence,
                     &mut info,
-                    |context, node| {
-                        if pdu.ulp == Ulp::Http {
-                            let http_pdu = HttpPdu {
-                                data: &pdu.data,
-                                message: *http_message,
-                            };
-                            http::decode_pdu(
-                                context,
-                                node,
-                                http_pdu,
-                                0,
-                                *fin,
-                                Some(&pdu.data),
-                                false,
-                            );
-                            notify_http_pdu(context, http_pdu);
-                        } else {
-                            decode_ulp(context, node, pdu.ulp, &pdu.data, 0);
-                        }
-                    },
+                    |context, node| decode_ulp(context, node, pdu.ulp, framed, 0),
                 );
                 context.tls_record_source = saved_source;
                 if let Some(source) = record_source
@@ -1871,19 +1855,25 @@ fn run_decoder(
 }
 
 /// Decode one complete application PDU with the transport context set.
+///
+/// Only HTTP/1.x reads more of `pdu` than its bytes: how the stream framer
+/// delimited them.
 fn decode_ulp(
     context: &mut DecodeContext<'_>,
     node: &mut Node,
     ulp: Ulp,
-    data: &[u8],
+    pdu: HttpPdu<'_>,
     base: usize,
 ) {
     match ulp {
-        Ulp::Dns => dns::decode_tcp(context, node, data, base),
-        Ulp::Tls => tls(context, node, data, base),
-        Ulp::Bgp => bgp(context, node, data, base),
-        Ulp::Http => http(context, node, data, base),
-        Ulp::Http2 => crate::decode::http2::decode(context, node, data, base),
+        Ulp::Dns => dns::decode_tcp(context, node, pdu.data, base),
+        Ulp::Tls => tls(context, node, pdu.data, base),
+        Ulp::Bgp => bgp(context, node, pdu.data, base),
+        Ulp::Http => {
+            http::decode_pdu(context, node, pdu, base);
+            notify_http_pdu(context, pdu);
+        }
+        Ulp::Http2 => crate::decode::http2::decode(context, node, pdu.data, base),
     }
 }
 

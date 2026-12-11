@@ -23,10 +23,10 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::http_exchange::{MessageStart, PendingRequest};
+use crate::http_exchange::{ConnectionExchange, MessageStart};
 use crate::http_syntax::{
-    BodyPlan, ChunkScanner, ChunkStep, Framing, RequestMethod, StartLine, header_section_end,
-    next_line, parse_header_line, parse_start_line, probe_start,
+    BodyPlan, ChunkScanner, ChunkStep, Framing, StartLine, header_section_end, next_line,
+    parse_header_line, parse_start_line, probe_start,
 };
 use crate::state::{HttpPdu, StreamAddress, StreamKey};
 
@@ -471,7 +471,7 @@ impl State {
             self.start_http(key, Some(combined), payload);
             return;
         }
-        if self.exchange.tunnel {
+        if self.exchange.tunnel() {
             // Tunnel bytes are not HTTP messages. With reassembly the stream
             // layer stops handing them over, so only this path needs the check.
             return;
@@ -1064,12 +1064,8 @@ fn split_http_segments(
             break;
         };
         let header = rest.get(..header_length).unwrap_or_default();
-        let plan = Framing::of_block(header).body_plan(
-            exchange
-                .requests
-                .get(direction_of_answer(direction))
-                .map_or(RequestMethod::Other, PendingRequest::answer),
-        );
+        let answer = exchange.connection.side(usize::from(direction)).answer();
+        let plan = Framing::of_block(header).body_plan(answer);
         records.push(header.to_vec());
         if starts_message {
             note_http_message(header, direction, exchange);
@@ -1110,24 +1106,25 @@ fn split_http_segments(
     records
 }
 
-/// The direction that answers `direction`: a response in one direction
-/// answers the request in the other.
-fn direction_of_answer(direction: u8) -> usize {
-    usize::from(direction.min(1)) ^ 1
-}
-
 /// What the follow tap knows of the connection's HTTP exchange.
 #[derive(Clone, Debug, Default)]
 struct Exchange {
-    /// Requests tracked by their sending direction.
-    requests: [PendingRequest<()>; 2],
-    /// A 2xx answer to CONNECT turned the connection into a tunnel, so no
-    /// later segment carries an HTTP message.
-    tunnel: bool,
+    /// The requests each direction sent and the answers they frame, paired
+    /// as the stream framer pairs them.
+    connection: ConnectionExchange,
     /// A 2xx answer to CONNECT whose header section has not ended yet.
     tunnel_pending: Option<PendingTunnel>,
     /// A status line cut before its LF, still to be completed.
     partial: Option<PartialLine>,
+}
+
+impl Exchange {
+    /// Whether the connection became a tunnel, so no later segment carries
+    /// an HTTP message: a 2xx answer to CONNECT arrived and its header
+    /// section ended (RFC 9112 section 6.3 case 2).
+    fn tunnel(&self) -> bool {
+        self.connection.tunnel() && self.tunnel_pending.is_none()
+    }
 }
 
 /// The opening bytes of a status line whose LF has not arrived yet.
@@ -1210,7 +1207,6 @@ fn finish_connect_answer(
         return vec![message.to_vec()];
     };
     exchange.tunnel_pending = None;
-    exchange.tunnel = true;
     // The terminator needs at least one octet of this segment, so the end
     // lies inside it.
     let (header, rest) = message
@@ -1228,10 +1224,10 @@ fn last_three(bytes: &[u8]) -> Option<[u8; 3]> {
     bytes.get(bytes.len().checked_sub(3)?..)?.try_into().ok()
 }
 
-/// Record the request method a later response answers.
+/// Apply the message `direction` sends to the exchange: a request is the
+/// one a later response answers, and a response answers its peer's.
 ///
-/// Track the request in its own direction and apply a response to the peer's
-/// request. A split CONNECT header delays tunnel entry until its terminator.
+/// A split CONNECT header delays tunnel entry until its terminator.
 fn note_http_message(header: &[u8], direction: u8, exchange: &mut Exchange) {
     let Some(start) = next_line(header, 0)
         .and_then(|(line, _)| parse_start_line(line))
@@ -1240,24 +1236,16 @@ fn note_http_message(header: &[u8], direction: u8, exchange: &mut Exchange) {
     else {
         return;
     };
-    let index = usize::from(direction.min(1));
-    let sender = match start {
-        MessageStart::Request(_) => index,
-        MessageStart::Response(_) => index ^ 1,
-    };
-    let Some(request) = exchange.requests.get_mut(sender) else {
-        return;
-    };
-    let event = start.event(request.answer());
-    let _ = request.apply(event, || ());
-    if !event.opens_tunnel() {
-        return;
-    }
+    let mut side = exchange.connection.side(usize::from(direction));
+    let event = start.event(side.answer());
+    let _ = side.complete(event);
     // The tunnel starts after the header section (RFC 9112 section 6.3),
-    // which may end in a later segment.
-    if header_section_end(header).is_some() {
-        exchange.tunnel = true;
-    } else if let Some(tail) = last_three(header) {
+    // which may end in a later segment. A start line is longer than the
+    // three octets kept.
+    if event.opens_tunnel()
+        && header_section_end(header).is_none()
+        && let Some(tail) = last_three(header)
+    {
         exchange.tunnel_pending = Some(PendingTunnel { direction, tail });
     }
 }

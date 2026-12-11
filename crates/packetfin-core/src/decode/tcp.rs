@@ -24,7 +24,7 @@ use crate::fields::Protocol;
 use crate::state::{
     ConversationKey, PduAction, TcpAnalysisOptions, TcpObservation, TcpPacketState, TcpSegment, Ulp,
 };
-use crate::state::{HttpPdu, StreamAddress, StreamKey};
+use crate::state::{HttpPdu, PduBytes, StreamAddress, StreamKey, StreamPdu};
 use crate::tree::{ExpertInfo, Field, Group, Node, Range, RawField, RawSource, Severity, Value};
 
 const MIN_HEADER_LENGTH: usize = 20;
@@ -1609,12 +1609,11 @@ fn decode_stream_pdus(
                     );
                     break;
                 }
-                let framed = http::FramedPdu {
-                    data,
-                    message: *http_message,
+                let framed = StreamPdu {
+                    bytes: PduBytes::Borrowed(data),
                     fin: *fin,
-                    buffer: None,
                     excess: *offset > 0,
+                    http: *http_message,
                 };
                 let base = payload_offset.saturating_add(*offset);
                 run_decoder(
@@ -1645,12 +1644,11 @@ fn decode_stream_pdus(
                 } else {
                     None
                 };
-                let framed = http::FramedPdu {
-                    data: &pdu.data,
-                    message: *http_message,
+                let framed = StreamPdu {
+                    bytes: PduBytes::Shared(&pdu.data),
                     fin: *fin,
-                    buffer: Some(&pdu.data),
                     excess: false,
+                    http: *http_message,
                 };
                 let before = node.children.len();
                 run_decoder(
@@ -1845,24 +1843,23 @@ fn run_decoder(
 
 /// Decode one complete application PDU with the transport context set.
 ///
-/// Only HTTP/1.x reads more of `pdu` than its bytes: how the stream framer
-/// delimited them.
+/// Only HTTP/1.x reads more of `pdu` than its bytes.
 fn decode_ulp(
     context: &mut DecodeContext<'_>,
     node: &mut Node,
     ulp: Ulp,
-    pdu: http::FramedPdu<'_>,
+    pdu: StreamPdu<'_>,
     base: usize,
 ) {
     match ulp {
-        Ulp::Dns => dns::decode_tcp(context, node, pdu.data, base),
-        Ulp::Tls => tls(context, node, pdu.data, base),
-        Ulp::Bgp => bgp(context, node, pdu.data, base),
+        Ulp::Dns => dns::decode_tcp(context, node, pdu.data(), base),
+        Ulp::Tls => tls(context, node, pdu.data(), base),
+        Ulp::Bgp => bgp(context, node, pdu.data(), base),
         Ulp::Http => {
             http::decode_pdu(context, node, pdu, base);
             notify_http_pdu(context, pdu.observed());
         }
-        Ulp::Http2 => crate::decode::http2::decode(context, node, pdu.data, base),
+        Ulp::Http2 => crate::decode::http2::decode(context, node, pdu.data(), base),
     }
 }
 

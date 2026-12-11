@@ -26,7 +26,7 @@ use crate::http_syntax::{
     RequestMethod, StartLine, content_length_value, continuation_at, next_line, parse_header_line,
     parse_start_line,
 };
-use crate::state::{ConversationKey, HttpMessageFrame, HttpPdu, HttpRequestInfo};
+use crate::state::{ConversationKey, HttpMessageFrame, HttpRequestInfo, PduBytes, StreamPdu};
 use crate::tree::{Bytes, ExpertInfo, Group, HexShowname, Node, Range, Severity, Value};
 
 /// Unnamed start-line or chunk field, which PDML prints with `name=""`.
@@ -215,41 +215,14 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
     leave_layer(context, info);
 }
 
-/// One HTTP/1.x PDU the stream framer delimited, with what decoding it
-/// needs beyond its bytes.
-#[derive(Clone, Copy)]
-pub(crate) struct FramedPdu<'a> {
-    /// Captured bytes of the PDU, including any in-segment tunnel data.
-    pub(crate) data: &'a [u8],
-    /// The framer's reading of a complete message; none for a continuation.
-    pub(crate) message: Option<HttpMessageFrame>,
-    /// The segment completing the PDU carried FIN.
-    pub(crate) fin: bool,
-    /// The reassembly buffer holding exactly `data`, which decoded bodies
-    /// share instead of copying.
-    pub(crate) buffer: Option<&'a Bytes>,
-    /// The PDU starts after other bytes of its segment.
-    pub(crate) excess: bool,
-}
-
-impl<'a> FramedPdu<'a> {
-    /// The PDU as a stream observer sees it.
-    pub(crate) fn observed(self) -> HttpPdu<'a> {
-        HttpPdu {
-            data: self.data,
-            framing: self.message.map(|message| message.framing),
-        }
-    }
-}
-
 /// Decode one PDU the stream framer delimited.
 pub(crate) fn decode_pdu(
     context: &mut DecodeContext<'_>,
     parent: &mut Node,
-    pdu: FramedPdu<'_>,
+    pdu: StreamPdu<'_>,
     base: usize,
 ) {
-    match pdu.message {
+    match pdu.http {
         Some(frame) => decode_framed(context, parent, pdu, frame, base),
         None => decode_continuation(context, parent, pdu, base),
     }
@@ -262,7 +235,7 @@ pub(crate) fn decode_pdu(
 fn decode_framed(
     context: &mut DecodeContext<'_>,
     parent: &mut Node,
-    pdu: FramedPdu<'_>,
+    pdu: StreamPdu<'_>,
     frame: HttpMessageFrame,
     base: usize,
 ) {
@@ -273,14 +246,17 @@ fn decode_framed(
     // A quoted message is a copy and never joins the exchange.
     let exchange = conversation.filter(|_| !context.quoted);
     let parsed = parse_message(
-        pdu.data,
+        pdu.data(),
         base,
         &MessageOptions {
             tls_plaintext: context.tls_plaintext,
             body: BodyFraming::Framed(frame.framing.body),
             export: context.objects.is_some(),
             fin: pdu.fin,
-            source: pdu.buffer.map(|buffer| (buffer, 0)),
+            source: match pdu.bytes {
+                PduBytes::Shared(buffer) => Some((buffer, 0)),
+                PduBytes::Borrowed(_) => None,
+            },
         },
     );
     let request = parsed.as_ref().and_then(Parsed::request);
@@ -300,13 +276,13 @@ fn decode_framed(
 fn decode_continuation(
     context: &mut DecodeContext<'_>,
     parent: &mut Node,
-    pdu: FramedPdu<'_>,
+    pdu: StreamPdu<'_>,
     base: usize,
 ) {
     if context.quoted || inside_raw_tunnel(context, conversation(context)) {
         return;
     }
-    let Some(continuation) = continuation_at(pdu.data) else {
+    let Some(continuation) = continuation_at(pdu.data()) else {
         return;
     };
     enter_layer(context);

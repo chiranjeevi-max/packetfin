@@ -19,11 +19,13 @@
 use crate::decode::DecodeContext;
 use crate::export::ObjectName;
 use crate::fields;
-use crate::http_exchange::Answer;
+use crate::http_exchange::{Answer, HttpExchangeEvent};
 use crate::http_syntax::{
-    BodyPlan, ChunkInvalid, ChunkScanner, ChunkStep, Framing, HeaderBudget, HeaderLine, StartLine,
-    content_length_value, continuation_at, next_line, parse_header_line, parse_start_line,
+    BodyPlan, ChunkInvalid, ChunkScanner, ChunkStep, Framing, HeaderBudget, HeaderLine,
+    HttpFraming, StartLine, content_length_value, continuation_at, next_line, parse_header_line,
+    parse_start_line,
 };
+use crate::state::ConversationKey;
 use crate::tree::{Bytes, ExpertInfo, Group, HexShowname, Node, Range, Severity, Value};
 
 /// Unnamed start-line or chunk field, which PDML prints with `name=""`.
@@ -137,10 +139,7 @@ pub(crate) fn partial_info(data: &[u8]) -> Option<String> {
 
 /// Decode every complete HTTP message in the data handed over by TCP.
 pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &[u8], base: usize) {
-    let conversation = context
-        .transport_ports
-        .and_then(|(source, destination)| context.conversation_key(source, destination))
-        .map(|(key, _)| key);
+    let conversation = conversation(context);
     // After a 2xx answer to CONNECT the connection is a tunnel (RFC 9112
     // section 6.3), so its raw bytes are not messages even when a segment
     // reaches the decoder on its own, with desegmentation off. Plaintext
@@ -181,7 +180,7 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
     while offset < data.len() {
         let message_base = base.saturating_add(offset);
         let answer = conversation
-            .filter(|_| !context.quoted)
+            .filter(|_| !context.quoted && context.http_framing.is_none())
             .map_or(Answer::Other, |key| context.state.http_pending_answer(key));
         let mut message = match parse_message(
             data.get(offset..).unwrap_or(&[]),
@@ -189,20 +188,21 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
             &MessageOptions {
                 tls_plaintext: context.tls_plaintext,
                 answer,
+                framing: context.http_framing,
                 export,
                 fin: context.http_fin,
                 source: context.pdu_bytes.as_ref().map(|bytes| (bytes, offset)),
             },
         ) {
             Some(Parsed::Message(message)) => *message,
-            Some(Parsed::Refused { consumed, line }) if consumed > 0 => {
+            Some(Parsed::Refused { consumed, event }) if consumed > 0 => {
                 // The refused message stays undecoded, but the next message
                 // starts after its framed length (see `HeaderBudget`), and
                 // its exchange stays in step.
                 if let Some(key) = conversation
                     && !context.quoted
                 {
-                    record_refused(context, key, line);
+                    record_refused(context, key, event);
                 }
                 offset = offset.saturating_add(consumed);
                 continue;
@@ -240,8 +240,11 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
             break;
         }
         offset = offset.saturating_add(consumed);
+        if context.http_framing.is_some() {
+            break;
+        }
     }
-    if decoded && offset < data.len() {
+    if decoded && context.http_framing.is_none() && offset < data.len() {
         // A completed message ends the decode loop when the bytes after it
         // cannot start another message. The reassembler presents those bytes
         // as their own continuation PDU; a direct decode has them in the same
@@ -324,6 +327,7 @@ struct HttpMessage {
     consumed: usize,
     request: Option<RequestMeta>,
     response_code: Option<u32>,
+    opens_tunnel: bool,
     /// Present when a Content-Type header was decoded, even if it is empty.
     content_type: Option<String>,
     /// Present when a Content-Encoding header was decoded, even if empty.
@@ -341,6 +345,7 @@ struct RequestMeta {
 struct MessageOptions<'a> {
     tls_plaintext: bool,
     answer: Answer,
+    framing: Option<HttpFraming>,
     export: bool,
     fin: bool,
     source: Option<PduSource<'a>>,
@@ -353,24 +358,19 @@ enum Parsed {
     /// A complete message over the [`HeaderBudget`]: it is left undecoded,
     /// but it owns its `consumed` framed octets, so the next message stays
     /// aligned with the wire as the reassembler frames it.
-    Refused { consumed: usize, line: RefusedLine },
+    Refused {
+        consumed: usize,
+        event: HttpExchangeEvent,
+    },
 }
 
-/// What a refused message still decides about its exchange.
-enum RefusedLine {
-    /// A request's method: HEAD and CONNECT frame the answer (RFC 9112
-    /// section 6.3 cases 1 and 2).
-    Request(Answer),
-    /// A response's status, which consumes the request it answers.
-    Response(u32),
-}
-
-impl RefusedLine {
-    fn of(start_line: &StartLine<'_>) -> Self {
-        match start_line {
-            StartLine::Request { method, .. } => Self::Request(Answer::for_method(method)),
-            StartLine::Response { code, .. } => Self::Response(*code),
-        }
+fn exchange_event(start_line: &StartLine<'_>, plan: BodyPlan) -> HttpExchangeEvent {
+    match start_line {
+        StartLine::Request { method, .. } => HttpExchangeEvent::Request(Answer::for_method(method)),
+        StartLine::Response { code, .. } => HttpExchangeEvent::Response {
+            status: *code,
+            opens_tunnel: plan == BodyPlan::Tunnel,
+        },
     }
 }
 
@@ -413,13 +413,16 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
         StartLine::Request { method, .. } => Some(*method),
         StartLine::Response { .. } => None,
     };
-    if refused && source.is_some() {
-        // A reassembled PDU is the one message the stream layer framed, so
-        // its body need not be rebuilt only to be discarded.
-        return Some(Parsed::Refused {
-            consumed: data.len(),
-            line: RefusedLine::of(&start_line),
-        });
+    if let Some(framed) = options.framing {
+        if offset != framed.header_len {
+            return None;
+        }
+        if refused {
+            return Some(Parsed::Refused {
+                consumed: data.len(),
+                event: exchange_event(&start_line, framed.body),
+            });
+        }
     }
     let framing = if refused {
         // The retained lines stopped at the cap; framing needs every field.
@@ -427,11 +430,13 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
     } else {
         Framing::of(start, headers.iter().copied())
     };
-    let plan = framing.body_plan(answer);
-    let bodyless = framing.status_bodyless()
-        || framing.answers_head(answer)
-        || framing.answers_connect(answer)
+    let plan = options
+        .framing
+        .map_or_else(|| framing.body_plan(answer), |framed| framed.body);
+    let opens_tunnel = plan == BodyPlan::Tunnel;
+    let bodyless = (framing.response && matches!(plan, BodyPlan::Empty | BodyPlan::Tunnel))
         || method == Some("HEAD");
+    let bodyless_tunnel = opens_tunnel && framing.status_bodyless();
 
     let mut body = None;
     let consumed;
@@ -442,25 +447,25 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             // its header section (case 1).
             consumed = offset;
         }
-        BodyPlan::Answer => {
-            // RFC 9110 section 9.3.6: trailing bytes are tunnel data. Keep
-            // Packetfin's in-segment capture artifact for CONNECT responses
-            // that can otherwise carry content.
-            let end = data.len();
-            let bytes = data.get(offset..end).unwrap_or(&[]);
-            body = Some(Body {
-                offset,
-                end,
-                bytes: shared_bytes(source, offset, bytes),
-                chunked: false,
-                exportable: end > offset && !framing.status_bodyless(),
-                chunks: Vec::new(),
-                trailer_end: None,
-                trailers: Vec::new(),
-                chunk_excess: false,
-                chunk_invalid: None,
-            });
-            consumed = end;
+        BodyPlan::Tunnel => {
+            consumed = data.len();
+            // RFC 9110 section 9.3.6 puts these bytes outside HTTP. Keep
+            // the existing capture artifact for non-bodyless CONNECT statuses.
+            if !bodyless_tunnel {
+                let bytes = data.get(offset..)?;
+                body = Some(Body {
+                    offset,
+                    end: consumed,
+                    bytes: shared_bytes(source, offset, bytes),
+                    chunked: false,
+                    exportable: !bytes.is_empty(),
+                    chunks: Vec::new(),
+                    trailer_end: None,
+                    trailers: Vec::new(),
+                    chunk_excess: false,
+                    chunk_invalid: None,
+                });
+            }
         }
         BodyPlan::Fixed(length) => {
             let end = offset.checked_add(length)?;
@@ -545,11 +550,12 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
     if refused {
         return Some(Parsed::Refused {
             consumed,
-            line: RefusedLine::of(&start_line),
+            event: exchange_event(&start_line, plan),
         });
     }
 
-    let mut node = Node::new(&fields::HTTP_PROTOCOL, Range::new(base, consumed));
+    let message_end = if bodyless_tunnel { offset } else { consumed };
+    let mut node = Node::new(&fields::HTTP_PROTOCOL, Range::new(base, message_end));
     let mut info = String::new();
     let mut request = None;
     let mut response_code = None;
@@ -770,9 +776,10 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             consumed: data.len(),
             request,
             response_code,
+            opens_tunnel,
             content_type,
             content_encoding,
-            body: Some(Body {
+            body: (!bodyless_tunnel).then(|| Body {
                 offset: header.offset,
                 end: data.len(),
                 bytes: shared_bytes(source, header.offset, body_bytes),
@@ -853,6 +860,7 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
         consumed,
         request,
         response_code,
+        opens_tunnel,
         content_type,
         content_encoding,
         body,
@@ -1262,20 +1270,32 @@ fn add_body_fields(message: &mut HttpMessage) {
     file_data.showname = Some(format!("File Data: {length} bytes"));
 }
 
+fn conversation(context: &DecodeContext<'_>) -> Option<ConversationKey> {
+    let (source, destination) = context.transport_ports?;
+    context
+        .conversation_key(source, destination)
+        .map(|(key, _)| key)
+}
+
+pub(crate) fn observe_skipped(context: &mut DecodeContext<'_>, event: HttpExchangeEvent) {
+    if !context.quoted
+        && context.options.policy.enabled(fields::Protocol::Http)
+        && let Some(key) = conversation(context)
+    {
+        record_refused(context, key, event);
+    }
+}
+
 /// Keep the exchange in step across a message the header budget refused.
 ///
 /// Its fields are not decoded, but a refused HEAD or CONNECT still frames its
 /// answer, and a refused answer consumes the request it answers (RFC 9112
 /// section 6.3). The target is not kept: it may be what overran the budget.
-fn record_refused(
-    context: &mut DecodeContext<'_>,
-    key: crate::state::ConversationKey,
-    line: RefusedLine,
-) {
-    match line {
-        RefusedLine::Request(answer) => context.state.http_request(
+fn record_refused(context: &mut DecodeContext<'_>, key: ConversationKey, event: HttpExchangeEvent) {
+    match event {
+        HttpExchangeEvent::Request(answer) => context.state.http_request(
             key,
-            crate::state::HttpFrame {
+            crate::state::FrameNumbers {
                 display: context.frame.number,
                 file: context.frame.file_number,
             },
@@ -1284,8 +1304,11 @@ fn record_refused(
             None,
             None,
         ),
-        RefusedLine::Response(code) => {
-            let _ = context.state.http_response(key, code);
+        HttpExchangeEvent::Response {
+            status,
+            opens_tunnel,
+        } => {
+            let _ = context.state.http_response(key, status, opens_tunnel);
         }
     }
 }
@@ -1305,7 +1328,7 @@ fn record_state(
     if let Some(request) = &message.request {
         context.state.http_request(
             key,
-            crate::state::HttpFrame {
+            crate::state::FrameNumbers {
                 display: frame,
                 file,
             },
@@ -1316,7 +1339,9 @@ fn record_state(
         );
     }
     if let Some(code) = message.response_code {
-        let matched = context.state.http_response(key, code)?;
+        let matched = context
+            .state
+            .http_response(key, code, message.opens_tunnel)?;
         let delay = match (matched.time, time) {
             (Some(request), Some(response)) => Some(crate::state::elapsed_nanos(request, response)),
             _ => None,
@@ -1660,6 +1685,7 @@ mod tests {
             &MessageOptions {
                 tls_plaintext: false,
                 answer: Answer::Other,
+                framing: None,
                 export: false,
                 fin,
                 source: None,
@@ -1714,6 +1740,7 @@ mod tests {
                 &MessageOptions {
                     tls_plaintext: false,
                     answer: Answer::Other,
+                    framing: None,
                     export: false,
                     fin: false,
                     source: None,

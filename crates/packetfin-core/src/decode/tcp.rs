@@ -24,7 +24,7 @@ use crate::fields::Protocol;
 use crate::state::{
     ConversationKey, PduAction, TcpAnalysisOptions, TcpObservation, TcpPacketState, TcpSegment, Ulp,
 };
-use crate::state::{StreamAddress, StreamKey};
+use crate::state::{HttpPdu, StreamAddress, StreamKey};
 use crate::tree::{ExpertInfo, Field, Group, Node, Range, RawField, RawSource, Severity, Value};
 
 const MIN_HEADER_LENGTH: usize = 20;
@@ -775,27 +775,25 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
     context.depth = context.depth.saturating_sub(1);
 }
 
-/// Forward one complete HTTP message to the follow observer.
-fn notify_http_pdu(context: &mut DecodeContext<'_>, message: &[u8]) {
-    let Some(index) = context.tcp_stream.map(|assignment| assignment.index) else {
-        return;
-    };
-    notify_http(context, index, message);
+fn notify_http_pdu(context: &mut DecodeContext<'_>, pdu: HttpPdu<'_>) {
+    if let Some(index) = context.tcp_stream.map(|assignment| assignment.index)
+        && let Some((key, direction)) = http_stream_key(context, index)
+    {
+        context.observer.http_pdu(key, direction, pdu);
+    }
 }
 
 fn notify_http(context: &mut DecodeContext<'_>, index: u32, message: &[u8]) {
-    let Some((source_port, destination_port)) = context.transport_ports else {
-        return;
-    };
-    let Some(key) = stream_key(context, index, source_port, destination_port) else {
-        return;
-    };
-    let Some((_, direction)) = conversation_key(context, source_port, destination_port) else {
-        return;
-    };
-    context
-        .observer
-        .http_message(key, u8::try_from(direction).unwrap_or(1), message);
+    if let Some((key, direction)) = http_stream_key(context, index) {
+        context.observer.http_message(key, direction, message);
+    }
+}
+
+fn http_stream_key(context: &DecodeContext<'_>, index: u32) -> Option<(StreamKey, u8)> {
+    let (source_port, destination_port) = context.transport_ports?;
+    let key = stream_key(context, index, source_port, destination_port)?;
+    let (_, direction) = conversation_key(context, source_port, destination_port)?;
+    Some((key, u8::from(direction != 0)))
 }
 
 /// The follow-visible key for a transport segment.
@@ -1367,6 +1365,7 @@ fn add_reassembly_fields(
             PduAction::Partial { segment_data, .. } | PduAction::SegmentData { segment_data } => {
                 add_segment_data(node, payload_offset, segment_data);
             }
+            PduAction::HttpSkipped { .. } => {}
         }
     }
     for action in &report.actions {
@@ -1592,6 +1591,12 @@ fn decode_stream_pdus(
     if context.transport_ports.is_none() || context.tcp_stream.is_none() {
         return;
     }
+    let saved_http = (
+        context.http_pdu_offset,
+        context.http_continuation,
+        context.http_framing,
+        context.http_fin,
+    );
     let segment_sequence = context.tcp_sequence.unwrap_or(0);
     let mut info: Option<String> = None;
     let mut index = 0_usize;
@@ -1602,11 +1607,13 @@ fn decode_stream_pdus(
                 data,
                 offset,
                 continuation,
+                http_framing,
                 fin,
                 ..
             }) => {
                 context.http_pdu_offset = *offset;
                 context.http_continuation = *continuation;
+                context.http_framing = *http_framing;
                 context.http_fin = *fin;
                 if *ulp == Ulp::Tls {
                     // A run of complete TLS records is one TLS node: hand the
@@ -1634,17 +1641,25 @@ fn decode_stream_pdus(
                     &mut info,
                 );
                 if *ulp == Ulp::Http {
-                    notify_http_pdu(context, data);
+                    notify_http_pdu(
+                        context,
+                        HttpPdu {
+                            data,
+                            framing: *http_framing,
+                        },
+                    );
                 }
             }
             Some(PduAction::Reassembled {
                 pdu,
                 continuation,
+                http_framing,
                 fin,
                 ..
             }) => {
                 context.http_pdu_offset = 0;
                 context.http_continuation = *continuation;
+                context.http_framing = *http_framing;
                 context.http_fin = *fin;
                 let saved_source = context.tls_record_source;
                 let saved_pdu = context.pdu_bytes.take();
@@ -1689,7 +1704,13 @@ fn decode_stream_pdus(
                     None => &pdu.segments,
                 };
                 if pdu.ulp == Ulp::Http {
-                    notify_http_pdu(context, &pdu.data);
+                    notify_http_pdu(
+                        context,
+                        HttpPdu {
+                            data: &pdu.data,
+                            framing: *http_framing,
+                        },
+                    );
                     if view_segments.iter().any(|segment| segment.conflict) {
                         append_info(context, "[Illegal Segments]");
                         info = context.columns.info.clone();
@@ -1701,7 +1722,9 @@ fn decode_stream_pdus(
                         let offset = match next {
                             PduAction::Partial { offset, .. }
                             | PduAction::Standalone { offset, .. } => *offset,
-                            PduAction::Reassembled { .. } | PduAction::SegmentData { .. } => 0,
+                            PduAction::Reassembled { .. }
+                            | PduAction::SegmentData { .. }
+                            | PduAction::HttpSkipped { .. } => 0,
                         };
                         let tail = payload.get(offset..).unwrap_or_default();
                         if !tail.is_empty() {
@@ -1799,11 +1822,18 @@ fn decode_stream_pdus(
                     }
                 }
             }
+            Some(PduAction::HttpSkipped { event }) => http::observe_skipped(context, *event),
             Some(PduAction::SegmentData { .. }) => {}
             None => break,
         }
         index = index.saturating_add(1);
     }
+    (
+        context.http_pdu_offset,
+        context.http_continuation,
+        context.http_framing,
+        context.http_fin,
+    ) = saved_http;
     if let Some(info) = info {
         context.columns.info = Some(info);
     }

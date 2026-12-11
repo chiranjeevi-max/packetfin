@@ -28,7 +28,7 @@ use crate::http_syntax::{
     BodyPlan, ChunkScanner, ChunkStep, Framing, StartLine, header_section_end, next_line,
     parse_start_line,
 };
-use crate::state::{StreamAddress, StreamKey};
+use crate::state::{HttpPdu, StreamAddress, StreamKey};
 
 /// Per-follow-specification retained chunk bytes.
 pub(crate) const SPEC_LIMIT: usize = 16 * 1024 * 1024;
@@ -630,17 +630,48 @@ impl State {
         self.push(direction, payload.to_vec());
     }
 
-    /// Feed one complete HTTP message.
-    pub(crate) fn http_event(&mut self, key: StreamKey, message: &[u8]) {
-        if self.spec.proto != FollowProto::Http || !self.http_desegment || !self.selects(key) {
+    /// Feed one HTTP PDU using the framing already chosen by reassembly.
+    pub(crate) fn http_pdu_event(&mut self, key: StreamKey, pdu: &HttpPdu<'_>) {
+        let Some(direction) = self.reassembled_http_direction(key) else {
             return;
+        };
+        let framed = pdu.framing.as_ref().and_then(|framing| {
+            pdu.data
+                .split_at_checked(framing.header_len)
+                .map(|(header, body)| (header, body, framing.body))
+        });
+        let Some((header, body, plan)) = framed else {
+            self.push(direction, pdu.data.to_vec());
+            return;
+        };
+        self.push(direction, header.to_vec());
+        if !body.is_empty() {
+            let record = if plan == BodyPlan::Chunked {
+                dechunk(body).0
+            } else {
+                body.to_vec()
+            };
+            self.push(direction, record);
         }
-        self.establish(key);
-        let direction = self.direction_of(key);
+    }
+
+    /// Feed HTTP bytes from an observer caller that supplies no framing.
+    pub(crate) fn http_event(&mut self, key: StreamKey, message: &[u8]) {
+        let Some(direction) = self.reassembled_http_direction(key) else {
+            return;
+        };
         let records = split_http_records(message, direction, &mut self.exchange);
         for data in records {
             self.push(direction, data);
         }
+    }
+
+    fn reassembled_http_direction(&mut self, key: StreamKey) -> Option<u8> {
+        if self.spec.proto != FollowProto::Http || !self.http_desegment || !self.selects(key) {
+            return None;
+        }
+        self.establish(key);
+        Some(self.direction_of(key))
     }
 
     /// Whether HTTP messages were reassembled by the TCP dissector.
@@ -1058,7 +1089,7 @@ fn split_http_segments(
         let take = match plan {
             BodyPlan::Fixed(length) => length.min(body.len()),
             BodyPlan::Empty => 0,
-            BodyPlan::Answer | BodyPlan::InvalidLength | BodyPlan::CloseDelimited => body.len(),
+            BodyPlan::Tunnel | BodyPlan::InvalidLength | BodyPlan::CloseDelimited => body.len(),
             BodyPlan::Chunked => body.len(),
         };
         if take > 0 {
@@ -1227,9 +1258,12 @@ fn note_http_message(header: &[u8], direction: u8, exchange: &mut Exchange) {
             }
         }
         Some(StartLine::Response { code, .. }) => {
-            if let Some(request) = exchange.requests.get_mut(index ^ 1)
-                && request.respond(code).opens_tunnel
-            {
+            if let Some(request) = exchange.requests.get_mut(index ^ 1) {
+                let opens_tunnel = request.answer().opens_tunnel(code);
+                request.respond(code);
+                if !opens_tunnel {
+                    return;
+                }
                 // The tunnel starts after the header section (RFC 9112
                 // section 6.3), which may end in a later segment.
                 if answer_section_end(header).is_some() {
@@ -1248,13 +1282,13 @@ fn announces_body(plan: BodyPlan) -> bool {
     match plan {
         BodyPlan::Chunked => true,
         BodyPlan::Fixed(length) => length > 0,
-        BodyPlan::Empty | BodyPlan::Answer | BodyPlan::InvalidLength | BodyPlan::CloseDelimited => {
+        BodyPlan::Empty | BodyPlan::Tunnel | BodyPlan::InvalidLength | BodyPlan::CloseDelimited => {
             false
         }
     }
 }
 
-/// Split one HTTP byte run into follow records.
+/// Split an HTTP byte run supplied without reassembly framing.
 ///
 /// A message contributes its header lines as one record and its body as a
 /// second; a chunked body is de-chunked into one record even when it is
@@ -1309,7 +1343,7 @@ fn split_http_records(message: &[u8], direction: u8, exchange: &mut Exchange) ->
                 }
                 offset = offset.saturating_add(header_length).saturating_add(take);
             }
-            BodyPlan::Answer | BodyPlan::InvalidLength | BodyPlan::CloseDelimited => {
+            BodyPlan::Tunnel | BodyPlan::InvalidLength | BodyPlan::CloseDelimited => {
                 // Every remaining byte belongs to this message.
                 records.push(body.to_vec());
                 offset = message.len();
@@ -1477,6 +1511,31 @@ DDDD"
             !output.contains("4\njunk"),
             "the declared length must not split a HEAD answer: {output}"
         );
+    }
+
+    #[test]
+    fn a_framed_tunnel_keeps_all_trailing_bytes_in_one_record() {
+        let header = b"HTTP/1.1 204 No Content\r\n\r\n";
+        let tunnel = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata";
+        let mut message = header.to_vec();
+        message.extend_from_slice(tunnel);
+        let mut state = follow("follow,http,ascii,0");
+        state.http_pdu_event(
+            reverse_key(0, 2, 1),
+            &HttpPdu {
+                data: &message,
+                framing: Some(crate::http_syntax::HttpFraming {
+                    header_len: header.len(),
+                    body: BodyPlan::Tunnel,
+                }),
+            },
+        );
+        let records: Vec<_> = state
+            .records
+            .iter()
+            .map(|record| record.data.as_slice())
+            .collect();
+        assert_eq!(records, [header.as_slice(), tunnel.as_slice()]);
     }
 
     #[test]

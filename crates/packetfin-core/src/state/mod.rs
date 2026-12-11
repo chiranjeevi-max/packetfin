@@ -56,7 +56,7 @@ pub(crate) use sequence::{SequenceKey, SequenceState};
 pub(crate) use snmp::{SnmpTransaction, SnmpTransactionKey};
 use stream::{DnsConversation, HttpConversation, TlsConversation, TlsHandshake};
 pub(crate) use stream::{
-    DnsRequestOutcome, DnsResponseOutcome, HttpFrame, HttpRequestInfo, elapsed_nanos,
+    DnsRequestOutcome, DnsResponseOutcome, FrameNumbers, HttpRequestInfo, elapsed_nanos,
 };
 use template::TemplateCache;
 pub(crate) use template::{
@@ -128,6 +128,13 @@ pub struct StreamKey {
     pub destination_port: u16,
 }
 
+/// One HTTP/1.x PDU accepted by stream reassembly.
+pub struct HttpPdu<'a> {
+    /// Captured bytes of the PDU, including any in-segment tunnel data.
+    pub data: &'a [u8],
+    pub(crate) framing: Option<crate::http_syntax::HttpFraming>,
+}
+
 /// Receives the payload facts a follow statistic needs.
 pub trait StreamObserver {
     /// One TCP segment payload, in arrival order.
@@ -146,6 +153,11 @@ pub trait StreamObserver {
 
     /// One complete HTTP/1.x message (header block plus body).
     fn http_message(&mut self, _key: StreamKey, _direction: u8, _message: &[u8]) {}
+
+    /// One HTTP/1.x PDU with the stream framer's decision.
+    fn http_pdu(&mut self, key: StreamKey, direction: u8, pdu: HttpPdu<'_>) {
+        self.http_message(key, direction, pdu.data);
+    }
 }
 
 /// A [`StreamObserver`] that ignores every event.

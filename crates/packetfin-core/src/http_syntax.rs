@@ -373,7 +373,7 @@ impl Framing {
             // Any 2xx CONNECT response switches to the tunnel at the end of
             // the header section, including a bodyless 204 (RFC 9110 section
             // 9.3.6 and RFC 9112 section 6.3).
-            return BodyPlan::Answer;
+            return BodyPlan::Tunnel;
         }
         if self.status_bodyless() || self.answers_head(answer) {
             // Case 1: 1xx, 204, 304 and every response to HEAD end at the
@@ -417,6 +417,13 @@ impl Framing {
     }
 }
 
+/// The header extent and body plan of one framed HTTP/1.x message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HttpFraming {
+    pub(crate) header_len: usize,
+    pub(crate) body: BodyPlan,
+}
+
 /// How the bytes after the header section are delimited (RFC 9112 section
 /// 6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,9 +432,9 @@ pub(crate) enum BodyPlan {
     Empty,
     /// Exactly this many bytes follow it.
     Fixed(usize),
-    /// A 2xx answer to CONNECT: the connection becomes a tunnel, so every
-    /// captured trailing byte belongs to the answer (RFC 9110 section 9.3.6).
-    Answer,
+    /// A successful CONNECT switches to a tunnel after the header section
+    /// (RFC 9110 section 9.3.6).
+    Tunnel,
     /// The framing fields are unusable; the captured remainder is body.
     InvalidLength,
     /// The chunked transfer coding delimits the body (RFC 9112 section 7.1).
@@ -1075,8 +1082,8 @@ mod tests {
         // into a tunnel, and every captured trailing byte belongs to it.
         let connect = Answer::Connect;
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
-        assert_eq!(plan(block, connect), BodyPlan::Answer);
-        assert_eq!(plan(b"HTTP/1.1 200 OK\r\n\r\n", connect), BodyPlan::Answer);
+        assert_eq!(plan(block, connect), BodyPlan::Tunnel);
+        assert_eq!(plan(b"HTTP/1.1 200 OK\r\n\r\n", connect), BodyPlan::Tunnel);
         // A failed CONNECT keeps the response rules.
         let failed = b"HTTP/1.1 403 Forbidden\r\n\r\n";
         assert_eq!(plan(failed, connect), BodyPlan::CloseDelimited);
@@ -1376,7 +1383,7 @@ mod tests {
         let block =
             b"HTTP/1.1 200 OK\r\nContent-Length: invalid\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert_eq!(plan(block, Answer::Head), BodyPlan::Empty);
-        assert_eq!(plan(block, Answer::Connect), BodyPlan::Answer);
+        assert_eq!(plan(block, Answer::Connect), BodyPlan::Tunnel);
         assert_eq!(plan(block, Answer::default()), BodyPlan::Chunked);
     }
 

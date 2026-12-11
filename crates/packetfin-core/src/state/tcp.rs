@@ -17,7 +17,7 @@ use std::mem::size_of;
 
 use crate::capture::Timestamp;
 
-use super::stream::{ConversationStreams, ReassemblyReport, Ulp};
+use super::stream::{ConversationStreams, FrameNumbers, ReassemblyReport, Ulp};
 
 /// One TCP segment's facts, as the decoder observed them.
 #[derive(Clone, Debug)]
@@ -470,19 +470,17 @@ impl TcpAnalysisState {
         if let Some(ulp) = observation.ulp {
             self.streams.direction_mut(direction).set_ulp(ulp);
         }
-        let report = self
-            .streams
-            .direction_mut(direction)
-            .insert_with_file_and_fin(
-                observation.sequence,
-                &observation.payload,
-                observation.frame,
+        self.streams.insert(
+            direction,
+            observation.sequence,
+            &observation.payload,
+            FrameNumbers {
+                display: observation.frame,
                 file,
-                options.reassemble_out_of_order,
-                observation.fin,
-            );
-        self.streams.observe_http_exchange(direction, &report);
-        report
+            },
+            options.reassemble_out_of_order,
+            observation.fin,
+        )
     }
 }
 

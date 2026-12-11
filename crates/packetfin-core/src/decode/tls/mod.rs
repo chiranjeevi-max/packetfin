@@ -785,9 +785,26 @@ fn decode_plaintext_actions(
     mut info: Option<String>,
 ) -> Option<String> {
     for action in actions {
-        let (ulp, data) = match action {
-            PduAction::Standalone { ulp, data, .. } => (ulp, data),
-            PduAction::Reassembled { pdu, .. } => (pdu.ulp, pdu.data),
+        let (ulp, data, framing, continuation, fin) = match action {
+            PduAction::Standalone {
+                ulp,
+                data,
+                http_framing,
+                continuation,
+                fin,
+                ..
+            } => (ulp, data, http_framing, continuation, fin),
+            PduAction::Reassembled {
+                pdu,
+                http_framing,
+                continuation,
+                fin,
+                ..
+            } => (pdu.ulp, pdu.data, http_framing, continuation, fin),
+            PduAction::HttpSkipped { event } => {
+                http::observe_skipped(context, event);
+                continue;
+            }
             _ => continue,
         };
         // A disabled protocol leaves the plaintext undecoded; the TLS records
@@ -807,7 +824,14 @@ fn decode_plaintext_actions(
         if ulp == crate::state::Ulp::Http2 {
             crate::decode::http2::decode(context, parent, &data, 0);
         } else {
+            let previous_framing = std::mem::replace(&mut context.http_framing, framing);
+            let previous_continuation =
+                std::mem::replace(&mut context.http_continuation, continuation);
+            let previous_fin = std::mem::replace(&mut context.http_fin, fin);
             http::decode(context, parent, &data, 0);
+            context.http_framing = previous_framing;
+            context.http_continuation = previous_continuation;
+            context.http_fin = previous_fin;
         }
         context.tls_plaintext = previous;
         let current = context.columns.info.take();

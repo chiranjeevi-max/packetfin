@@ -641,6 +641,15 @@ impl crate::state::StreamObserver for StatsSet<'_> {
     fn http_message(&mut self, key: crate::state::StreamKey, _direction: u8, message: &[u8]) {
         self.forward_follow(|state| state.http_event(key, message));
     }
+
+    fn http_pdu(
+        &mut self,
+        key: crate::state::StreamKey,
+        _direction: u8,
+        pdu: crate::state::HttpPdu<'_>,
+    ) {
+        self.forward_follow(|state| state.http_pdu_event(key, &pdu));
+    }
 }
 
 impl StatsSet<'_> {

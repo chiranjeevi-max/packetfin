@@ -2836,6 +2836,7 @@ mod tests {
                 http_last_uri: None,
                 http_pdu_offset: 0,
                 http_continuation: false,
+                http_framing: None,
                 http_fin: false,
                 data_sources: &mut data_sources,
                 data_source_kinds: &mut data_source_kinds,

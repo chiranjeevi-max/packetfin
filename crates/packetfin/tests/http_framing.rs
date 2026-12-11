@@ -598,9 +598,11 @@ fn a_bodyless_successful_connect_response_opens_the_tunnel() -> Result<(), Strin
         let preference = format!("tcp.desegment_tcp_streams:{desegment}");
         let rows = field_rows_where(
             &["-o", &preference],
-            &["frame.number", "http.response.code"],
+            &["frame.number", "http.response.code", "http.file_data"],
         )?;
-        assert_eq!(column(row(&rows, "63")?, 1)?, "204", "{preference}");
+        let response = row(&rows, "63")?;
+        assert_eq!(column(response, 1)?, "204", "{preference}");
+        assert_eq!(column(response, 2)?, "", "{preference}");
         assert_eq!(column(row(&rows, "64")?, 1)?, "", "{preference}");
         let follow = run(&["-n", "-q", "-o", &preference, "-z", "follow,http,ascii,20"])?;
         assert!(follow.contains("204 No Content"), "{follow}");
@@ -612,5 +614,35 @@ fn a_bodyless_successful_connect_response_opens_the_tunnel() -> Result<(), Strin
             "{preference}: tunnel bytes cannot be exported as an HTTP object"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_partial_pipelined_request_leaves_head_outstanding() -> Result<(), String> {
+    for options in [&[][..], &["-2"]] {
+        let rows = field_rows_where(
+            options,
+            &[
+                "frame.number",
+                "http.response.code",
+                "http.request_in",
+                "http.request.uri",
+                "http.file_data",
+            ],
+        )?;
+        let head = row(&rows, "66")?;
+        assert_eq!(column(head, 1)?, "200", "{options:?}");
+        assert_eq!(column(head, 2)?, "65", "{options:?}");
+        assert_eq!(column(head, 3)?, "/pipelined-head", "{options:?}");
+        assert_eq!(column(head, 4)?, "", "{options:?}");
+        let get = row(&rows, "68")?;
+        assert_eq!(column(get, 1)?, "200", "{options:?}");
+        assert_eq!(column(get, 2)?, "67", "{options:?}");
+        assert_eq!(column(get, 3)?, "/pipelined-get", "{options:?}");
+        assert_eq!(column(get, 4)?, "7365636f6e642d626f6479", "{options:?}");
+    }
+    let follow = run(&["-n", "-q", "-z", "follow,http,ascii,21"])?;
+    assert_eq!(follow.matches("HTTP/1.1 200 OK\r\n").count(), 2, "{follow}");
+    assert!(follow.contains("\t11\nsecond-body"), "{follow}");
     Ok(())
 }

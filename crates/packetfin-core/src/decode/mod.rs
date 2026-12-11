@@ -292,6 +292,8 @@ pub struct DecodeContext<'a> {
     pub(crate) http_pdu_offset: usize,
     /// The current HTTP PDU is continuation file data.
     pub(crate) http_continuation: bool,
+    /// The framing decision supplied by TCP or TLS plaintext reassembly.
+    pub(crate) http_framing: Option<crate::http_syntax::HttpFraming>,
     /// The current HTTP PDU was completed at end of stream.
     pub(crate) http_fin: bool,
     /// Decrypted plaintext buffers produced by this frame's decoders.
@@ -834,6 +836,7 @@ pub(crate) fn decode_frame_inner(
             http_last_uri: None,
             http_pdu_offset: 0,
             http_continuation: false,
+            http_framing: None,
             http_fin: false,
             data_sources: &mut data_sources,
             data_source_kinds: &mut data_source_kinds,

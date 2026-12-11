@@ -37290,6 +37290,19 @@ fn build_http_framing_rfc() -> Result<Vec<u8>, String> {
         connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?;
     }
 
+    // A partially captured pipelined request must not replace the complete
+    // HEAD as the request the server answers first (RFC 9112 section 9.2).
+    {
+        let mut connection = ObjectConnection::new(&mut frames, 40_621);
+        connection.client(
+            b"HEAD /pipelined-head HTTP/1.1\r\nHost: h\r\n\r\n\
+              GET /pipelined-get HTTP/1.1\r\nHost:",
+        )?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n")?;
+        connection.client(b" h\r\n\r\n")?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nsecond-body")?;
+    }
+
     link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
 }
 

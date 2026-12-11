@@ -21,6 +21,9 @@ fn is_final(status: u32) -> bool {
 }
 
 /// What a message's start line says about its exchange (RFC 9112 section 3).
+///
+/// A start line is read before the method of the request a response answers
+/// is known; [`MessageStart::event`] adds it once the message completes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MessageStart {
     /// A request with this method.

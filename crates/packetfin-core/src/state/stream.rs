@@ -300,7 +300,6 @@ impl TlsPlaintext {
                 display: frame,
                 file: frame,
             },
-            true,
             fin,
         );
         report.actions.extend(inserted.actions);
@@ -1598,42 +1597,31 @@ impl StreamBuffer {
         self.short_start = false;
     }
 
-    /// Insert one segment payload and report every PDU it touched.
-    ///
-    /// `sequence` starts the payload and `frame` is its frame number. Bytes
-    /// already supplied by an earlier segment are kept; only new bytes extend
-    /// the window. A segment that begins after a hole still buffers, and the
-    /// PDU completes when the hole is filled. `_reassemble` mirrors
-    /// `tcp.reassemble_out_of_order`, but the buffer waits for the hole either
-    /// way.
+    /// Insert one segment payload without FIN, numbering both frames `frame`.
     #[cfg(test)]
-    pub(crate) fn insert(
-        &mut self,
-        sequence: u32,
-        payload: &[u8],
-        frame: u64,
-        _reassemble: bool,
-    ) -> ReassemblyReport {
-        self.insert_with_file_and_fin(sequence, payload, frame, frame, false, false)
+    pub(crate) fn insert(&mut self, sequence: u32, payload: &[u8], frame: u64) -> ReassemblyReport {
+        self.insert_with_fin(sequence, payload, frame, false)
     }
 
-    /// Insert one segment payload, retaining the capture frame number.
-    ///
-    /// The output pass renumbers displayed frames, while two-pass annotations
-    /// are keyed by the capture's own numbers.
-    /// Insert one segment payload, defaulting the capture frame to `frame`.
+    /// Insert one segment payload, numbering both frames `frame`.
     #[cfg(test)]
     pub(crate) fn insert_with_fin(
         &mut self,
         sequence: u32,
         payload: &[u8],
         frame: u64,
-        _reassemble: bool,
         fin: bool,
     ) -> ReassemblyReport {
         self.insert_with_file_and_fin(sequence, payload, frame, frame, false, fin)
     }
 
+    /// Insert one segment payload and report every PDU it touched.
+    ///
+    /// `sequence` starts the payload; `frame` is the displayed frame number
+    /// and `file` the capture's own, which keys two-pass annotations. Bytes
+    /// already supplied by an earlier segment are kept; only new bytes extend
+    /// the window. A segment that begins after a hole still buffers, and the
+    /// PDU completes when the hole is filled.
     fn insert_with_file_and_fin(
         &mut self,
         mut sequence: u32,
@@ -3066,7 +3054,6 @@ impl ConversationStreams {
         sequence: u32,
         bytes: &[u8],
         frame: FrameNumbers,
-        _reassemble: bool,
         fin: bool,
     ) -> ReassemblyReport {
         let direction = direction.min(1);
@@ -3507,7 +3494,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(6);
-        let report = buffer.insert(100, &pdu, 1, false);
+        let report = buffer.insert(100, &pdu, 1);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Standalone { .. })
@@ -3525,13 +3512,13 @@ mod tests {
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(6);
         let first_five = pdu.get(..5).unwrap_or_default();
-        let first = buffer.insert(100, first_five, 1, false);
+        let first = buffer.insert(100, first_five, 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Partial { segment_data, .. }) if segment_data.bytes == first_five
         ));
         let junk = pdu.get(5..).unwrap_or_default();
-        let completed = buffer.insert(105, junk, 2, false);
+        let completed = buffer.insert(105, junk, 2);
         assert_eq!(completed.actions.len(), 1, "{:?}", completed.actions);
         let Some(PduAction::Reassembled {
             pdu: reassembled, ..
@@ -3557,7 +3544,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(6);
-        let first = buffer.insert(100, pdu.get(..5).unwrap_or_default(), 1, false);
+        let first = buffer.insert(100, pdu.get(..5).unwrap_or_default(), 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Partial { .. })
@@ -3566,7 +3553,7 @@ mod tests {
         if let Some(byte) = junk.first_mut() {
             *byte = 0xff;
         }
-        let completed = buffer.insert(104, &junk, 2, false);
+        let completed = buffer.insert(104, &junk, 2);
         let Some(PduAction::Reassembled {
             pdu: reassembled, ..
         }) = completed.actions.first()
@@ -3592,14 +3579,14 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(10);
-        buffer.insert(100, pdu.get(..4).unwrap_or_default(), 1, false);
+        buffer.insert(100, pdu.get(..4).unwrap_or_default(), 1);
         let tail_bytes = pdu.get(6..).unwrap_or_default();
-        let tail = buffer.insert(106, tail_bytes, 2, false);
+        let tail = buffer.insert(106, tail_bytes, 2);
         assert!(matches!(
             tail.actions.first(),
             Some(PduAction::Partial { segment_data, .. }) if segment_data.bytes == tail_bytes
         ));
-        let fill = buffer.insert(104, pdu.get(4..6).unwrap_or_default(), 3, false);
+        let fill = buffer.insert(104, pdu.get(4..6).unwrap_or_default(), 3);
         let Some(PduAction::Reassembled {
             pdu: reassembled, ..
         }) = fill.actions.first()
@@ -3616,7 +3603,7 @@ mod tests {
         buffer.set_ulp(Ulp::Dns);
         let mut payload = dns_pdu(4);
         payload.extend_from_slice(&dns_pdu(5));
-        let report = buffer.insert(100, &payload, 1, false);
+        let report = buffer.insert(100, &payload, 1);
         let actions = actions(&report);
         assert_eq!(actions.len(), 2);
         assert!(matches!(
@@ -3632,14 +3619,14 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let first = dns_pdu(4);
-        let first_part = buffer.insert(100, first.get(..3).unwrap_or_default(), 1, false);
+        let first_part = buffer.insert(100, first.get(..3).unwrap_or_default(), 1);
         assert!(matches!(
             first_part.actions.first(),
             Some(PduAction::Partial { .. })
         ));
         let mut payload = first.get(3..).unwrap_or_default().to_vec();
         payload.extend_from_slice(&first);
-        let report = buffer.insert(103, &payload, 2, false);
+        let report = buffer.insert(103, &payload, 2);
         let actions = actions(&report);
         assert_eq!(actions.len(), 2);
         assert!(matches!(
@@ -3654,12 +3641,12 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(4);
-        let first = buffer.insert(100, &pdu, 1, false);
+        let first = buffer.insert(100, &pdu, 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Standalone { .. })
         ));
-        let repeat = buffer.insert(100, &pdu, 2, false);
+        let repeat = buffer.insert(100, &pdu, 2);
         assert!(matches!(
             repeat.actions.first(),
             Some(PduAction::SegmentData { segment_data }) if segment_data.bytes == pdu
@@ -3675,7 +3662,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         for sequence in 0..70_000_u32 {
-            let _ = buffer.insert(sequence, &[0x41], u64::from(sequence), false);
+            let _ = buffer.insert(sequence, &[0x41], u64::from(sequence));
         }
         // HTTP refuses at its segment-count cap long before the millionth
         // one-byte segment; the direction holds no retained bytes after it.
@@ -3696,7 +3683,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         for frame in 0..100_000_u64 {
-            let _ = buffer.insert(100, b"AAAAAAAAAA", frame, false);
+            let _ = buffer.insert(100, b"AAAAAAAAAA", frame);
         }
         assert!(buffer.heap_bytes() <= MAX_PDU_BYTES);
         assert!(!buffer.has_pending());
@@ -3716,12 +3703,7 @@ mod tests {
         payload.resize(MAX_PDU_BYTES, b'A');
         let mut last = ReassemblyReport::default();
         for frame in 0..(Ulp::Http.contribution_limit() / payload.len() + 2) {
-            last = buffer.insert(
-                100,
-                &payload,
-                u64::try_from(frame).unwrap_or(u64::MAX),
-                false,
-            );
+            last = buffer.insert(100, &payload, u64::try_from(frame).unwrap_or(u64::MAX));
             if buffer.refused {
                 break;
             }
@@ -3747,7 +3729,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         for sequence in 0..(Ulp::Http.segment_limit() as u32 + 100) {
-            let _ = buffer.insert(sequence, &[0x41], u64::from(sequence), false);
+            let _ = buffer.insert(sequence, &[0x41], u64::from(sequence));
         }
         assert!(!buffer.has_pending());
         assert!(buffer.refused);
@@ -3757,9 +3739,9 @@ mod tests {
     fn the_first_segment_must_carry_the_protocol_minimum() {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Bgp);
-        let outcome = buffer.insert(100, &[0xff; 10], 1, false);
+        let outcome = buffer.insert(100, &[0xff; 10], 1);
         assert!(outcome.actions.is_empty());
-        let later = buffer.insert(110, &[0xff; 10], 2, false);
+        let later = buffer.insert(110, &[0xff; 10], 2);
         assert!(later.actions.is_empty());
         assert!(!buffer.has_pending());
     }
@@ -3769,12 +3751,12 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(6);
-        let first = buffer.insert(100, pdu.get(..1).unwrap_or_default(), 1, false);
+        let first = buffer.insert(100, pdu.get(..1).unwrap_or_default(), 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Partial { .. })
         ));
-        let completed = buffer.insert(101, pdu.get(1..).unwrap_or_default(), 2, false);
+        let completed = buffer.insert(101, pdu.get(1..).unwrap_or_default(), 2);
         assert!(matches!(
             completed.actions.first(),
             Some(PduAction::Reassembled { .. })
@@ -3788,7 +3770,7 @@ mod tests {
         let mut payload = vec![0xff; 16];
         payload.extend_from_slice(&19_u16.to_be_bytes());
         payload.push(4);
-        let first = buffer.insert(100, &payload, 1, false);
+        let first = buffer.insert(100, &payload, 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Standalone { .. })
@@ -3797,7 +3779,6 @@ mod tests {
             100_u32.saturating_add(u32::try_from(payload.len()).unwrap_or(0)),
             &[0xff; 10],
             2,
-            false,
         );
         assert!(short.actions.is_empty());
         assert!(!buffer.refused);
@@ -3810,14 +3791,14 @@ mod tests {
         let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
         let mut first = header.to_vec();
         first.extend_from_slice(b"close-");
-        let report = buffer.insert(1000, &first, 1, false);
+        let report = buffer.insert(1000, &first, 1);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Partial { .. })
         ));
         assert!(buffer.has_pending());
         let sequence = 1000_u32.saturating_add(u32::try_from(first.len()).unwrap_or(0));
-        let report = buffer.insert_with_fin(sequence, b"body", 2, false, true);
+        let report = buffer.insert_with_fin(sequence, b"body", 2, true);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Reassembled { .. })
@@ -3845,7 +3826,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let header = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\n";
-        let report = buffer.insert(1000, header, 1, false);
+        let report = buffer.insert(1000, header, 1);
         assert!(
             matches!(report.actions.first(), Some(PduAction::Partial { .. })),
             "the message must stay pending: {:?}",
@@ -3853,7 +3834,7 @@ mod tests {
         );
         assert!(buffer.has_pending());
         let sequence = 1000_u32.saturating_add(u32::try_from(header.len()).unwrap_or(0));
-        let report = buffer.insert(sequence, b"hello!", 2, false);
+        let report = buffer.insert(sequence, b"hello!", 2);
         assert!(
             !report.actions.iter().any(|action| matches!(
                 action,
@@ -3863,7 +3844,7 @@ mod tests {
             report.actions
         );
         let fin = sequence.saturating_add(6);
-        let report = buffer.insert_with_fin(fin, b"", 3, false, true);
+        let report = buffer.insert_with_fin(fin, b"", 3, true);
         assert!(
             matches!(report.actions.first(), Some(PduAction::Reassembled { .. })),
             "{:?}",
@@ -3892,7 +3873,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message = b"POST /x HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\nhello!";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         assert!(
             matches!(report.actions.first(), Some(PduAction::Standalone { .. })),
             "{:?}",
@@ -3915,7 +3896,7 @@ mod tests {
         buffer.set_ulp(Ulp::Http);
         let message: &[u8] =
             b"POST /x HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\nhello!";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         assert!(
             matches!(
                 report.actions.first(),
@@ -3927,7 +3908,7 @@ mod tests {
         assert!(buffer.refused);
         let sequence = 1000_u32.saturating_add(u32::try_from(message.len()).unwrap_or(0));
         let second: &[u8] = b"GET /next HTTP/1.1\r\nHost: split.test\r\n\r\n";
-        let report = buffer.insert(sequence, second, 2, false);
+        let report = buffer.insert(sequence, second, 2);
         assert!(
             report.actions.is_empty(),
             "the unusable direction frames no further message: {:?}",
@@ -3942,13 +3923,13 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nclose-body";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Partial { .. })
         ));
         let sequence = 1000_u32.saturating_add(u32::try_from(message.len()).unwrap_or(0));
-        let report = buffer.insert_with_fin(sequence, b"", 2, false, true);
+        let report = buffer.insert_with_fin(sequence, b"", 2, true);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Reassembled { .. })
@@ -3966,7 +3947,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message = b"HTTP/1.1 200 OK\r\n\r\nclose-body";
-        let report = buffer.insert_with_fin(1000, message, 1, false, true);
+        let report = buffer.insert_with_fin(1000, message, 1, true);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Standalone { .. })
@@ -3982,7 +3963,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let payload = b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGE";
-        let report = buffer.insert(100, payload, 1, false);
+        let report = buffer.insert(100, payload, 1);
         assert_eq!(report.actions.len(), 2, "{:?}", report.actions);
         assert!(matches!(
             report.actions.first(),
@@ -4002,7 +3983,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc1.1 200 OK\r\nContent-Len";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         let data: Vec<&[u8]> = report
             .actions
             .iter()
@@ -4024,7 +4005,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let payload = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n";
-        let report = buffer.insert(100, payload, 1, false);
+        let report = buffer.insert(100, payload, 1);
         let requests: Vec<&[u8]> = report
             .actions
             .iter()
@@ -4047,7 +4028,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message = b"HTTP/1.1 200 OK\r\n\r\nclose-body";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Partial { .. })
@@ -4060,7 +4041,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let payload = vec![0_u8; 20_000];
-        let report = buffer.insert(100, &payload, 1, false);
+        let report = buffer.insert(100, &payload, 1);
         assert!(report.limit_reached);
         assert!(report.actions.len() <= MAX_PDUS_PER_INSERT);
         assert!(buffer.refused);
@@ -4077,7 +4058,7 @@ mod tests {
         for _ in 0..400 {
             payload.extend_from_slice(&[0, 0, 1, 0, 0, 0, 0, 0, 1, b'A']);
         }
-        let report = buffer.insert(100, &payload, 1, false);
+        let report = buffer.insert(100, &payload, 1);
         assert!(report.limit_reached);
         assert!(report.actions.len() <= MAX_HTTP2_PDUS_PER_INSERT);
         assert!(buffer.refused);
@@ -4090,7 +4071,7 @@ mod tests {
         let message =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n";
         let split = message.len() - 5;
-        let first = buffer.insert(100, message.get(..split).unwrap_or_default(), 1, false);
+        let first = buffer.insert(100, message.get(..split).unwrap_or_default(), 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Partial { .. })
@@ -4099,7 +4080,6 @@ mod tests {
             100 + u32::try_from(split).unwrap_or(0),
             message.get(split..).unwrap_or_default(),
             2,
-            false,
         );
         let Some(PduAction::Reassembled { pdu, .. }) = completed.actions.first() else {
             return;
@@ -4120,7 +4100,7 @@ mod tests {
             message.get(cut..cut.saturating_add(8)),
             Some(b"-Length:".as_slice())
         );
-        let first = buffer.insert(100, message.get(..cut).unwrap_or_default(), 1, false);
+        let first = buffer.insert(100, message.get(..cut).unwrap_or_default(), 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Partial { .. })
@@ -4130,7 +4110,6 @@ mod tests {
             100_u32.saturating_add(u32::try_from(cut).unwrap_or(u32::MAX)),
             message.get(cut..).unwrap_or_default(),
             2,
-            false,
         );
         let Some(PduAction::Reassembled { pdu, .. }) = completed.actions.first() else {
             return;
@@ -4156,7 +4135,7 @@ mod tests {
         let mut sequence = 100_u32;
         let mut report = ReassemblyReport::default();
         for chunk in message.chunks(1460) {
-            report = buffer.insert(sequence, chunk, 1, false);
+            report = buffer.insert(sequence, chunk, 1);
             sequence = sequence.wrapping_add(u32::try_from(chunk.len()).unwrap_or(u32::MAX));
         }
         let Some(PduAction::Reassembled { pdu, .. }) = report.actions.first() else {
@@ -4172,7 +4151,7 @@ mod tests {
         buffer.set_ulp(Ulp::Http);
         let mut message = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
         message.extend_from_slice(b"4600000\r\n");
-        let outcome = buffer.insert(100, &message, 1, false);
+        let outcome = buffer.insert(100, &message, 1);
         assert_eq!(outcome.oversized, Some("64 MiB HTTP"));
         assert!(!buffer.has_pending());
         assert!(buffer.refused);
@@ -4191,7 +4170,7 @@ mod tests {
             b'A',
         );
         message.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
-        let outcome = buffer.insert(100, &message, 1, false);
+        let outcome = buffer.insert(100, &message, 1);
         assert_eq!(outcome.oversized, Some("1 MiB header"));
         assert!(!buffer.has_pending());
         assert!(!buffer.refused);
@@ -4204,7 +4183,7 @@ mod tests {
         let declared = MAX_HTTP_MESSAGE_BYTES.saturating_add(1);
         let mut pdu = format!("POST / HTTP/1.1\r\nContent-Length: {declared}\r\n\r\n").into_bytes();
         pdu.resize(64, 0x41);
-        let outcome = buffer.insert(100, &pdu, 1, false);
+        let outcome = buffer.insert(100, &pdu, 1);
         assert_eq!(outcome.oversized, Some("64 MiB HTTP"));
         assert!(!buffer.has_pending());
     }
@@ -4215,7 +4194,7 @@ mod tests {
         buffer.set_ulp(Ulp::Dns);
         let mut pdu = 4_u16.to_be_bytes().to_vec();
         pdu.resize(MAX_PDU_BYTES.saturating_add(1), 0x41);
-        let outcome = buffer.insert(100, &pdu, 1, false);
+        let outcome = buffer.insert(100, &pdu, 1);
         assert_eq!(outcome.oversized, Some("1 MiB"));
         assert!(!buffer.has_pending());
         assert_eq!(outcome.actions.len(), 0);
@@ -4236,7 +4215,7 @@ mod tests {
         let mut sequence = 100_u32;
         let mut report = ReassemblyReport::default();
         for chunk in message.chunks(MAX_PDU_BYTES) {
-            report = buffer.insert(sequence, chunk, 1, false);
+            report = buffer.insert(sequence, chunk, 1);
             sequence = sequence.wrapping_add(u32::try_from(chunk.len()).unwrap_or(u32::MAX));
         }
         let actions = report.actions.len();
@@ -4265,12 +4244,10 @@ mod tests {
             format!("HTTP/1.1 200 OK\r\nContent-Length: {body_bytes}\r\n\r\n").into_bytes();
         message.resize(message.len().saturating_add(body_bytes), b'A');
         let first = message.len().saturating_sub(body_bytes / 2);
-        let http = streams.direction_mut(0).insert(
-            100,
-            message.get(..first).unwrap_or_default(),
-            1,
-            false,
-        );
+        let http =
+            streams
+                .direction_mut(0)
+                .insert(100, message.get(..first).unwrap_or_default(), 1);
         assert!(matches!(
             http.actions.first(),
             Some(PduAction::Partial { .. })
@@ -4278,7 +4255,7 @@ mod tests {
         let pdu = dns_pdu(65_000);
         let dns = streams
             .direction_mut(1)
-            .insert(200, pdu.get(..2).unwrap_or_default(), 2, false);
+            .insert(200, pdu.get(..2).unwrap_or_default(), 2);
         assert!(matches!(
             dns.actions.first(),
             Some(PduAction::Partial { .. })
@@ -4328,7 +4305,6 @@ mod tests {
                     file: self.frame,
                 },
                 false,
-                false,
             )
         }
     }
@@ -4368,7 +4344,6 @@ mod tests {
                 display: exchange.frame,
                 file: exchange.frame,
             },
-            false,
             false,
         );
         let request = exchange.send(0, b" h\r\n\r\n");
@@ -4455,7 +4430,6 @@ mod tests {
                 file: exchange.frame,
             },
             false,
-            false,
         );
         assert!(matches!(
             retransmission.actions.as_slice(),
@@ -4490,7 +4464,7 @@ mod tests {
         buffer.set_ulp(Ulp::Http);
         let declared = MAX_HTTP_MESSAGE_BYTES.saturating_add(4096);
         let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n");
-        let outcome = buffer.insert(100, header.as_bytes(), 1, false);
+        let outcome = buffer.insert(100, header.as_bytes(), 1);
         assert_eq!(outcome.oversized, Some("64 MiB HTTP"));
         assert!(outcome.actions.is_empty());
         assert!(!buffer.has_pending());
@@ -4498,7 +4472,7 @@ mod tests {
         let next = 100_u32
             .wrapping_add(u32::try_from(header.len().saturating_add(declared)).unwrap_or(u32::MAX));
         let small = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-        let outcome = buffer.insert(next, small, 2, false);
+        let outcome = buffer.insert(next, small, 2);
         assert!(matches!(
             outcome.actions.as_slice(),
             [
@@ -4544,7 +4518,7 @@ mod tests {
             display: 3,
             file: 3,
         };
-        let report = exchange.streams.insert(0, last, b"x", frame, false, false);
+        let report = exchange.streams.insert(0, last, b"x", frame, false);
         assert!(matches!(
             report.actions.as_slice(),
             [PduAction::HttpSkipped {
@@ -4568,7 +4542,7 @@ mod tests {
         message.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
         let small = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
         message.extend_from_slice(small);
-        let outcome = buffer.insert(100, &message, 1, false);
+        let outcome = buffer.insert(100, &message, 1);
         assert_eq!(outcome.oversized, Some("1 MiB header"));
         assert!(!buffer.refused);
         let Some(PduAction::Standalone { data, .. }) = outcome
@@ -4621,16 +4595,16 @@ mod tests {
         let far_sequence = 100_u32.wrapping_add(
             u32::try_from(MAX_HTTP_MESSAGE_BYTES.saturating_sub(1)).unwrap_or(u32::MAX),
         );
-        let outcome = buffer.insert(far_sequence, &far, 1, false);
+        let outcome = buffer.insert(far_sequence, &far, 1);
         assert!(!outcome.oversized.is_some(), "{:?}", outcome.oversized);
         assert!(!buffer.refused);
         let header = b"HTTP/1.1 200 OK\r\nContent-Length: 62914560\r\n\r\n";
-        let outcome = buffer.insert(100, header, 2, false);
+        let outcome = buffer.insert(100, header, 2);
         assert!(!outcome.oversized.is_some(), "{:?}", outcome.oversized);
         assert!(!buffer.refused);
         assert!(buffer.has_pending());
         let later = far_sequence.wrapping_add(61_000);
-        let outcome = buffer.insert(later, b"GET /later HTTP/1.1\r\n\r\n", 3, false);
+        let outcome = buffer.insert(later, b"GET /later HTTP/1.1\r\n\r\n", 3);
         assert!(!outcome.oversized.is_some(), "{:?}", outcome.oversized);
         assert!(!buffer.refused);
     }
@@ -4646,7 +4620,7 @@ mod tests {
         let mut sequence = 100_u32;
         let mut report = ReassemblyReport::default();
         for chunk in message.chunks(1460) {
-            report = buffer.insert(sequence, chunk, 1, false);
+            report = buffer.insert(sequence, chunk, 1);
             sequence = sequence.wrapping_add(u32::try_from(chunk.len()).unwrap_or(u32::MAX));
         }
         let Some(PduAction::Reassembled { pdu, .. }) = report.actions.first() else {
@@ -4693,7 +4667,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         assert!(
             matches!(
                 report.actions.first(),
@@ -4706,7 +4680,7 @@ mod tests {
         assert!(!buffer.has_pending());
         let sequence = 1000_u32.saturating_add(u32::try_from(message.len()).unwrap_or(0));
         let second: &[u8] = b"GET /body HTTP/1.1\r\n\r\n";
-        let report = buffer.insert(sequence, second, 2, false);
+        let report = buffer.insert(sequence, second, 2);
         assert!(
             report.actions.is_empty(),
             "the unusable direction frames no further message: {:?}",
@@ -4734,7 +4708,7 @@ mod tests {
         let mut sequence = 100_u32;
         let mut report = ReassemblyReport::default();
         for chunk in message.chunks(1460) {
-            report = buffer.insert(sequence, chunk, 1, false);
+            report = buffer.insert(sequence, chunk, 1);
             sequence = sequence.wrapping_add(u32::try_from(chunk.len()).unwrap_or(u32::MAX));
         }
         assert_eq!(report.oversized, Some("1 MiB header"));
@@ -4764,10 +4738,10 @@ mod tests {
             b'A',
         );
         message.extend_from_slice(b"\r\n\r\nbody");
-        let first = buffer.insert(100, &message, 1, false);
+        let first = buffer.insert(100, &message, 1);
         assert!(!first.oversized.is_some(), "{:?}", first.oversized);
         let sequence = 100_u32.wrapping_add(u32::try_from(message.len()).unwrap_or(u32::MAX));
-        let fin = buffer.insert_with_fin(sequence, &[], 2, false, true);
+        let fin = buffer.insert_with_fin(sequence, &[], 2, true);
         assert_eq!(fin.oversized, Some("1 MiB header"));
         assert!(matches!(
             fin.actions.as_slice(),

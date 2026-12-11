@@ -254,7 +254,6 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
                 analyze: context.options.preferences.tcp_analyze_sequence_numbers,
                 relative: context.options.preferences.tcp_relative_sequence_numbers,
                 track_bytes_in_flight: context.options.preferences.tcp_track_bytes_in_flight,
-                reassemble_out_of_order: context.options.preferences.tcp_reassemble_out_of_order,
                 default_window_scaling: context.options.preferences.tcp_default_window_scaling,
                 fastrt_supersedes_ooo: context.options.preferences.tcp_fastrt_supersedes_ooo,
             };

@@ -67,8 +67,6 @@ pub(crate) struct TcpAnalysisOptions {
     pub(crate) relative: bool,
     /// `tcp.track_bytes_in_flight`.
     pub(crate) track_bytes_in_flight: bool,
-    /// `tcp.reassemble_out_of_order`.
-    pub(crate) reassemble_out_of_order: bool,
     /// `tcp.default_window_scaling`: `-1` means "Not known".
     pub(crate) default_window_scaling: i8,
     /// `tcp.fastrt_supersedes_ooo`.
@@ -353,7 +351,7 @@ impl TcpAnalysisState {
         let reassembly = if quoted {
             ReassemblyReport::default()
         } else {
-            self.reassemble(&observation, options, file)
+            self.reassemble(&observation, file)
         };
         if self.first_time.is_none() {
             self.first_time = observation.timestamp;
@@ -460,12 +458,7 @@ impl TcpAnalysisState {
         }
     }
 
-    fn reassemble(
-        &mut self,
-        observation: &TcpObservation,
-        options: TcpAnalysisOptions,
-        file: u64,
-    ) -> ReassemblyReport {
+    fn reassemble(&mut self, observation: &TcpObservation, file: u64) -> ReassemblyReport {
         let direction = observation.direction.min(1);
         if let Some(ulp) = observation.ulp {
             self.streams.direction_mut(direction).set_ulp(ulp);
@@ -478,7 +471,6 @@ impl TcpAnalysisState {
                 display: observation.frame,
                 file,
             },
-            options.reassemble_out_of_order,
             observation.fin,
         )
     }
@@ -1042,7 +1034,6 @@ mod tests {
             analyze: true,
             relative: true,
             track_bytes_in_flight: true,
-            reassemble_out_of_order: false,
             default_window_scaling: -1,
             fastrt_supersedes_ooo: true,
         }
@@ -1658,8 +1649,7 @@ mod tests {
     #[test]
     fn a_retransmission_is_flagged_and_times_the_original() {
         let mut state = TcpAnalysisState::default();
-        let mut options = options();
-        options.reassemble_out_of_order = false;
+        let options = options();
         let _ = state.observe(syn(0, 1_000), options, 0, 1, false);
         let _ = state.observe(
             TcpObservation {

@@ -159,9 +159,10 @@ impl Http1Framer {
         let covered = window.len();
         match self.delimit(window, side) {
             // Bytes that cannot begin a message are a "file data"
-            // continuation. A complete first line is enough; the continuation
-            // consumes the rest of the available bytes.
-            Delimited::Continuation => (FrameLength::Continuation(covered), None),
+            // continuation, which carries no framing. A complete first line
+            // is enough; the continuation consumes the rest of the available
+            // bytes.
+            Delimited::Continuation => (FrameLength::Complete(covered), None),
             Delimited::Unterminated => (unterminated(covered), None),
             Delimited::Message {
                 end,
@@ -529,7 +530,7 @@ mod tests {
         let mut exchange = answering(RequestMethod::Other);
         let mut framer = Http1Framer::default();
         let (length, framed) = framer.frame(data, None, &mut exchange.side(SERVER));
-        assert!(matches!(length, FrameLength::Continuation(end) if end == data.len()));
+        assert!(matches!(length, FrameLength::Complete(end) if end == data.len()));
         assert_eq!(framed, None);
     }
 
@@ -653,7 +654,6 @@ mod tests {
                 FrameLength::NeedMore => "need more".to_string(),
                 FrameLength::Complete(end) => format!("complete at {end}"),
                 FrameLength::Final(end) => format!("final at {end}"),
-                FrameLength::Continuation(end) => format!("continuation to {end}"),
                 FrameLength::Invalid(reason) => format!("invalid: {reason}"),
                 FrameLength::Oversized {
                     length,

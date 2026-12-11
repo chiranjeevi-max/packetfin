@@ -1311,8 +1311,6 @@ enum FrameLength {
     /// this message, then stop the direction so no later byte is framed as
     /// another message.
     Final(usize),
-    /// The bytes are a continuation, ending at this many bytes.
-    Continuation(usize),
     /// The declared length is invalid for the protocol.
     Invalid(&'static str),
     /// Skip a PDU that exceeds a decoding limit. A tunnel, not a message,
@@ -1927,9 +1925,7 @@ impl StreamBuffer {
                     self.refuse(side);
                     return;
                 }
-                FrameLength::Complete(length) | FrameLength::Continuation(length) => {
-                    (length, false)
-                }
+                FrameLength::Complete(length) => (length, false),
                 FrameLength::Final(length) => (length, true),
             };
             if length == 0 || self.covered_prefix() < length {

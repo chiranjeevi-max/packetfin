@@ -161,6 +161,8 @@ struct Sender {
     request: PendingRequest<()>,
     /// The HEAD start line at its front, if that message is incomplete.
     head: HeadStart,
+    /// The method of the request at its front whose body is being skipped.
+    skipped: Option<RequestMethod>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -246,9 +248,41 @@ impl Side<'_> {
         Some(event)
     }
 
+    /// This side skips its front message without framing its body. `event`
+    /// is what the message does to its exchange, if its start line was read;
+    /// the event returned is the one that counts now.
+    ///
+    /// Responses answer requests in order (RFC 9112 section 9.3.2), so a
+    /// skipped response settles its request at once, before one pipelined
+    /// behind it arrives. A request is outstanding only once its end arrives,
+    /// at [`Self::skip_ended`], so one sent before it still frames its answer
+    /// until then.
+    pub(crate) fn skip(&mut self, event: Option<HttpExchangeEvent>) -> Option<HttpExchangeEvent> {
+        match event {
+            Some(HttpExchangeEvent::Request(answer)) => {
+                self.exchange.sender_mut(self.direction).skipped = Some(answer);
+                None
+            }
+            Some(response) => self.complete(response),
+            None => {
+                self.abandon();
+                None
+            }
+        }
+    }
+
+    /// The message this side skipped has ended, returning the event that
+    /// counts now: a skipped request becomes outstanding.
+    pub(crate) fn skip_ended(&mut self) -> Option<HttpExchangeEvent> {
+        let answer = self.exchange.sender_mut(self.direction).skipped.take()?;
+        self.complete(HttpExchangeEvent::Request(answer))
+    }
+
     /// This side dropped its front message without completing it.
     pub(crate) fn abandon(&mut self) {
-        self.exchange.sender_mut(self.direction).head = HeadStart::None;
+        let sender = self.exchange.sender_mut(self.direction);
+        sender.head = HeadStart::None;
+        sender.skipped = None;
     }
 }
 
@@ -425,6 +459,54 @@ mod tests {
         assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
         let head = request(RequestMethod::Head);
         assert_eq!(exchange.side(CLIENT).complete(head), Some(head));
+    }
+
+    #[test]
+    fn a_skipped_response_answers_its_request_as_it_begins() {
+        let mut exchange = ConnectionExchange::default();
+        let _ = exchange
+            .side(CLIENT)
+            .complete(request(RequestMethod::Other));
+        let skipped = response(200, RequestMethod::Other);
+        assert_eq!(exchange.side(SERVER).skip(Some(skipped)), Some(skipped));
+        let _ = exchange.side(CLIENT).complete(request(RequestMethod::Head));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+        assert_eq!(exchange.side(SERVER).skip_ended(), None);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+    }
+
+    #[test]
+    fn a_skipped_request_is_outstanding_once_it_ends() {
+        let mut exchange = ConnectionExchange::default();
+        let _ = exchange.side(CLIENT).complete(request(RequestMethod::Head));
+        let post = request(RequestMethod::Other);
+        assert_eq!(exchange.side(CLIENT).skip(Some(post)), None);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(200, RequestMethod::Head));
+        assert_eq!(exchange.side(CLIENT).skip_ended(), Some(post));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+        assert_eq!(exchange.side(CLIENT).skip_ended(), None);
+    }
+
+    #[test]
+    fn an_abandoned_skip_drops_its_request() {
+        let mut exchange = ConnectionExchange::default();
+        let _ = exchange
+            .side(CLIENT)
+            .skip(Some(request(RequestMethod::Head)));
+        exchange.side(CLIENT).abandon();
+        assert_eq!(exchange.side(CLIENT).skip_ended(), None);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+    }
+
+    #[test]
+    fn a_skip_without_a_start_line_abandons_the_head_start() {
+        let mut exchange = ConnectionExchange::default();
+        exchange.side(CLIENT).start_head();
+        assert_eq!(exchange.side(CLIENT).skip(None), None);
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
     }
 
     #[test]

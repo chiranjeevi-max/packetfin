@@ -1287,12 +1287,6 @@ pub(crate) struct ReassemblyReport {
     pub(crate) malformed: Option<&'static str>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PendingSkip {
-    end: u32,
-    event: Option<HttpExchangeEvent>,
-}
-
 /// One contribution to the buffered byte window.
 #[derive(Clone, Debug)]
 struct Contribution {
@@ -1389,7 +1383,7 @@ pub(crate) struct StreamBuffer {
     /// Frame that supplied conflicting overlapping bytes to the pending PDU.
     conflict_frame: Option<u64>,
     /// The oversized PDU ends here, possibly in a later segment.
-    pending_skip: Option<PendingSkip>,
+    skip_end: Option<u32>,
     /// The pending PDU's first segment lacked its framing header.
     short_start: bool,
     /// The HTTP/2 connection preface has been consumed in this direction.
@@ -1541,7 +1535,7 @@ impl StreamBuffer {
         self.release_large_buffers();
         self.refused = false;
         self.conflict_frame = None;
-        self.pending_skip = None;
+        self.skip_end = None;
         self.short_start = false;
     }
 
@@ -1609,19 +1603,21 @@ impl StreamBuffer {
 
         // Drop bytes that belong to an oversized PDU whose body is not kept.
         let mut payload = payload;
-        if let Some(skip) = self.pending_skip {
-            let difference = sequence.wrapping_sub(skip.end) as i32;
+        if let Some(end) = self.skip_end {
+            let difference = sequence.wrapping_sub(end) as i32;
             if difference < 0 {
                 let before = usize::try_from(-i64::from(difference)).unwrap_or(usize::MAX);
                 if before > payload.len() {
                     return report;
                 }
                 payload = payload.get(before..).unwrap_or_default();
-                sequence = skip.end;
+                sequence = end;
             }
-            self.pending_skip = None;
-            self.frontier = Some(skip.end);
-            self.report_http_skip(skip.event, side, &mut report);
+            self.skip_end = None;
+            self.frontier = Some(end);
+            if let Some(event) = side.skip_ended() {
+                report.actions.push(PduAction::HttpSkipped { event });
+            }
         }
         if payload.is_empty() {
             if fin {
@@ -2059,16 +2055,8 @@ impl StreamBuffer {
         }
     }
 
-    /// Skip a message whose end lies beyond the window, keeping it pending
-    /// until that end arrives.
-    ///
-    /// The exchange holds one outstanding request per direction, so an event
-    /// is applied where it cannot displace another. Responses answer requests
-    /// in order (RFC 9112 section 9.3.2), so a skipped response settles its
-    /// request now, before one pipelined behind it arrives. A request becomes
-    /// outstanding when its end arrives, so one sent before a skipped request
-    /// frames its answer until then. A skip without an event completes
-    /// nothing, so the exchange drops the message now.
+    /// Skip a message whose end lies beyond the window until that end
+    /// arrives; the exchange decides when its event counts.
     fn skip_pdu(
         &mut self,
         sequence: u32,
@@ -2087,22 +2075,11 @@ impl StreamBuffer {
             self.refuse(side);
             return;
         };
-        let event = match event {
-            Some(HttpExchangeEvent::Response { .. }) => {
-                self.report_http_skip(event, side, report);
-                None
-            }
-            event => event,
-        };
-        if event.is_some() {
-            self.reset();
-        } else {
-            self.clear(side);
+        self.reset();
+        if let Some(event) = side.skip(event) {
+            report.actions.push(PduAction::HttpSkipped { event });
         }
-        self.pending_skip = Some(PendingSkip {
-            end: start.wrapping_add(length),
-            event,
-        });
+        self.skip_end = Some(start.wrapping_add(length));
     }
 
     /// The HTTP/1.x framer, with the covered window it frames.

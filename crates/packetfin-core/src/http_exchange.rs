@@ -6,7 +6,7 @@
 //! [`ConnectionExchange`] is the framer's view, which also covers a HEAD
 //! answered before its own header section completes.
 
-use crate::http_syntax::{RequestMethod, StartLine};
+use crate::http_syntax::{RequestMethod, StartLine, is_informational};
 
 /// What a message's start line says about its exchange (RFC 9112 section 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,10 +51,6 @@ impl HttpExchangeEvent {
     pub(crate) fn opens_tunnel(self) -> bool {
         matches!(self, Self::Response { status, answer } if answer.opens_tunnel(status))
     }
-}
-
-fn is_informational(status: u32) -> bool {
-    (100..200).contains(&status)
 }
 
 /// The request one response direction answers next.

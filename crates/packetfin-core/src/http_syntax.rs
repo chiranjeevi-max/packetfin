@@ -295,6 +295,11 @@ impl RequestMethod {
     }
 }
 
+/// Whether a status code is informational, 1xx (RFC 9110 section 15.2).
+pub(crate) fn is_informational(status: u32) -> bool {
+    (100..200).contains(&status)
+}
+
 /// The body-length facts of one HTTP/1.x header block (RFC 9112 section 6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Framing {
@@ -391,7 +396,7 @@ impl Framing {
         self.response
             && self
                 .code
-                .is_some_and(|code| (100..200).contains(&code) || code == 204 || code == 304)
+                .is_some_and(|code| is_informational(code.into()) || code == 204 || code == 304)
     }
 
     /// Whether this is the response to a HEAD request (RFC 9112 section 6.3,
@@ -1123,6 +1128,13 @@ mod tests {
                 BodyPlan::InvalidLength,
                 "{block:?}"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_1xx_status_is_informational() {
+        for (status, informational) in [(99, false), (100, true), (199, true), (200, false)] {
+            assert_eq!(is_informational(status), informational, "{status}");
         }
     }
 

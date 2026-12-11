@@ -777,6 +777,21 @@ pub(crate) fn finish_plaintext(
     decode_plaintext_actions(context, parent, report.actions, None)
 }
 
+/// The protocol a plaintext action decodes as, if it decodes at all.
+fn plaintext_protocol(action: &PduAction) -> Option<fields::Protocol> {
+    let ulp = match action {
+        PduAction::Standalone { ulp, .. } => *ulp,
+        PduAction::Reassembled { pdu, .. } => pdu.ulp,
+        PduAction::HttpSkipped { .. } => crate::state::Ulp::Http,
+        _ => return None,
+    };
+    match ulp {
+        crate::state::Ulp::Http => Some(fields::Protocol::Http),
+        crate::state::Ulp::Http2 => Some(fields::Protocol::Http2),
+        _ => None,
+    }
+}
+
 /// Decode every complete HTTP PDU the plaintext framer produced.
 fn decode_plaintext_actions(
     context: &mut DecodeContext<'_>,
@@ -785,6 +800,13 @@ fn decode_plaintext_actions(
     mut info: Option<String>,
 ) -> Option<String> {
     for action in actions {
+        // A disabled protocol leaves the plaintext undecoded and its exchange
+        // alone; the TLS records that carried it keep their own fields.
+        if !plaintext_protocol(&action)
+            .is_some_and(|protocol| context.options.policy.enabled(protocol))
+        {
+            continue;
+        }
         let (ulp, data, message, fin) = match action {
             PduAction::Standalone {
                 ulp,
@@ -805,16 +827,6 @@ fn decode_plaintext_actions(
             }
             _ => continue,
         };
-        // A disabled protocol leaves the plaintext undecoded; the TLS records
-        // that carried it keep their own fields.
-        let protocol = match ulp {
-            crate::state::Ulp::Http => fields::Protocol::Http,
-            crate::state::Ulp::Http2 => fields::Protocol::Http2,
-            _ => continue,
-        };
-        if !context.options.policy.enabled(protocol) {
-            continue;
-        }
         let before = parent.children.len();
         let source = context.reserve_plaintext_source();
         let previous = std::mem::replace(&mut context.tls_plaintext, true);

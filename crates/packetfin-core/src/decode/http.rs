@@ -1364,12 +1364,8 @@ fn conversation(context: &DecodeContext<'_>) -> Option<ConversationKey> {
 }
 
 /// Apply a message the framer delimited but the decoder never reads.
-///
-/// The TLS plaintext path reaches this before its own policy check, so the
-/// HTTP policy is checked here.
 pub(crate) fn observe_skipped(context: &mut DecodeContext<'_>, event: HttpExchangeEvent) {
     if !context.quoted
-        && context.options.policy.enabled(fields::Protocol::Http)
         && let Some(key) = conversation(context)
     {
         let _ = record_exchange(context, key, event, None);

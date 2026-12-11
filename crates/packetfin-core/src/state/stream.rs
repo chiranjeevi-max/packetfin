@@ -140,6 +140,11 @@ pub(crate) enum DnsResponseOutcome {
 }
 
 /// HTTP state for one conversation.
+///
+/// The decoder pairs a response with the conversation's outstanding
+/// request, whichever peer sent it, as the expected output does. The stream
+/// framer and the follow tap frame a response by the request its peer sent
+/// (RFC 9112 section 6.3).
 #[derive(Debug, Default)]
 pub(crate) struct HttpConversation {
     pending: PendingRequest<HttpRequestInfo>,

@@ -82,6 +82,26 @@ enum MessageEnd {
     Unframed,
 }
 
+/// A message whose header section is buffered, as the framer reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FramedMessage {
+    pub(super) framing: HttpFraming,
+    /// What the message would do to its exchange: none when its first line
+    /// is not a start line.
+    pub(super) event: Option<HttpExchangeEvent>,
+}
+
+impl FramedMessage {
+    /// Apply the complete message to `side`, keeping the event that still
+    /// counts: a request its peer already answered does not.
+    pub(super) fn complete(self, side: &mut Side<'_>) -> HttpMessageFrame {
+        HttpMessageFrame {
+            framing: self.framing,
+            exchange: self.event.and_then(|event| side.complete(event)),
+        }
+    }
+}
+
 /// What the framer found at the front of a window.
 enum Delimited {
     /// Bytes that cannot begin a message.
@@ -92,7 +112,7 @@ enum Delimited {
     Message {
         end: MessageEnd,
         header_end: usize,
-        message: HttpMessageFrame,
+        message: FramedMessage,
     },
 }
 
@@ -130,7 +150,7 @@ impl Http1Framer {
         window: &[u8],
         fin_end: Option<usize>,
         side: &mut Side<'_>,
-    ) -> (FrameLength, Option<HttpMessageFrame>) {
+    ) -> (FrameLength, Option<FramedMessage>) {
         let covered = window.len();
         match self.delimit(window, side) {
             // Bytes that cannot begin a message are a "file data"
@@ -159,14 +179,14 @@ impl Http1Framer {
         &mut self,
         window: &[u8],
         side: &mut Side<'_>,
-    ) -> Option<(FrameLength, HttpMessageFrame)> {
+    ) -> Option<(FrameLength, FramedMessage)> {
         let covered = window.len();
         match self.delimit(window, side) {
             Delimited::Message {
                 end: end @ MessageEnd::Close,
                 header_end,
                 message,
-            } if matches!(message.exchange, Some(HttpExchangeEvent::Response { .. })) => {
+            } if matches!(message.event, Some(HttpExchangeEvent::Response { .. })) => {
                 let stream = StreamEnd::Reached(covered);
                 Some((length(end, header_end, stream, covered), message))
             }
@@ -190,12 +210,12 @@ impl Http1Framer {
         Delimited::Message {
             end: self.message_end(window, header, plan, Ulp::Http.pdu_limit()),
             header_end: header.end,
-            message: HttpMessageFrame {
+            message: FramedMessage {
                 framing: HttpFraming {
                     header_len: header.end,
                     body: plan,
                 },
-                exchange: self.start.map(|start| start.event(answer)),
+                event: self.start.map(|start| start.event(answer)),
             },
         }
     }
@@ -447,12 +467,11 @@ fn find_newline(window: &[u8], start: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameLength, Http1Framer, MessageEnd, start_line};
+    use super::{FrameLength, FramedMessage, Http1Framer, MessageEnd, start_line};
     use crate::http_exchange::{ConnectionExchange, HttpExchangeEvent};
     use crate::http_syntax::{
         BodyPlan, HttpFraming, MAX_HEADER_BYTES, RequestMethod, header_section_end,
     };
-    use crate::state::HttpMessageFrame;
     use crate::state::stream::MAX_PDU_BYTES;
 
     const CLIENT: usize = 0;
@@ -488,9 +507,9 @@ mod tests {
             assert!(matches!(length, FrameLength::Complete(at) if at == end));
             assert_eq!(
                 framed,
-                Some(HttpMessageFrame {
+                Some(FramedMessage {
                     framing: HttpFraming { header_len, body },
-                    exchange: Some(HttpExchangeEvent::Response {
+                    event: Some(HttpExchangeEvent::Response {
                         status: 200,
                         answer
                     }),

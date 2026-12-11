@@ -40,7 +40,7 @@ mod http1;
 
 use std::mem::size_of;
 
-use self::http1::{Http1Framer, start_line};
+use self::http1::{FramedMessage, Http1Framer, start_line};
 use super::HttpMessageFrame;
 use super::SessionState;
 use super::budget::StateValue;
@@ -1821,7 +1821,7 @@ impl StreamBuffer {
         if let FrameLength::Oversized { reason, .. } = length {
             report.oversized = Some(reason);
             report.error_frame = Some(frame);
-            self.report_http_skip(message.exchange, side, report);
+            self.report_http_skip(message.event, side, report);
             self.clear(side);
             return;
         }
@@ -1851,7 +1851,7 @@ impl StreamBuffer {
                 retransmitted: false,
             },
             pdu_size: None,
-            http_message: Some(complete_message(side, message)),
+            http_message: Some(message.complete(side)),
             fin: true,
         });
         if let Some(conflict_frame) = self.conflict_frame.take() {
@@ -1906,7 +1906,7 @@ impl StreamBuffer {
                 } => {
                     report.oversized = Some(reason);
                     report.error_frame = Some(frame);
-                    let event = http_message.and_then(|message| message.exchange);
+                    let event = http_message.and_then(|message| message.event);
                     if last {
                         self.report_http_skip(event, side, report);
                         self.refuse(side);
@@ -1963,7 +1963,7 @@ impl StreamBuffer {
                 });
             let pdu_size =
                 |exposed: bool| exposed.then(|| u32::try_from(length).unwrap_or(u32::MAX));
-            let http_message = http_message.map(|message| complete_message(side, message));
+            let http_message = http_message.map(|message| message.complete(side));
             if standalone {
                 let difference = pdu_start.wrapping_sub(segment_sequence) as i32;
                 let offset = usize::try_from(difference).unwrap_or(0);
@@ -2102,7 +2102,7 @@ impl StreamBuffer {
         &mut self,
         state: InsertState<'_>,
         length: Option<usize>,
-        http_message: Option<HttpMessageFrame>,
+        http_message: Option<FramedMessage>,
         report: &mut ReassemblyReport,
     ) {
         let InsertState {
@@ -2220,7 +2220,7 @@ impl StreamBuffer {
         ulp: Ulp,
         fin_end: Option<usize>,
         side: &mut Side<'_>,
-    ) -> (FrameLength, Option<HttpMessageFrame>) {
+    ) -> (FrameLength, Option<FramedMessage>) {
         let covered = self.covered_prefix();
         let length = match ulp {
             Ulp::Dns if covered < DNS_LENGTH_BYTES => FrameLength::NeedMore,
@@ -2485,15 +2485,6 @@ fn read_u24(data: &[u8], offset: usize) -> Option<u32> {
             | u32::from(*bytes.get(1)?) << 8
             | u32::from(*bytes.get(2)?),
     )
-}
-
-/// Apply a complete message to `side`; its frame keeps the event that still
-/// counts.
-fn complete_message(side: &mut Side<'_>, message: HttpMessageFrame) -> HttpMessageFrame {
-    HttpMessageFrame {
-        exchange: message.exchange.and_then(|event| side.complete(event)),
-        ..message
-    }
 }
 
 /// Both directions of one conversation, each with its own reassembly limit.

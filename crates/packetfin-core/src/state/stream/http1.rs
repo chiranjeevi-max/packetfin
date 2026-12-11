@@ -59,12 +59,26 @@ struct Header {
     framing: Framing,
 }
 
-/// Where a chunked body ends.
-enum ChunkedEnd {
-    Complete(usize),
-    NeedMore,
-    Invalid,
+/// Where a message ends, as its framing says (RFC 9112 section 6.3).
+#[derive(Debug)]
+enum MessageEnd {
+    /// At this offset in the window.
+    At(usize),
+    /// Further into a chunked body that has not fully arrived.
+    Pending,
+    /// At the stream's close: a response without a usable length (cases 5
+    /// and 8).
+    Close,
+    /// After the header section: a 2xx answer to CONNECT turns the rest
+    /// into tunnel bytes (case 2, RFC 9110 section 9.3.6).
+    Tunnel,
+    /// Past the reassembly limit.
     TooLarge,
+    /// Unknowable: the chunked body broke its grammar (section 7.1).
+    BrokenChunks,
+    /// Unknowable: a request with an unusable length is never
+    /// close-delimited (case 6).
+    Unframed,
 }
 
 impl Http1Framer {
@@ -203,159 +217,85 @@ impl Http1Framer {
             return FrameLength::NeedMore;
         };
         let header_end = header.end;
-        let plan = header.framing.body_plan(answer);
-        let response = header.framing.response;
+        let end = self.message_end(window, header, answer, limit);
+        // The stream's end, once the covered prefix reaches it; a gap before
+        // it frames nothing.
+        let closed = fin_end.filter(|end| covered >= *end);
         if header_end > MAX_HEADER_BYTES {
             // The decoder will not accept this header, but its framing still
             // says where the message ends. Skip the whole message; never hand
             // partial framing to the decoder.
-            let skip = |length| FrameLength::Oversized {
+            let skip = |length, last| FrameLength::Oversized {
                 length,
                 reason: "1 MiB header",
-                last: false,
+                last,
             };
-            return match plan {
-                // A bodyless status, or a response to HEAD, ends at the header
-                // section: a declared length describes a body the message does
-                // not carry.
-                BodyPlan::Empty => skip(header_end),
-                // A 2xx answer to CONNECT is followed by tunnel bytes, not by
-                // another message, so nothing after the header can be framed.
-                BodyPlan::Tunnel => FrameLength::Oversized {
-                    length: header_end,
-                    reason: "1 MiB header",
-                    last: true,
-                },
-                BodyPlan::Fixed(length) => skip(header_end.saturating_add(length)),
-                BodyPlan::Chunked => match self.chunked_body_end(window, header_end, limit) {
-                    ChunkedEnd::Complete(end) => skip(end),
-                    ChunkedEnd::NeedMore => {
-                        if let Some(end) = fin_end {
-                            if covered >= end {
-                                return skip(end);
-                            }
-                            return FrameLength::NeedMore;
-                        }
-                        if covered >= limit {
-                            FrameLength::FatalOversized("1 MiB header")
-                        } else {
-                            FrameLength::NeedMore
-                        }
-                    }
-                    ChunkedEnd::TooLarge | ChunkedEnd::Invalid => {
+            return match end {
+                MessageEnd::At(end) => skip(end, false),
+                // Nothing after a 2xx answer to CONNECT is a message.
+                MessageEnd::Tunnel => skip(header_end, true),
+                MessageEnd::Close | MessageEnd::Pending => match closed {
+                    Some(end) => skip(end, false),
+                    None if fin_end.is_none() && covered >= limit => {
                         FrameLength::FatalOversized("1 MiB header")
-                    }
-                },
-                // A response without a declared end, close-delimited or with
-                // an unusable length, needs FIN to know its end.
-                BodyPlan::CloseDelimited => {
-                    if let Some(end) = fin_end {
-                        if covered < end {
-                            return FrameLength::NeedMore;
-                        }
-                        return skip(end);
-                    }
-                    if covered >= limit {
-                        return FrameLength::FatalOversized("1 MiB header");
-                    }
-                    return FrameLength::NeedMore;
-                }
-                BodyPlan::InvalidLength if response => {
-                    if let Some(end) = fin_end {
-                        if covered < end {
-                            return FrameLength::NeedMore;
-                        }
-                        return skip(end);
-                    }
-                    if covered >= limit {
-                        return FrameLength::FatalOversized("1 MiB header");
-                    }
-                    return FrameLength::NeedMore;
-                }
-                // A request is never close-delimited (RFC 9112 section 6.3
-                // note), so an unusable length has no end to skip over.
-                BodyPlan::InvalidLength => FrameLength::FatalOversized("1 MiB header"),
-            };
-        }
-        match plan {
-            BodyPlan::Empty => FrameLength::Complete(header_end),
-            BodyPlan::Tunnel => {
-                // RFC 9112 section 6.3 case 2: a 2xx answer to CONNECT makes
-                // the connection a tunnel right after its header section
-                // (RFC 9110 section 9.3.6). The answer keeps the bytes already
-                // buffered, and neither direction frames a message again.
-                FrameLength::Final(covered)
-            }
-            BodyPlan::Fixed(length) => {
-                let end = header_end.saturating_add(length);
-                if end > limit {
-                    // Skip to the declared end so a later message on the same
-                    // connection still decodes.
-                    FrameLength::Oversized {
-                        length: end,
-                        reason: Ulp::Http.pdu_limit_label(),
-                        last: false,
-                    }
-                } else {
-                    FrameLength::Complete(end)
-                }
-            }
-            BodyPlan::Chunked => match self.chunked_body_end(window, header_end, limit) {
-                ChunkedEnd::Complete(end) => FrameLength::Complete(end),
-                ChunkedEnd::NeedMore => match fin_end {
-                    Some(end) if covered < end => FrameLength::NeedMore,
-                    Some(end) => FrameLength::Complete(end.min(covered)),
-                    None if covered >= limit => {
-                        FrameLength::FatalOversized(Ulp::Http.pdu_limit_label())
                     }
                     None => FrameLength::NeedMore,
                 },
-                ChunkedEnd::TooLarge => FrameLength::FatalOversized(Ulp::Http.pdu_limit_label()),
-                ChunkedEnd::Invalid => match fin_end {
-                    Some(end) if covered < end => FrameLength::NeedMore,
-                    Some(end) => FrameLength::Complete(end.min(covered)),
-                    // An invalid chunk-size line loses the body's end, so no
-                    // later message boundary can be found on this direction
-                    // (RFC 9112 section 7.1). Emit the covered prefix and
-                    // refuse the direction like an unusable Content-Length.
-                    None => FrameLength::Final(covered),
-                },
+                // An end that cannot be found cannot be skipped to.
+                MessageEnd::TooLarge | MessageEnd::BrokenChunks | MessageEnd::Unframed => {
+                    FrameLength::FatalOversized("1 MiB header")
+                }
+            };
+        }
+        match end {
+            // Only a declared length can pass the limit. Skip to its end so a
+            // later message on the same connection still decodes.
+            MessageEnd::At(end) if end > limit => FrameLength::Oversized {
+                length: end,
+                reason: Ulp::Http.pdu_limit_label(),
+                last: false,
             },
-            BodyPlan::InvalidLength if response => {
-                // An unusable Content-Length leaves a response without a
-                // declared boundary, so the connection close ends its body
-                // (RFC 9112 section 6.3 case 5 makes the framing invalid, and
-                // case 8 bounds it by the close). Waiting for FIN keeps a
-                // split capture and a one-segment capture identical.
-                let Some(end) = fin_end else {
-                    return FrameLength::NeedMore;
-                };
-                if covered < end {
-                    return FrameLength::NeedMore;
+            MessageEnd::At(end) => FrameLength::Complete(end),
+            // The answer keeps the bytes already buffered, and neither
+            // direction frames a message again.
+            MessageEnd::Tunnel => FrameLength::Final(covered),
+            // Reassembled silently until FIN: waiting keeps a split capture
+            // and a one-segment capture identical.
+            MessageEnd::Close => closed.map_or(FrameLength::NeedMore, FrameLength::Complete),
+            MessageEnd::Pending => match closed {
+                Some(end) => FrameLength::Complete(end),
+                None if fin_end.is_none() && covered >= limit => {
+                    FrameLength::FatalOversized(Ulp::Http.pdu_limit_label())
                 }
-                FrameLength::Complete(end.min(covered))
+                None => FrameLength::NeedMore,
+            },
+            MessageEnd::TooLarge => FrameLength::FatalOversized(Ulp::Http.pdu_limit_label()),
+            // A broken chunked body ends at the stream's end once that is
+            // known, so a split capture frames it like a one-segment one.
+            MessageEnd::BrokenChunks if fin_end.is_some() => {
+                closed.map_or(FrameLength::NeedMore, FrameLength::Complete)
             }
-            BodyPlan::InvalidLength => {
-                // RFC 9112 section 6.3 case 6: an invalid Content-Length makes
-                // the message framing unusable, and the connection cannot be
-                // reused for another message. A request is never
-                // close-delimited, so the captured remainder is the message;
-                // emit it and then stop the direction instead of framing
-                // later bytes as a new message.
-                FrameLength::Final(covered)
-            }
-            BodyPlan::CloseDelimited => {
-                // A response with no length is delimitable only by the
-                // connection close; wait for FIN and require the contiguous
-                // prefix to reach the FIN stream end (a gap exports nothing).
-                let Some(end) = fin_end else {
-                    return FrameLength::NeedMore;
-                };
-                if covered < end {
-                    return FrameLength::NeedMore;
-                }
-                FrameLength::Complete(end.min(covered))
-            }
+            // Otherwise the covered prefix is the message, and the direction
+            // stops: no later message boundary can be found.
+            MessageEnd::BrokenChunks | MessageEnd::Unframed => FrameLength::Final(covered),
+        }
+    }
+
+    /// Where the framing of the message in `window` says it ends.
+    fn message_end(
+        &mut self,
+        window: &[u8],
+        header: Header,
+        answer: RequestMethod,
+        limit: usize,
+    ) -> MessageEnd {
+        match header.framing.body_plan(answer) {
+            BodyPlan::Empty => MessageEnd::At(header.end),
+            BodyPlan::Fixed(length) => MessageEnd::At(header.end.saturating_add(length)),
+            BodyPlan::Chunked => self.chunked_body_end(window, header.end, limit),
+            BodyPlan::Tunnel => MessageEnd::Tunnel,
+            BodyPlan::InvalidLength if !header.framing.response => MessageEnd::Unframed,
+            BodyPlan::CloseDelimited | BodyPlan::InvalidLength => MessageEnd::Close,
         }
     }
 
@@ -364,12 +304,12 @@ impl Http1Framer {
     /// The cursor and the pending chunk size survive between inserts, so each
     /// chunk line is parsed once. Only the covered `window` is trusted; a gap
     /// leaves the cursor at the incomplete construct.
-    fn chunked_body_end(&mut self, window: &[u8], header_end: usize, limit: usize) -> ChunkedEnd {
+    fn chunked_body_end(&mut self, window: &[u8], header_end: usize, limit: usize) -> MessageEnd {
         if self.chunk_invalid {
             // The body already failed its grammar; its end still depends on the
             // covered prefix or the stream end, and rescanning the chunks could
             // not produce a different answer.
-            return ChunkedEnd::Invalid;
+            return MessageEnd::BrokenChunks;
         }
         let mut scanner = match self.chunk_parse {
             Some(scanner) => scanner,
@@ -390,16 +330,16 @@ impl Http1Framer {
                         // available prefix completes it.
                         self.chunk_parse = None;
                         self.chunk_invalid = true;
-                        return ChunkedEnd::Invalid;
+                        return MessageEnd::BrokenChunks;
                     }
                 }
                 ChunkStep::Last | ChunkStep::Trailer { .. } => {}
                 ChunkStep::TrailerEnd { end, .. } => {
                     self.chunk_parse = None;
                     return if end > limit {
-                        ChunkedEnd::TooLarge
+                        MessageEnd::TooLarge
                     } else {
-                        ChunkedEnd::Complete(end)
+                        MessageEnd::At(end)
                     };
                 }
                 ChunkStep::Incomplete {
@@ -412,15 +352,15 @@ impl Http1Framer {
                     }) || restart > limit;
                     if over {
                         self.chunk_parse = None;
-                        return ChunkedEnd::TooLarge;
+                        return MessageEnd::TooLarge;
                     }
                     self.chunk_parse = Some(scanner);
-                    return ChunkedEnd::NeedMore;
+                    return MessageEnd::Pending;
                 }
                 ChunkStep::Invalid { .. } => {
                     self.chunk_parse = None;
                     self.chunk_invalid = true;
-                    return ChunkedEnd::Invalid;
+                    return MessageEnd::BrokenChunks;
                 }
             }
         }
@@ -438,7 +378,7 @@ fn find_newline(window: &[u8], start: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChunkedEnd, FrameLength, Http1Framer};
+    use super::{FrameLength, Http1Framer, MessageEnd};
     use crate::http_exchange::{ConnectionExchange, HttpExchangeEvent, MessageStart};
     use crate::http_syntax::{
         BodyPlan, HttpFraming, MAX_HEADER_BYTES, RequestMethod, header_section_end,
@@ -566,6 +506,99 @@ mod tests {
         );
     }
 
+    /// `head`, its header padded past the cap when `oversized`, the empty
+    /// line and `body`; with the header's length.
+    fn message(head: &[u8], body: &[u8], oversized: bool) -> (Vec<u8>, usize) {
+        let mut message = head.to_vec();
+        if oversized {
+            message.extend_from_slice(b"X-Pad: ");
+            message.resize(message.len().saturating_add(MAX_HEADER_BYTES), b'a');
+            message.extend_from_slice(b"\r\n");
+        }
+        message.extend_from_slice(b"\r\n");
+        let header_len = message.len();
+        message.extend_from_slice(body);
+        (message, header_len)
+    }
+
+    /// How the framer hands on `message` before and after the stream's FIN
+    /// at its end.
+    fn outcomes(message: &[u8], answer: RequestMethod) -> [String; 2] {
+        let mut exchange = ConnectionExchange::default();
+        let mut framer = Http1Framer::default();
+        framer.scan(message, &mut exchange.side(SERVER));
+        [None, Some(message.len())].map(|fin_end| match framer.length(message, fin_end, answer) {
+            FrameLength::NeedMore => "need more".to_string(),
+            FrameLength::Complete(end) => format!("complete at {end}"),
+            FrameLength::Final(end) => format!("final at {end}"),
+            FrameLength::Continuation(end) => format!("continuation to {end}"),
+            FrameLength::Invalid(reason) => format!("invalid: {reason}"),
+            FrameLength::Oversized {
+                length,
+                reason,
+                last,
+            } => {
+                format!(
+                    "skip {length}: {reason}{}",
+                    if last { ", last" } else { "" }
+                )
+            }
+            FrameLength::FatalOversized(reason) => format!("fatal: {reason}"),
+        })
+    }
+
+    #[test]
+    fn a_header_over_the_cap_skips_only_to_an_end_it_can_find() {
+        // The decoder never sees a header over the cap, so its message is
+        // skipped to the end its framing gives, and a message whose end
+        // cannot be found stops the direction. Under the cap the decoder
+        // gets the covered bytes instead.
+        let need = || "need more".to_string();
+        let other = RequestMethod::Other;
+        let close = b"HTTP/1.1 200 OK\r\n";
+        let (small, _) = message(close, b"tail", false);
+        assert_eq!(
+            outcomes(&small, other),
+            [need(), format!("complete at {}", small.len())]
+        );
+        let (big, _) = message(close, b"tail", true);
+        let skip = format!("skip {}: 1 MiB header", big.len());
+        assert_eq!(outcomes(&big, other), [need(), skip]);
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n";
+        let (small, _) = message(chunked, b"5\r\nhelloXX", false);
+        let end = small.len();
+        let expected = [format!("final at {end}"), format!("complete at {end}")];
+        assert_eq!(outcomes(&small, other), expected);
+        let unframed = b"POST / HTTP/1.1\r\nContent-Length: x\r\n";
+        let (small, _) = message(unframed, b"tail", false);
+        let end = small.len();
+        assert_eq!(
+            outcomes(&small, other),
+            [format!("final at {end}"), format!("final at {end}")]
+        );
+        let fatal = || "fatal: 1 MiB header".to_string();
+        for (head, body) in [(&chunked[..], &b"5\r\nhelloXX"[..]), (unframed, b"tail")] {
+            let (big, _) = message(head, body, true);
+            assert_eq!(outcomes(&big, other), [fatal(), fatal()]);
+        }
+
+        let (small, _) = message(close, b"tunnel", false);
+        let [open, _] = outcomes(&small, RequestMethod::Connect);
+        assert_eq!(open, format!("final at {}", small.len()));
+        let (big, header_len) = message(close, b"tunnel", true);
+        let [open, _] = outcomes(&big, RequestMethod::Connect);
+        assert_eq!(open, format!("skip {header_len}: 1 MiB header, last"));
+
+        let fixed = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n";
+        let (small, header_len) = message(fixed, b"okXX", false);
+        let [open, _] = outcomes(&small, other);
+        assert_eq!(open, format!("complete at {}", header_len + 2));
+        let (big, header_len) = message(fixed, b"okXX", true);
+        let [open, _] = outcomes(&big, other);
+        assert_eq!(open, format!("skip {}: 1 MiB header", header_len + 2));
+    }
+
     #[test]
     fn an_unusable_chunk_body_is_not_scanned_again() {
         // Once the chunk grammar fails, the message can only end at the
@@ -578,13 +611,13 @@ mod tests {
         let mut framer = Http1Framer::default();
         assert!(matches!(
             framer.chunked_body_end(&message, header_end, MAX_PDU_BYTES),
-            ChunkedEnd::Invalid
+            MessageEnd::BrokenChunks
         ));
         assert_eq!(framer.chunk_scans, 1, "the body must be scanned once");
         // A later call for the same message reuses the failed result.
         assert!(matches!(
             framer.chunked_body_end(&message, header_end, MAX_PDU_BYTES),
-            ChunkedEnd::Invalid
+            MessageEnd::BrokenChunks
         ));
         assert_eq!(framer.chunk_scans, 1, "the body was scanned again");
     }

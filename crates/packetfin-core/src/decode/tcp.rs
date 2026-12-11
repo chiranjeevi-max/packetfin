@@ -1599,7 +1599,7 @@ fn decode_stream_pdus(
                 ulp,
                 data,
                 offset,
-                http_framing,
+                http_message,
                 fin,
                 ..
             }) => {
@@ -1631,7 +1631,7 @@ fn decode_stream_pdus(
                         if *ulp == Ulp::Http {
                             let pdu = HttpPdu {
                                 data,
-                                framing: *http_framing,
+                                message: *http_message,
                             };
                             http::decode_pdu(context, node, pdu, base, *fin, None, *offset > 0);
                             notify_http_pdu(context, pdu);
@@ -1643,7 +1643,7 @@ fn decode_stream_pdus(
             }
             Some(PduAction::Reassembled {
                 pdu,
-                http_framing,
+                http_message,
                 fin,
                 ..
             }) => {
@@ -1671,7 +1671,7 @@ fn decode_stream_pdus(
                         if pdu.ulp == Ulp::Http {
                             let http_pdu = HttpPdu {
                                 data: &pdu.data,
-                                framing: *http_framing,
+                                message: *http_message,
                             };
                             http::decode_pdu(
                                 context,

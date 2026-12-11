@@ -785,20 +785,20 @@ fn decode_plaintext_actions(
     mut info: Option<String>,
 ) -> Option<String> {
     for action in actions {
-        let (ulp, data, framing, fin) = match action {
+        let (ulp, data, message, fin) = match action {
             PduAction::Standalone {
                 ulp,
                 data,
-                http_framing,
+                http_message,
                 fin,
                 ..
-            } => (ulp, data, http_framing, fin),
+            } => (ulp, data, http_message, fin),
             PduAction::Reassembled {
                 pdu,
-                http_framing,
+                http_message,
                 fin,
                 ..
-            } => (pdu.ulp, pdu.data, http_framing, fin),
+            } => (pdu.ulp, pdu.data, http_message, fin),
             PduAction::HttpSkipped { event } => {
                 http::observe_skipped(context, event);
                 continue;
@@ -824,7 +824,7 @@ fn decode_plaintext_actions(
         } else {
             let pdu = HttpPdu {
                 data: &data,
-                framing,
+                message,
             };
             http::decode_pdu(context, parent, pdu, 0, fin, None, false);
         }

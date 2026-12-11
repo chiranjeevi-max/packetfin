@@ -674,3 +674,23 @@ fn a_captured_head_start_line_frames_only_its_own_response() -> Result<(), Strin
     assert!(follow.contains("\n9\nafter-gap\n"), "{follow}");
     Ok(())
 }
+
+#[test]
+fn a_framed_request_the_decoder_cannot_read_still_pairs_its_answer() -> Result<(), String> {
+    for options in [&[][..], &["-2"]] {
+        let rows = field_rows_where(
+            options,
+            &[
+                "frame.number",
+                "http.response.code",
+                "http.request_in",
+                "http.file_data",
+            ],
+        )?;
+        let response = row(&rows, "73")?;
+        assert_eq!(column(response, 1)?, "200", "{options:?}");
+        assert_eq!(column(response, 2)?, "72", "{options:?}");
+        assert_eq!(column(response, 3)?, "", "{options:?}");
+    }
+    Ok(())
+}

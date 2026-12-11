@@ -23,9 +23,9 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::http_exchange::{Answer, PendingRequest};
+use crate::http_exchange::{MessageStart, PendingRequest};
 use crate::http_syntax::{
-    BodyPlan, ChunkScanner, ChunkStep, Framing, StartLine, header_section_end, next_line,
+    Answer, BodyPlan, ChunkScanner, ChunkStep, Framing, StartLine, header_section_end, next_line,
     parse_start_line,
 };
 use crate::state::{HttpPdu, StreamAddress, StreamKey};
@@ -635,7 +635,7 @@ impl State {
         let Some(direction) = self.reassembled_http_direction(key) else {
             return;
         };
-        let Some(framing) = pdu.framing else {
+        let Some(framing) = pdu.message.map(|message| message.framing) else {
             self.push(direction, pdu.data.to_vec());
             return;
         };
@@ -1245,33 +1245,32 @@ fn answer_section_end(bytes: &[u8]) -> Option<usize> {
 /// Track the request in its own direction and apply a response to the peer's
 /// request. A split CONNECT header delays tunnel entry until its terminator.
 fn note_http_message(header: &[u8], direction: u8, exchange: &mut Exchange) {
-    let Some((line, _)) = next_line(header, 0) else {
+    let Some(start) = next_line(header, 0)
+        .and_then(|(line, _)| parse_start_line(line))
+        .as_ref()
+        .map(MessageStart::of)
+    else {
         return;
     };
     let index = usize::from(direction.min(1));
-    match parse_start_line(line) {
-        Some(StartLine::Request { method, .. }) => {
-            if let Some(request) = exchange.requests.get_mut(index) {
-                request.record(Answer::for_method(method), ());
-            }
-        }
-        Some(StartLine::Response { code, .. }) => {
-            if let Some(request) = exchange.requests.get_mut(index ^ 1) {
-                let opens_tunnel = request.answer().opens_tunnel(code);
-                request.respond(code);
-                if !opens_tunnel {
-                    return;
-                }
-                // The tunnel starts after the header section (RFC 9112
-                // section 6.3), which may end in a later segment.
-                if answer_section_end(header).is_some() {
-                    exchange.tunnel = true;
-                } else if let Some(tail) = last_three(header) {
-                    exchange.tunnel_pending = Some(PendingTunnel { direction, tail });
-                }
-            }
-        }
-        None => {}
+    let sender = match start {
+        MessageStart::Request(_) => index,
+        MessageStart::Response(_) => index ^ 1,
+    };
+    let Some(request) = exchange.requests.get_mut(sender) else {
+        return;
+    };
+    let event = start.event(request.answer());
+    let _ = request.apply(event, || ());
+    if !event.opens_tunnel() {
+        return;
+    }
+    // The tunnel starts after the header section (RFC 9112 section 6.3),
+    // which may end in a later segment.
+    if answer_section_end(header).is_some() {
+        exchange.tunnel = true;
+    } else if let Some(tail) = last_three(header) {
+        exchange.tunnel_pending = Some(PendingTunnel { direction, tail });
     }
 }
 
@@ -1522,10 +1521,12 @@ DDDD"
             reverse_key(0, 2, 1),
             &HttpPdu {
                 data: &message,
-                framing: Some(crate::http_syntax::HttpFraming {
-                    header_len: header.len(),
-                    body: BodyPlan::Tunnel,
-                    answered_request: false,
+                message: Some(crate::state::HttpMessageFrame {
+                    framing: crate::http_syntax::HttpFraming {
+                        header_len: header.len(),
+                        body: BodyPlan::Tunnel,
+                    },
+                    exchange: None,
                 }),
             },
         );

@@ -37316,6 +37316,16 @@ fn build_http_framing_rfc() -> Result<Vec<u8>, String> {
         connection.server(b"HTTP/1.1 202 Accepted\r\nContent-Length: 9\r\n\r\nafter-gap")?;
     }
 
+    // The stream ends this HEAD request at its CRLF CRLF (RFC 9112 section
+    // 2.1), while the bare LF before it reads as an empty line to a decoder
+    // that accepts LF terminators (section 2.2). The request still frames
+    // its answer, which carries no body despite its Content-Length.
+    {
+        let mut connection = ObjectConnection::new(&mut frames, 40_623);
+        connection.client(b"HEAD /mixed HTTP/1.1\r\nHost: h\n\r\nX-After: y\r\n\r\n")?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")?;
+    }
+
     link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
 }
 

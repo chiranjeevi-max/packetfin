@@ -38,13 +38,14 @@
 
 use std::mem::size_of;
 
+use super::HttpMessageFrame;
 use super::SessionState;
 use super::budget::StateValue;
 use super::conversation::ConversationKey;
 use crate::capture::Timestamp;
-use crate::http_exchange::{Answer, HttpExchangeEvent, PendingRequest, is_informational};
+use crate::http_exchange::{HttpExchangeEvent, MessageStart, PendingRequest, is_informational};
 use crate::http_syntax::{
-    BodyPlan, ChunkScanner, ChunkStep, Framing, HttpFraming, MAX_HEADER_BYTES, StartLine,
+    Answer, BodyPlan, ChunkScanner, ChunkStep, Framing, HttpFraming, MAX_HEADER_BYTES,
     continuation, header_section_end, parse_start_line,
 };
 use crate::tree::Bytes;
@@ -870,34 +871,30 @@ impl SessionState {
         outcome
     }
 
-    /// Record an HTTP request as the conversation's outstanding request.
-    pub(crate) fn http_request(
+    /// Apply one complete HTTP/1.x message to the conversation.
+    ///
+    /// A request becomes the outstanding one, described by what `request`
+    /// builds; a response returns the request it answers, when that request
+    /// was captured.
+    pub(crate) fn http_exchange(
         &mut self,
         key: ConversationKey,
-        frame: FrameNumbers,
-        time: Option<Timestamp>,
-        answer: Answer,
-        uri: Option<&str>,
-        full_uri: Option<&str>,
-    ) {
+        event: HttpExchangeEvent,
+        request: impl FnOnce() -> HttpRequestInfo,
+    ) -> Option<HttpRequestInfo> {
         if self.budget.suspended() {
-            return;
+            return None;
         }
         let mut conversation = self
             .http
             .take_with(&mut self.budget, &key)
             .unwrap_or_default();
-        conversation.pending.record(
-            answer,
-            HttpRequestInfo {
-                frame: frame.display,
-                file: frame.file,
-                time,
-                uri: uri.map(str::to_string),
-                full_uri: full_uri.map(str::to_string),
-            },
-        );
-        self.http.put_with(&mut self.budget, key, conversation);
+        let answered = conversation.pending.apply(event, request);
+        conversation.tunnel |= event.opens_tunnel();
+        if conversation.tunnel || conversation.pending.metadata().is_some() {
+            self.http.put_with(&mut self.budget, key, conversation);
+        }
+        answered
     }
 
     /// Request context for the next HTTP response.
@@ -905,29 +902,6 @@ impl SessionState {
         self.http
             .get_with(&mut self.budget, &key)
             .map_or(Answer::Other, |conversation| conversation.pending.answer())
-    }
-
-    /// Match an HTTP response to the outstanding request, when captured.
-    pub(crate) fn http_response(
-        &mut self,
-        key: ConversationKey,
-        code: u32,
-        opens_tunnel: bool,
-    ) -> Option<HttpRequestInfo> {
-        if self.budget.suspended() {
-            return None;
-        }
-        let mut conversation = match self.http.take_with(&mut self.budget, &key) {
-            Some(conversation) => conversation,
-            None if opens_tunnel => HttpConversation::default(),
-            None => return None,
-        };
-        let request = conversation.pending.respond(code);
-        conversation.tunnel |= opens_tunnel;
-        if conversation.tunnel || conversation.pending.metadata().is_some() {
-            self.http.put_with(&mut self.budget, key, conversation);
-        }
-        request.filter(|request| request.frame != 0)
     }
 
     /// Whether a 2xx answer to CONNECT made the conversation a tunnel.
@@ -1248,8 +1222,8 @@ pub(crate) enum PduAction {
         offset: usize,
         /// `tcp.pdu.size` when the protocol exposes it for a direct decode.
         pdu_size: Option<u32>,
-        /// The framing accepted for a complete HTTP/1.x message.
-        http_framing: Option<HttpFraming>,
+        /// The framer's reading of a complete HTTP/1.x message.
+        http_message: Option<HttpMessageFrame>,
         /// The segment carries FIN.
         fin: bool,
     },
@@ -1261,8 +1235,8 @@ pub(crate) enum PduAction {
         segment_data: SegmentDataPiece,
         /// `tcp.pdu.size` when the protocol exposes it.
         pdu_size: Option<u32>,
-        /// The framing accepted for a complete HTTP/1.x message.
-        http_framing: Option<HttpFraming>,
+        /// The framer's reading of a complete HTTP/1.x message.
+        http_message: Option<HttpMessageFrame>,
         /// The segment carries FIN.
         fin: bool,
     },
@@ -1308,13 +1282,6 @@ pub(crate) struct ReassemblyReport {
     pub(crate) limit_reached: bool,
     /// The fixed header was invalid for the protocol.
     pub(crate) malformed: Option<&'static str>,
-}
-
-/// Exchange facts from the first complete line at the window's front.
-#[derive(Clone, Copy, Debug)]
-enum HttpStart {
-    Request(Answer),
-    Response(u32),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1396,7 +1363,7 @@ pub(crate) struct StreamBuffer {
     /// Absolute index of the pending message's first LF, once found.
     first_newline: Option<usize>,
     /// The validated exchange facts from that line, when it is a message.
-    http_start: Option<HttpStart>,
+    http_start: Option<MessageStart>,
     /// Absolute prefix examined for `first_newline` with no match.
     newline_scan: usize,
     /// Absolute index of the first LF at or after the continuation probe.
@@ -1851,27 +1818,27 @@ impl StreamBuffer {
         }
         let covered = contiguous.min(fin_end);
         self.scan_http_prefix();
-        let Some(framing) = self
-            .http_framing(self.use_head_hint(head_hint, report))
-            .filter(|framing| framing.header_len <= covered)
+        let Some(message) = self
+            .http_message(self.use_head_hint(head_hint, report))
+            .filter(|message| message.framing.header_len <= covered)
         else {
             return;
         };
-        let Some(HttpStart::Response(_)) = self.http_start else {
+        let Some(MessageStart::Response(_)) = self.http_start else {
             return;
         };
         // RFC 9112 section 6.3 cases 5 and 8 end at FIN. Other responses
         // had a framing delimiter and were already emitted.
         if !matches!(
-            framing.body,
+            message.framing.body,
             BodyPlan::CloseDelimited | BodyPlan::InvalidLength
         ) {
             return;
         }
-        if framing.header_len > MAX_HEADER_BYTES {
+        if message.framing.header_len > MAX_HEADER_BYTES {
             report.oversized = Some("1 MiB header");
             report.error_frame = Some(frame);
-            self.report_http_skip(self.http_exchange_event(framing), false, report);
+            self.report_http_skip(message.exchange, false, report);
             self.clear();
             return;
         }
@@ -1901,14 +1868,14 @@ impl StreamBuffer {
                 retransmitted: false,
             },
             pdu_size: None,
-            http_framing: Some(framing),
+            http_message: Some(message),
             fin: true,
         });
         if let Some(conflict_frame) = self.conflict_frame.take() {
             report.error = true;
             report.error_frame = Some(conflict_frame);
         }
-        if let Some(event) = self.http_exchange_event(framing) {
+        if let Some(event) = message.exchange {
             self.complete_http_message(event, false, report);
         }
         self.consume(covered);
@@ -1939,13 +1906,17 @@ impl StreamBuffer {
                 return;
             }
             let head_hint = self.use_head_hint(state.head_hint, report);
-            let http_framing = if ulp == Ulp::Http {
+            let http_message = if ulp == Ulp::Http {
                 self.scan_http_prefix();
-                self.http_framing(head_hint)
+                self.http_message(head_hint)
             } else {
                 None
             };
-            let extent = self.frame_length(ulp, state.fin_end, http_framing);
+            let extent = self.frame_length(
+                ulp,
+                state.fin_end,
+                http_message.map(|message| message.framing),
+            );
             let (length, continuation, last) = match extent {
                 FrameLength::NeedMore => {
                     self.add_partial(ulp, segment_sequence, payload, None, state, report);
@@ -1960,7 +1931,7 @@ impl StreamBuffer {
                 FrameLength::Oversized { length, reason } => {
                     report.oversized = Some(reason);
                     report.error_frame = Some(frame);
-                    let event = http_framing.and_then(|framing| self.http_exchange_event(framing));
+                    let event = http_message.and_then(|message| message.exchange);
                     if length > 0 && self.covered_prefix() >= length {
                         self.report_http_skip(event, head_hint, report);
                         self.consume(length);
@@ -1976,10 +1947,10 @@ impl StreamBuffer {
                 FrameLength::FatalOversized(label) => {
                     report.oversized = Some(label);
                     report.error_frame = Some(frame);
-                    if let Some(framing) = http_framing
-                        && framing.body == BodyPlan::Tunnel
+                    if let Some(message) = http_message
+                        && message.framing.body == BodyPlan::Tunnel
                     {
-                        self.report_http_skip(self.http_exchange_event(framing), head_hint, report);
+                        self.report_http_skip(message.exchange, head_hint, report);
                     }
                     self.clear();
                     self.refused = true;
@@ -2017,9 +1988,8 @@ impl StreamBuffer {
                 });
             let pdu_size =
                 |exposed: bool| exposed.then(|| u32::try_from(length).unwrap_or(u32::MAX));
-            let http_framing = http_framing.filter(|_| !continuation);
-            if let Some(event) = http_framing.and_then(|framing| self.http_exchange_event(framing))
-            {
+            let http_message = http_message.filter(|_| !continuation);
+            if let Some(event) = http_message.and_then(|message| message.exchange) {
                 self.complete_http_message(event, head_hint, report);
             }
             if standalone {
@@ -2031,7 +2001,7 @@ impl StreamBuffer {
                         data: Bytes::from(bytes),
                         offset,
                         pdu_size: pdu_size(ulp.standalone_pdu_size()),
-                        http_framing,
+                        http_message,
                         fin: state.fin,
                     });
                 }
@@ -2064,7 +2034,7 @@ impl StreamBuffer {
                     },
                     segment_data: piece,
                     pdu_size: pdu_size(ulp.reassembled_pdu_size()),
-                    http_framing,
+                    http_message,
                     fin: state.fin,
                 });
             }
@@ -2103,17 +2073,6 @@ impl StreamBuffer {
                     .contiguous_before
                     .saturating_sub(head_after_consume.saturating_sub(length));
             }
-        }
-    }
-
-    fn http_exchange_event(&self, framing: HttpFraming) -> Option<HttpExchangeEvent> {
-        match self.http_start? {
-            HttpStart::Request(_) if framing.answered_request => None,
-            HttpStart::Request(answer) => Some(HttpExchangeEvent::Request(answer)),
-            HttpStart::Response(status) => Some(HttpExchangeEvent::Response {
-                status,
-                opens_tunnel: framing.body == BodyPlan::Tunnel,
-            }),
         }
     }
 
@@ -2171,7 +2130,7 @@ impl StreamBuffer {
     }
 
     fn has_head_hint(&self) -> bool {
-        (!self.head_answered && matches!(self.http_start, Some(HttpStart::Request(Answer::Head))))
+        (!self.head_answered && self.http_start == Some(MessageStart::Request(Answer::Head)))
             || matches!(
                 self.pending_skip.and_then(|skip| skip.event),
                 Some(HttpExchangeEvent::Request(Answer::Head))
@@ -2186,17 +2145,23 @@ impl StreamBuffer {
         }
     }
 
-    fn http_framing(&self, head_hint: bool) -> Option<HttpFraming> {
+    /// The framing and exchange event of the message at the window's
+    /// front, once its header section is buffered.
+    fn http_message(&self, head_hint: bool) -> Option<HttpMessageFrame> {
         let answer = if head_hint {
             Answer::Head
         } else {
             self.http_request.answer()
         };
-        Some(HttpFraming {
+        let framing = HttpFraming {
             header_len: self.relative_header_end()?,
             body: self.header_framing?.body_plan(answer),
-            answered_request: self.head_answered,
-        })
+        };
+        let exchange = match self.http_start {
+            Some(MessageStart::Request(_)) if self.head_answered => None,
+            start => start.map(|start| start.event(answer)),
+        };
+        Some(HttpMessageFrame { framing, exchange })
     }
 
     /// Forget the cached HTTP framing scans for the pending window.
@@ -2239,12 +2204,7 @@ impl StreamBuffer {
                     self.first_newline = Some(newline);
                     self.http_start = self.data.get(self.head..newline).and_then(|line| {
                         let line = line.strip_suffix(b"\r").unwrap_or(line);
-                        match parse_start_line(line)? {
-                            StartLine::Request { method, .. } => {
-                                Some(HttpStart::Request(Answer::for_method(method)))
-                            }
-                            StartLine::Response { code, .. } => Some(HttpStart::Response(code)),
-                        }
+                        parse_start_line(line).as_ref().map(MessageStart::of)
                     });
                 }
                 None => self.newline_scan = end,
@@ -2335,8 +2295,9 @@ impl StreamBuffer {
     /// A close-delimited response is reassembled silently until FIN; its
     /// continuation segments show no HTTP start line.
     fn http_pending_has_body_delimiter(&self, head_hint: bool) -> bool {
-        self.http_framing(head_hint)
-            .is_some_and(|framing| matches!(framing.body, BodyPlan::Fixed(_) | BodyPlan::Chunked))
+        self.http_message(head_hint).is_some_and(|message| {
+            matches!(message.framing.body, BodyPlan::Fixed(_) | BodyPlan::Chunked)
+        })
     }
 
     /// The pending PDU's first line, when one is buffered.
@@ -3095,23 +3056,96 @@ mod tests {
     fn rejected_early_data_drops_its_request_but_keeps_the_tunnel() {
         let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
         let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 8080);
-        let frame = |number| FrameNumbers {
-            display: number,
-            file: number,
-        };
         // A plain request on its own connection is forgotten entirely.
-        session.http_request(key, frame(1), None, Answer::Head, Some("/early"), None);
+        let _ = session.http_exchange(key, request(Answer::Head), || info(1));
         session.discard_early_application(key);
         assert_eq!(session.http_pending_answer(key), Answer::Other);
 
         // Beneath TLS inside a CONNECT tunnel, the 0-RTT request goes but the
         // tunnel the plaintext exchange opened stays.
-        session.http_request(key, frame(2), None, Answer::Connect, Some("h:443"), None);
-        let _ = session.http_response(key, 200, true);
-        session.http_request(key, frame(4), None, Answer::Head, Some("/early"), None);
+        let _ = session.http_exchange(key, request(Answer::Connect), || info(2));
+        let _ = session.http_exchange(key, response(200, true), || info(0));
+        let _ = session.http_exchange(key, request(Answer::Head), || info(4));
         session.discard_early_application(key);
         assert_eq!(session.http_pending_answer(key), Answer::Other);
         assert!(session.http_tunnel(key));
+    }
+
+    fn request(answer: Answer) -> HttpExchangeEvent {
+        HttpExchangeEvent::Request(answer)
+    }
+
+    fn response(status: u32, opens_tunnel: bool) -> HttpExchangeEvent {
+        HttpExchangeEvent::Response {
+            status,
+            opens_tunnel,
+        }
+    }
+
+    fn info(frame: u64) -> HttpRequestInfo {
+        HttpRequestInfo {
+            frame,
+            file: frame,
+            time: None,
+            uri: Some(format!("/{frame}")),
+            full_uri: None,
+        }
+    }
+
+    #[test]
+    fn a_conversation_pairs_each_final_answer_with_its_request() {
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 80);
+        let unused = || unreachable!("a response builds no request");
+        assert!(
+            session
+                .http_exchange(key, response(200, false), unused)
+                .is_none()
+        );
+        assert_eq!(
+            session.http.len(),
+            0,
+            "an unanswered response keeps no state"
+        );
+
+        assert!(
+            session
+                .http_exchange(key, request(Answer::Head), || info(3))
+                .is_none()
+        );
+        assert_eq!(session.http_pending_answer(key), Answer::Head);
+        let early = session.http_exchange(key, response(103, false), unused);
+        assert_eq!(early.and_then(|request| request.uri), Some("/3".into()));
+        let last = session.http_exchange(key, response(200, false), unused);
+        assert_eq!(last.map(|request| request.frame), Some(3));
+        assert_eq!(session.http_pending_answer(key), Answer::Other);
+        assert_eq!(session.http.len(), 0, "a consumed request leaves nothing");
+    }
+
+    #[test]
+    fn a_tunnel_outlives_its_request_and_a_suspended_budget_records_nothing() {
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 3128);
+        // A 2xx CONNECT answer opens the tunnel even when its request was
+        // not captured (RFC 9110 section 9.3.6).
+        assert!(
+            session
+                .http_exchange(key, response(200, true), || info(0))
+                .is_none()
+        );
+        assert!(session.http_tunnel(key));
+
+        // A quoted header decodes with the state suspended.
+        let mut quoted = SessionState::new(DEFAULT_STATE_BUDGET);
+        let _ = quoted.set_suspended(true);
+        let unused = || unreachable!("a suspended state builds no request");
+        assert!(
+            quoted
+                .http_exchange(key, request(Answer::Head), unused)
+                .is_none()
+        );
+        let _ = quoted.set_suspended(false);
+        assert_eq!(quoted.http_pending_answer(key), Answer::Other);
     }
 
     #[test]
@@ -4327,8 +4361,11 @@ mod tests {
         assert!(matches!(
             response.actions.as_slice(),
             [PduAction::Standalone {
-                http_framing: Some(HttpFraming {
-                    body: BodyPlan::Empty,
+                http_message: Some(HttpMessageFrame {
+                    framing: HttpFraming {
+                        body: BodyPlan::Empty,
+                        ..
+                    },
                     ..
                 }),
                 ..
@@ -4351,10 +4388,7 @@ mod tests {
         assert!(matches!(
             request.actions.as_slice(),
             [PduAction::Reassembled {
-                http_framing: Some(HttpFraming {
-                    answered_request: true,
-                    ..
-                }),
+                http_message: Some(HttpMessageFrame { exchange: None, .. }),
                 ..
             }]
         ));
@@ -4373,10 +4407,57 @@ mod tests {
             report.actions.as_slice(),
             [
                 PduAction::Standalone { data: get, .. },
-                PduAction::Standalone { http_framing: Some(HttpFraming { body: BodyPlan::Empty, .. }), .. },
+                PduAction::Standalone {
+                    http_message: Some(HttpMessageFrame {
+                        framing: HttpFraming { body: BodyPlan::Empty, .. },
+                        ..
+                    }),
+                    ..
+                },
             ] if get.as_slice() == GET_RESPONSE
         ));
         assert!(report.answered_head_hint);
+    }
+
+    /// The exchange event each emitted HTTP/1.x message carries.
+    fn exchange_events(report: &ReassemblyReport) -> Vec<Option<HttpExchangeEvent>> {
+        report
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PduAction::Standalone { http_message, .. }
+                | PduAction::Reassembled { http_message, .. } => {
+                    http_message.map(|message| message.exchange)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_complete_message_carries_its_exchange_event() {
+        let mut exchange = HttpExchange::new();
+        let request = exchange.send(0, CONNECT);
+        assert_eq!(
+            exchange_events(&request),
+            [Some(HttpExchangeEvent::Request(Answer::Connect))]
+        );
+        let early = exchange.send(1, b"HTTP/1.1 100 Continue\r\n\r\n");
+        assert_eq!(
+            exchange_events(&early),
+            [Some(HttpExchangeEvent::Response {
+                status: 100,
+                opens_tunnel: false,
+            })]
+        );
+        let answer = exchange.send(1, b"HTTP/1.1 200 Connection established\r\n\r\n");
+        assert_eq!(
+            exchange_events(&answer),
+            [Some(HttpExchangeEvent::Response {
+                status: 200,
+                opens_tunnel: true,
+            })]
+        );
     }
 
     #[test]
@@ -4505,8 +4586,11 @@ mod tests {
         assert!(matches!(
             response.actions.as_slice(),
             [PduAction::Standalone {
-                http_framing: Some(HttpFraming {
-                    body: BodyPlan::Empty,
+                http_message: Some(HttpMessageFrame {
+                    framing: HttpFraming {
+                        body: BodyPlan::Empty,
+                        ..
+                    },
                     ..
                 }),
                 ..
@@ -4577,7 +4661,10 @@ mod tests {
                 },
                 PduAction::Standalone {
                     data,
-                    http_framing: Some(HttpFraming { body: BodyPlan::Fixed(5), .. }),
+                    http_message: Some(HttpMessageFrame {
+                        framing: HttpFraming { body: BodyPlan::Fixed(5), .. },
+                        ..
+                    }),
                     ..
                 },
             ] if data.ends_with(b"hello")

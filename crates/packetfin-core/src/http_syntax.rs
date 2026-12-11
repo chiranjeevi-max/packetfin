@@ -21,8 +21,6 @@
 //! header section. Where the expected output framed these message shapes
 //! differently, the difference is recorded as a deviation row.
 
-use crate::http_exchange::Answer;
-
 /// Header bytes both consumers accept for one message.
 ///
 /// [`HeaderBudget`] charges the start line, every field line and the empty line
@@ -256,6 +254,34 @@ impl HeaderBudget {
     }
 }
 
+/// The method facts of the request a response answers.
+///
+/// A response to HEAD carries no body, and a successful response to CONNECT
+/// turns the connection into a tunnel (RFC 9112 section 6.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Answer {
+    #[default]
+    Other,
+    Head,
+    Connect,
+}
+
+impl Answer {
+    pub(crate) fn for_method(method: &str) -> Self {
+        // HTTP method tokens are case-sensitive (RFC 9110 section 9.1).
+        match method {
+            "HEAD" => Self::Head,
+            "CONNECT" => Self::Connect,
+            _ => Self::Other,
+        }
+    }
+
+    /// Any 2xx answer to CONNECT opens the tunnel (RFC 9110 section 9.3.6).
+    pub(crate) fn opens_tunnel(self, status: u32) -> bool {
+        self == Self::Connect && (200..300).contains(&status)
+    }
+}
+
 /// The body-length facts of one HTTP/1.x header block (RFC 9112 section 6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Framing {
@@ -422,8 +448,6 @@ impl Framing {
 pub(crate) struct HttpFraming {
     pub(crate) header_len: usize,
     pub(crate) body: BodyPlan,
-    /// A final response already used this request's tentative HEAD hint.
-    pub(crate) answered_request: bool,
 }
 
 /// How the bytes after the header section are delimited (RFC 9112 section
@@ -859,6 +883,15 @@ mod tests {
 
     fn plan(block: &[u8], answer: Answer) -> BodyPlan {
         framing(block).body_plan(answer)
+    }
+
+    #[test]
+    fn only_uppercase_head_and_connect_change_response_framing() {
+        assert_eq!(Answer::for_method("HEAD"), Answer::Head);
+        assert_eq!(Answer::for_method("CONNECT"), Answer::Connect);
+        for method in ["head", "connect", "GET"] {
+            assert_eq!(Answer::for_method(method), Answer::Other);
+        }
     }
 
     #[test]

@@ -3,12 +3,13 @@
 //! The parser reads a request or status line, a bounded header block and a
 //! message body (RFC 7230 sections 3, 3.3.2 and 4.1).
 //!
-//! A response matches the conversation's most recent request, even when that
-//! request already carries a final response, so a pipelined capture
-//! attributes the second response to the wrong request. That association
-//! drives `http.request_in` and `http.time` and does not follow RFC 7230
-//! response ordering. `http.response_in` points forward, so the recording
-//! pass stores it as an annotation for the output pass.
+//! A conversation keeps one outstanding request: a later request replaces it,
+//! an informational response leaves it outstanding and the first final
+//! response consumes it (RFC 9112 section 9.2). A pipelined capture therefore
+//! pairs its first response with its last request, where RFC 9112 section
+//! 9.3.2 pairs them in order. That pairing drives `http.request_in` and
+//! `http.time`. `http.response_in` points forward, so the recording pass
+//! stores it as an annotation for the output pass.
 //!
 //! TCP reassembly hands over complete messages, so bodies may span segments.
 //! A response without a length delimiter arrives only when the direction's
@@ -19,13 +20,13 @@
 use crate::decode::DecodeContext;
 use crate::export::ObjectName;
 use crate::fields;
-use crate::http_exchange::{Answer, HttpExchangeEvent};
+use crate::http_exchange::{HttpExchangeEvent, MessageStart};
 use crate::http_syntax::{
-    BodyPlan, ChunkInvalid, ChunkScanner, ChunkStep, Framing, HeaderBudget, HeaderLine,
+    Answer, BodyPlan, ChunkInvalid, ChunkScanner, ChunkStep, Framing, HeaderBudget, HeaderLine,
     HttpFraming, StartLine, content_length_value, continuation_at, next_line, parse_header_line,
     parse_start_line,
 };
-use crate::state::{ConversationKey, HttpPdu};
+use crate::state::{ConversationKey, HttpMessageFrame, HttpPdu, HttpRequestInfo};
 use crate::tree::{Bytes, ExpertInfo, Group, HexShowname, Node, Range, Severity, Value};
 
 /// Unnamed start-line or chunk field, which PDML prints with `name=""`.
@@ -151,17 +152,13 @@ pub(crate) fn decode_pdu(
     source: Option<&Bytes>,
     excess: bool,
 ) {
-    if let Some(framing) = pdu.framing {
+    if let Some(frame) = pdu.message {
         decode_messages(
             context,
             parent,
             pdu.data,
             base,
-            Some(FramedMessage {
-                framing,
-                fin,
-                source,
-            }),
+            Some(FramedMessage { frame, fin, source }),
         );
     } else if !context.quoted
         && !inside_raw_tunnel(context, conversation(context))
@@ -184,7 +181,7 @@ pub(crate) fn decode_pdu(
 }
 
 struct FramedMessage<'a> {
-    framing: HttpFraming,
+    frame: HttpMessageFrame,
     fin: bool,
     source: Option<&'a Bytes>,
 }
@@ -211,26 +208,24 @@ fn decode_messages(
     if inside_raw_tunnel(context, conversation) {
         return;
     }
+    // A quoted message is a copy and never joins the exchange.
+    let exchange = conversation.filter(|_| !context.quoted);
     let mut offset = 0_usize;
     let mut info = String::new();
     let mut decoded = false;
     let export = context.objects.is_some();
-    let track_exchange = !context.quoted
-        && framed
-            .as_ref()
-            .is_none_or(|pdu| !pdu.framing.answered_request);
     while offset < data.len() {
         let message_base = base.saturating_add(offset);
-        let answer = conversation
-            .filter(|_| !context.quoted && framed.is_none())
+        let answer = exchange
+            .filter(|_| framed.is_none())
             .map_or(Answer::Other, |key| context.state.http_pending_answer(key));
-        let mut message = match parse_message(
+        let parsed = parse_message(
             data.get(offset..).unwrap_or(&[]),
             message_base,
             &MessageOptions {
                 tls_plaintext: context.tls_plaintext,
                 answer,
-                framing: framed.as_ref().map(|pdu| pdu.framing),
+                framing: framed.as_ref().map(|pdu| pdu.frame.framing),
                 export,
                 fin: framed.as_ref().is_some_and(|pdu| pdu.fin),
                 source: framed
@@ -238,15 +233,25 @@ fn decode_messages(
                     .and_then(|pdu| pdu.source)
                     .map(|bytes| (bytes, offset)),
             },
-        ) {
+        );
+        let (start, request) = match &parsed {
+            Some(Parsed::Message(message)) => (Some(message.start), message.request.as_ref()),
+            Some(Parsed::Refused { start, .. }) => (Some(*start), None),
+            None => (None, None),
+        };
+        // The framer's event stands even when the decoder cannot read the
+        // message it delimited.
+        let event = match &framed {
+            Some(pdu) => pdu.frame.exchange,
+            None => start.map(|start| start.event(answer)),
+        };
+        let matched = exchange
+            .zip(event)
+            .and_then(|(key, event)| record_exchange(context, key, event, request));
+        let mut message = match parsed {
             Some(Parsed::Message(message)) => *message,
-            Some(Parsed::Refused { consumed, event }) if consumed > 0 => {
+            Some(Parsed::Refused { consumed, .. }) if consumed > 0 => {
                 // The header budget limits display, not the message extent.
-                if let Some(key) = conversation
-                    && track_exchange
-                {
-                    record_refused(context, key, event);
-                }
                 offset = offset.saturating_add(consumed);
                 continue;
             }
@@ -259,11 +264,8 @@ fn decode_messages(
                 .push(fields::HTTP_PROTOCOL.filter_name);
         }
         decoded = true;
-        let mut matched = None;
-        if let Some(key) = conversation
-            && track_exchange
-        {
-            matched = record_state(context, key, &mut message);
+        if let Some(matched) = &matched {
+            link_response(context, &mut message, matched);
         }
         if context.objects.is_some() {
             context.http_last_uri = match (&message.request, matched.as_ref()) {
@@ -368,9 +370,9 @@ struct HttpMessage {
     node: Node,
     info: String,
     consumed: usize,
+    start: MessageStart,
     request: Option<RequestMeta>,
     response_code: Option<u32>,
-    opens_tunnel: bool,
     /// Present when a Content-Type header was decoded, even if it is empty.
     content_type: Option<String>,
     /// Present when a Content-Encoding header was decoded, even if empty.
@@ -381,7 +383,6 @@ struct HttpMessage {
 struct RequestMeta {
     uri: String,
     full_uri: Option<String>,
-    method: String,
 }
 
 /// Options controlling one message parse.
@@ -403,18 +404,8 @@ enum Parsed {
     /// aligned with the wire as the reassembler frames it.
     Refused {
         consumed: usize,
-        event: HttpExchangeEvent,
+        start: MessageStart,
     },
-}
-
-fn exchange_event(start_line: &StartLine<'_>, plan: BodyPlan) -> HttpExchangeEvent {
-    match start_line {
-        StartLine::Request { method, .. } => HttpExchangeEvent::Request(Answer::for_method(method)),
-        StartLine::Response { code, .. } => HttpExchangeEvent::Response {
-            status: *code,
-            opens_tunnel: plan == BodyPlan::Tunnel,
-        },
-    }
 }
 
 /// Parse one message, or return `None` when it does not fit the segment.
@@ -424,9 +415,10 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
     let export = options.export;
     let fin = options.fin;
     let source = options.source;
-    let (start, start_end) = next_line(data, 0)?;
-    let start_line = parse_start_line(start)?;
-    let start_text = std::str::from_utf8(start).ok()?;
+    let (first_line, start_end) = next_line(data, 0)?;
+    let start_line = parse_start_line(first_line)?;
+    let start_text = std::str::from_utf8(first_line).ok()?;
+    let start = MessageStart::of(&start_line);
 
     let mut headers: Vec<HeaderLine<'_>> = Vec::new();
     let mut budget = HeaderBudget::default();
@@ -463,7 +455,7 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
         if refused {
             return Some(Parsed::Refused {
                 consumed: data.len(),
-                event: exchange_event(&start_line, framed.body),
+                start,
             });
         }
     }
@@ -471,7 +463,7 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
         // The retained lines stopped at the cap; framing needs every field.
         Framing::of_block(data.get(..offset)?)
     } else {
-        Framing::of(start, headers.iter().copied())
+        Framing::of(first_line, headers.iter().copied())
     };
     let plan = options
         .framing
@@ -591,10 +583,7 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
         }
     }
     if refused {
-        return Some(Parsed::Refused {
-            consumed,
-            event: exchange_event(&start_line, plan),
-        });
+        return Some(Parsed::Refused { consumed, start });
     }
 
     let message_end = if bodyless_tunnel { offset } else { consumed };
@@ -652,7 +641,6 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             request = Some(RequestMeta {
                 uri: uri.to_string(),
                 full_uri: full_uri.clone(),
-                method: method.to_string(),
             });
             info.push_str(start_text);
             info.push(' ');
@@ -817,9 +805,9 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             node,
             info,
             consumed: data.len(),
+            start,
             request,
             response_code,
-            opens_tunnel,
             content_type,
             content_encoding,
             body: (!bodyless_tunnel).then(|| Body {
@@ -901,9 +889,9 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
         node,
         info,
         consumed,
+        start,
         request,
         response_code,
-        opens_tunnel,
         content_type,
         content_encoding,
         body,
@@ -1320,116 +1308,90 @@ fn conversation(context: &DecodeContext<'_>) -> Option<ConversationKey> {
         .map(|(key, _)| key)
 }
 
+/// Apply a message the framer delimited but the decoder never reads.
 pub(crate) fn observe_skipped(context: &mut DecodeContext<'_>, event: HttpExchangeEvent) {
     if !context.quoted
         && context.options.policy.enabled(fields::Protocol::Http)
         && let Some(key) = conversation(context)
     {
-        record_refused(context, key, event);
+        let _ = record_exchange(context, key, event, None);
     }
 }
 
-/// Track exchanges for messages that exceed a decoding limit.
-fn record_refused(context: &mut DecodeContext<'_>, key: ConversationKey, event: HttpExchangeEvent) {
-    match event {
-        HttpExchangeEvent::Request(answer) => context.state.http_request(
-            key,
-            crate::state::FrameNumbers {
-                display: context.frame.number,
-                file: context.frame.file_number,
-            },
-            context.frame.timestamp,
-            answer,
-            None,
-            None,
-        ),
-        HttpExchangeEvent::Response {
-            status,
-            opens_tunnel,
-        } => {
-            let _ = context.state.http_response(key, status, opens_tunnel);
-        }
-    }
-}
-
-/// Record the message in the conversation state and add the link fields.
+/// Apply one complete message to the conversation and return the request a
+/// response answers.
 ///
-/// Returns the request a response matched so object export can name the body
-/// from its URI.
-fn record_state(
+/// `request` describes a request the decoder read. One it could not read is
+/// still recorded, without a URI, so that its response pairs with it.
+fn record_exchange(
     context: &mut DecodeContext<'_>,
-    key: crate::state::ConversationKey,
+    key: ConversationKey,
+    event: HttpExchangeEvent,
+    request: Option<&RequestMeta>,
+) -> Option<HttpRequestInfo> {
+    let frame = context.frame;
+    context.state.http_exchange(key, event, || HttpRequestInfo {
+        frame: frame.number,
+        file: frame.file_number,
+        time: frame.timestamp,
+        uri: request.map(|request| request.uri.clone()),
+        full_uri: request.and_then(|request| request.full_uri.clone()),
+    })
+}
+
+/// Link a decoded response to the request it answers.
+fn link_response(
+    context: &mut DecodeContext<'_>,
     message: &mut HttpMessage,
-) -> Option<crate::state::HttpRequestInfo> {
-    let frame = context.frame.number;
+    matched: &HttpRequestInfo,
+) {
     let file = context.frame.file_number;
-    let time = context.frame.timestamp;
-    if let Some(request) = &message.request {
-        context.state.http_request(
-            key,
-            crate::state::FrameNumbers {
-                display: frame,
-                file,
-            },
-            time,
-            Answer::for_method(&request.method),
-            Some(&request.uri),
-            request.full_uri.as_deref(),
+    let delay = match (matched.time, context.frame.timestamp) {
+        (Some(request), Some(response)) => Some(crate::state::elapsed_nanos(request, response)),
+        _ => None,
+    };
+    if context.pass == crate::state::PassMode::First {
+        let annotations = context.state.annotations_mut();
+        if let Some(delay) = delay {
+            annotations.link_response(file, matched.file, delay);
+        }
+        annotations.link_response_in(matched.file, file);
+    }
+    let base = message.node.range.offset;
+    // The output pass reads these links from the recording pass, so it must
+    // not add a second occurrence the annotations will duplicate.
+    if context.pass != crate::state::PassMode::Second {
+        message.node.add_field(
+            &fields::HTTP_REQUEST_IN,
+            Range::new(base, 0),
+            Value::Uint32(u32::try_from(matched.frame).unwrap_or(u32::MAX)),
         );
-    }
-    if let Some(code) = message.response_code {
-        let matched = context
-            .state
-            .http_response(key, code, message.opens_tunnel)?;
-        let delay = match (matched.time, time) {
-            (Some(request), Some(response)) => Some(crate::state::elapsed_nanos(request, response)),
-            _ => None,
-        };
-        if context.pass == crate::state::PassMode::First {
-            let annotations = context.state.annotations_mut();
-            if let Some(delay) = delay {
-                annotations.link_response(file, matched.file, delay);
-            }
-            annotations.link_response_in(matched.file, file);
-        }
-        let base = message.node.range.offset;
-        // The output pass reads these links from the recording pass, so it
-        // must not add a second occurrence the annotations will duplicate.
-        if context.pass != crate::state::PassMode::Second {
+        if let Some(delay) = delay {
             message.node.add_field(
-                &fields::HTTP_REQUEST_IN,
+                &fields::HTTP_TIME,
                 Range::new(base, 0),
-                Value::Uint32(u32::try_from(matched.frame).unwrap_or(u32::MAX)),
+                Value::RelativeTime(delay),
             );
-            if let Some(delay) = delay {
-                message.node.add_field(
-                    &fields::HTTP_TIME,
-                    Range::new(base, 0),
-                    Value::RelativeTime(delay),
-                );
-            }
         }
-        if let Some(uri) = &matched.uri {
-            let field = message.node.add_field(
-                &fields::HTTP_REQUEST_URI,
-                Range::new(base, 0),
-                Value::String(uri.clone()),
-            );
-            field.generated = true;
-            field.showname = Some(format!("Request URI: {uri}"));
-        }
-        if let Some(full_uri) = &matched.full_uri {
-            let field = message.node.add_field(
-                &fields::HTTP_REQUEST_FULL_URI,
-                Range::new(base, 0),
-                Value::String(full_uri.clone()),
-            );
-            field.generated = true;
-            field.showname = Some(format!("Full request URI: {full_uri}"));
-        }
-        return Some(matched);
     }
-    None
+    if let Some(uri) = &matched.uri {
+        let field = message.node.add_field(
+            &fields::HTTP_REQUEST_URI,
+            Range::new(base, 0),
+            Value::String(uri.clone()),
+        );
+        field.generated = true;
+        field.showname = Some(format!("Request URI: {uri}"));
+    }
+    if let Some(full_uri) = &matched.full_uri {
+        let field = message.node.add_field(
+            &fields::HTTP_REQUEST_FULL_URI,
+            Range::new(base, 0),
+            Value::String(full_uri.clone()),
+        );
+        field.generated = true;
+        field.showname = Some(format!("Full request URI: {full_uri}"));
+    }
 }
 
 /// Content coding decoded before exporting a body.

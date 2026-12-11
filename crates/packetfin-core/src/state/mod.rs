@@ -55,9 +55,7 @@ use sequence::SequenceCache;
 pub(crate) use sequence::{SequenceKey, SequenceState};
 pub(crate) use snmp::{SnmpTransaction, SnmpTransactionKey};
 use stream::{DnsConversation, HttpConversation, TlsConversation, TlsHandshake};
-pub(crate) use stream::{
-    DnsRequestOutcome, DnsResponseOutcome, FrameNumbers, HttpRequestInfo, elapsed_nanos,
-};
+pub(crate) use stream::{DnsRequestOutcome, DnsResponseOutcome, HttpRequestInfo, elapsed_nanos};
 use template::TemplateCache;
 pub(crate) use template::{
     ExporterAddress, MAX_TEMPLATE_FIELDS, TemplateEntry, TemplateField, TemplateKey, TemplateKind,
@@ -133,8 +131,18 @@ pub struct StreamKey {
 pub struct HttpPdu<'a> {
     /// Captured bytes of the PDU, including any in-segment tunnel data.
     pub data: &'a [u8],
-    /// No framing for a continuation PDU.
-    pub(crate) framing: Option<crate::http_syntax::HttpFraming>,
+    /// The framer's reading of a complete message; none for a continuation.
+    pub(crate) message: Option<HttpMessageFrame>,
+}
+
+/// How the stream framer delimited one complete HTTP/1.x message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HttpMessageFrame {
+    pub(crate) framing: crate::http_syntax::HttpFraming,
+    /// What the message did to its exchange. None when its first line is
+    /// not a start line, or for a request the peer answered before it
+    /// completed.
+    pub(crate) exchange: Option<crate::http_exchange::HttpExchangeEvent>,
 }
 
 /// Receives the payload facts a follow statistic needs.

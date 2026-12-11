@@ -116,16 +116,21 @@ enum Delimited {
     },
 }
 
-/// Where the stream's end stands against the covered window.
+/// Where the stream's end stands against the covered window, as the segment
+/// being inserted shows it: only a segment that carries FIN places the end.
 #[derive(Clone, Copy, Debug)]
 enum StreamEnd {
-    /// FIN arrived and the covered prefix reaches it, at this offset.
+    /// The segment carries FIN, and the covered prefix reaches it at this
+    /// offset.
     Reached(usize),
-    /// FIN arrived, but bytes before it are still missing.
+    /// The segment carries FIN, but bytes before it are still missing. The
+    /// segment that later fills them carries no FIN, so the end then reads
+    /// as [`Self::Open`].
     Unreached,
-    /// No FIN yet, and the window can still grow.
+    /// The segment carries no FIN, and the window can still grow.
     Open,
-    /// No FIN yet, and the window already holds the reassembly limit.
+    /// The segment carries no FIN, and the window already holds the
+    /// reassembly limit.
     Full,
 }
 
@@ -170,11 +175,10 @@ impl Http1Framer {
     }
 
     /// The message at the front of `window`, which ends at the stream's FIN,
-    /// that a FIN arriving without data ends: a response whose framing ends
-    /// it at the close (RFC 9112 section 6.3 cases 5 and 8).
-    ///
-    /// Any other message keeps waiting for bytes, as in the expected output; a
-    /// FIN that arrives with data ends it through [`Self::frame`] instead.
+    /// that a FIN arriving without data ends: one whose framing ends it at the
+    /// close, which only a response's can (RFC 9112 section 6.3 cases 5 and
+    /// 8). Any other message keeps waiting for bytes, as in the expected
+    /// output.
     pub(super) fn frame_at_close(
         &mut self,
         window: &[u8],
@@ -186,7 +190,7 @@ impl Http1Framer {
                 end: end @ MessageEnd::Close,
                 header_end,
                 message,
-            } if matches!(message.event, Some(HttpExchangeEvent::Response { .. })) => {
+            } => {
                 let stream = StreamEnd::Reached(covered);
                 Some((length(end, header_end, stream, covered), message))
             }
@@ -427,8 +431,7 @@ fn length(end: MessageEnd, header_end: usize, stream: StreamEnd, covered: usize)
         (MessageEnd::Pending, StreamEnd::Full) | (MessageEnd::TooLarge, _) => {
             FrameLength::FatalOversized(label)
         }
-        // A broken chunked body ends at the stream's end once that is known,
-        // so a split capture frames it like a one-segment one.
+        // A broken chunked body waits for the bytes before a FIN it has seen.
         (MessageEnd::BrokenChunks, StreamEnd::Unreached) => FrameLength::NeedMore,
         // Otherwise the covered prefix is the message, and the direction
         // stops: no later message boundary can be found.

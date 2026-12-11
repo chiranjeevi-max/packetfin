@@ -26,7 +26,7 @@ use crate::http_syntax::{
     RequestMethod, StartLine, content_length_value, continuation_at, next_line, parse_header_line,
     parse_start_line,
 };
-use crate::state::{ConversationKey, HttpMessageFrame, HttpRequestInfo, PduBytes, StreamPdu};
+use crate::state::{ConversationKey, HttpMessageFrame, HttpRequestInfo, StreamPdu};
 use crate::tree::{Bytes, ExpertInfo, Group, HexShowname, Node, Range, Severity, Value};
 
 /// Unnamed start-line or chunk field, which PDML prints with `name=""`.
@@ -250,10 +250,7 @@ fn decode_framed(
             body: BodyFraming::Framed(frame.framing.body),
             export: context.objects.is_some(),
             fin: pdu.fin,
-            source: match pdu.bytes {
-                PduBytes::Shared(buffer) => Some((buffer, 0)),
-                PduBytes::Borrowed(_) => None,
-            },
+            source: Some((pdu.bytes, 0)),
         },
     );
     let request = parsed.as_ref().and_then(Parsed::request);

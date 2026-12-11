@@ -141,7 +141,8 @@ pub struct HttpPdu<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct StreamPdu<'a> {
     /// The PDU's captured bytes, including any in-segment tunnel data.
-    pub(crate) bytes: PduBytes<'a>,
+    /// Decoded bodies share them instead of copying.
+    pub(crate) bytes: &'a crate::tree::Bytes,
     /// The segment completing the PDU carried FIN.
     pub(crate) fin: bool,
     /// The PDU starts after other bytes of its segment.
@@ -153,10 +154,7 @@ pub(crate) struct StreamPdu<'a> {
 impl<'a> StreamPdu<'a> {
     /// The PDU's captured bytes.
     pub(crate) fn data(self) -> &'a [u8] {
-        match self.bytes {
-            PduBytes::Shared(buffer) => buffer.as_slice(),
-            PduBytes::Borrowed(data) => data,
-        }
+        self.bytes.as_slice()
     }
 
     /// The PDU as a stream observer sees it.
@@ -166,15 +164,6 @@ impl<'a> StreamPdu<'a> {
             framing: self.http.map(|message| message.framing),
         }
     }
-}
-
-/// Where a [`StreamPdu`]'s bytes live.
-#[derive(Clone, Copy)]
-pub(crate) enum PduBytes<'a> {
-    /// The reassembly buffer, which decoded bodies share instead of copying.
-    Shared(&'a crate::tree::Bytes),
-    /// A slice of one captured segment.
-    Borrowed(&'a [u8]),
 }
 
 /// How the stream framer delimited one complete HTTP/1.x message.

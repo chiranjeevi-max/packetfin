@@ -24,7 +24,7 @@ use crate::fields::Protocol;
 use crate::state::{
     ConversationKey, PduAction, TcpAnalysisOptions, TcpObservation, TcpPacketState, TcpSegment, Ulp,
 };
-use crate::state::{HttpPdu, PduBytes, StreamAddress, StreamKey, StreamPdu};
+use crate::state::{HttpPdu, StreamAddress, StreamKey, StreamPdu};
 use crate::tree::{ExpertInfo, Field, Group, Node, Range, RawField, RawSource, Severity, Value};
 
 const MIN_HEADER_LENGTH: usize = 20;
@@ -1610,7 +1610,7 @@ fn decode_stream_pdus(
                     break;
                 }
                 let framed = StreamPdu {
-                    bytes: PduBytes::Borrowed(data),
+                    bytes: data,
                     fin: *fin,
                     excess: *offset > 0,
                     http: *http_message,
@@ -1645,7 +1645,7 @@ fn decode_stream_pdus(
                     None
                 };
                 let framed = StreamPdu {
-                    bytes: PduBytes::Shared(&pdu.data),
+                    bytes: &pdu.data,
                     fin: *fin,
                     excess: false,
                     http: *http_message,

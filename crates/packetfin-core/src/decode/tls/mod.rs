@@ -30,7 +30,7 @@ use crate::decode::DecodeContext;
 use crate::decode::bytes::{hex_lower, read_u16_be, read_u24_be, read_u32_be};
 use crate::decode::http;
 use crate::fields;
-use crate::state::{ConversationKey, PduAction, PduBytes, PlaintextAlpn, StreamPdu};
+use crate::state::{ConversationKey, PduAction, PlaintextAlpn, StreamPdu};
 use crate::tree::{Field, Node, Range, RawField, RawSource, Value};
 
 use self::cipher::{Suite, suite};
@@ -823,7 +823,7 @@ fn decode_plaintext_actions(
             crate::decode::http2::decode(context, parent, &data, 0);
         } else {
             let pdu = StreamPdu {
-                bytes: PduBytes::Borrowed(&data),
+                bytes: &data,
                 fin,
                 excess: false,
                 http: message,

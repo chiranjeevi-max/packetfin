@@ -9,7 +9,7 @@
 //! byte per segment is still read once.
 
 use super::{FrameLength, Ulp};
-use crate::http_exchange::{MessageStart, Side};
+use crate::http_exchange::{HttpExchangeEvent, MessageStart, Side};
 use crate::http_syntax::{
     BodyPlan, ChunkScanner, ChunkStep, Framing, HttpFraming, MAX_HEADER_BYTES, RequestMethod,
     continuation, header_section_end, parse_start_line, probe_start,
@@ -82,6 +82,20 @@ enum MessageEnd {
     Unframed,
 }
 
+/// What the framer found at the front of a window.
+enum Delimited {
+    /// Bytes that cannot begin a message.
+    Continuation,
+    /// A message whose header section has not ended.
+    Unterminated,
+    /// A message whose header section ends at `header_end`.
+    Message {
+        end: MessageEnd,
+        header_end: usize,
+        message: HttpMessageFrame,
+    },
+}
+
 /// Where the stream's end stands against the covered window.
 #[derive(Clone, Copy, Debug)]
 enum StreamEnd {
@@ -117,32 +131,73 @@ impl Http1Framer {
         fin_end: Option<usize>,
         side: &mut Side<'_>,
     ) -> (FrameLength, Option<HttpMessageFrame>) {
-        self.scan(window, side);
         let covered = window.len();
-        if self.continuation == Some(true) {
+        match self.delimit(window, side) {
             // Bytes that cannot begin a message are a "file data"
             // continuation. A complete first line is enough; the continuation
             // consumes the rest of the available bytes.
-            return (FrameLength::Continuation(covered), None);
+            Delimited::Continuation => (FrameLength::Continuation(covered), None),
+            Delimited::Unterminated => (unterminated(covered), None),
+            Delimited::Message {
+                end,
+                header_end,
+                message,
+            } => {
+                let stream = StreamEnd::of(covered, fin_end, Ulp::Http.pdu_limit());
+                (length(end, header_end, stream, covered), Some(message))
+            }
+        }
+    }
+
+    /// The message at the front of `window`, which ends at the stream's FIN,
+    /// that a FIN arriving without data ends: a response whose framing ends
+    /// it at the close (RFC 9112 section 6.3 cases 5 and 8).
+    ///
+    /// Any other message keeps waiting for bytes, as in the expected output; a
+    /// FIN that arrives with data ends it through [`Self::frame`] instead.
+    pub(super) fn frame_at_close(
+        &mut self,
+        window: &[u8],
+        side: &mut Side<'_>,
+    ) -> Option<(FrameLength, HttpMessageFrame)> {
+        let covered = window.len();
+        match self.delimit(window, side) {
+            Delimited::Message {
+                end: end @ MessageEnd::Close,
+                header_end,
+                message,
+            } if matches!(message.exchange, Some(HttpExchangeEvent::Response { .. })) => {
+                let stream = StreamEnd::Reached(covered);
+                Some((length(end, header_end, stream, covered), message))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the scans find at the front of `window`.
+    fn delimit(&mut self, window: &[u8], side: &mut Side<'_>) -> Delimited {
+        self.scan(window, side);
+        if self.continuation == Some(true) {
+            return Delimited::Continuation;
         }
         // A window cut at the stream's FIN can end inside a header section
         // found before the cut.
-        let Some(header) = self.header.filter(|header| header.end <= covered) else {
-            return (unterminated(covered), None);
+        let Some(header) = self.header.filter(|header| header.end <= window.len()) else {
+            return Delimited::Unterminated;
         };
         let answer = side.answer();
         let plan = header.framing.body_plan(answer);
-        let limit = Ulp::Http.pdu_limit();
-        let end = self.message_end(window, header, plan, limit);
-        let stream = StreamEnd::of(covered, fin_end, limit);
-        let message = HttpMessageFrame {
-            framing: HttpFraming {
-                header_len: header.end,
-                body: plan,
+        Delimited::Message {
+            end: self.message_end(window, header, plan, Ulp::Http.pdu_limit()),
+            header_end: header.end,
+            message: HttpMessageFrame {
+                framing: HttpFraming {
+                    header_len: header.end,
+                    body: plan,
+                },
+                exchange: self.start.map(|start| start.event(answer)),
             },
-            exchange: self.start.map(|start| start.event(answer)),
-        };
-        (length(end, header.end, stream, covered), Some(message))
+        }
     }
 
     /// Advance the scans over `window`.
@@ -643,6 +698,45 @@ mod tests {
         let (big, header_len) = message(fixed, b"okXX", true);
         let [open, _] = outcomes(&big, other);
         assert_eq!(open, format!("skip {}: 1 MiB header", header_len + 2));
+    }
+
+    #[test]
+    fn a_fin_without_data_ends_only_a_close_delimited_response() {
+        // RFC 9112 section 6.3 cases 5 and 8 end a response at the close;
+        // a message that declared another end keeps waiting.
+        let at_close = |message: &[u8], answer| {
+            let mut exchange = answering(answer);
+            let mut framer = Http1Framer::default();
+            framer
+                .frame_at_close(message, &mut exchange.side(SERVER))
+                .map(|(length, _)| match length {
+                    FrameLength::Complete(end) => format!("complete at {end}"),
+                    FrameLength::Oversized { length, reason, .. } => {
+                        format!("skip {length}: {reason}")
+                    }
+                    _ => "other".to_string(),
+                })
+        };
+        let other = RequestMethod::Other;
+        let close = b"HTTP/1.1 200 OK\r\n\r\nhello";
+        assert_eq!(at_close(close, other), Some("complete at 24".to_string()));
+        let unusable = b"HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\nhi";
+        assert_eq!(
+            at_close(unusable, other),
+            Some("complete at 40".to_string())
+        );
+        let (big, _) = message(b"HTTP/1.1 200 OK\r\n", b"tail", true);
+        let skip = format!("skip {}: 1 MiB header", big.len());
+        assert_eq!(at_close(&big, other), Some(skip));
+        for waiting in [
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"[..],
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhel",
+            b"HTTP/1.1 200 OK\r\nContent-Le",
+            b"POST / HTTP/1.1\r\nContent-Length: x\r\n\r\nhi",
+            b"HTTP/1.1 abc OK\r\n\r\nhello",
+        ] {
+            assert_eq!(at_close(waiting, other), None, "{waiting:?}");
+        }
     }
 
     #[test]

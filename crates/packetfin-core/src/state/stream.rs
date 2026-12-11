@@ -47,7 +47,7 @@ use super::budget::StateValue;
 use super::conversation::ConversationKey;
 use crate::capture::Timestamp;
 use crate::http_exchange::{ConnectionExchange, HttpExchangeEvent, PendingRequest, Side};
-use crate::http_syntax::{BodyPlan, MAX_HEADER_BYTES, RequestMethod, header_section_end};
+use crate::http_syntax::{BodyPlan, RequestMethod, header_section_end};
 use crate::tree::Bytes;
 
 /// DNS's `dns.retransmission_timer` default in nanoseconds.
@@ -1798,7 +1798,7 @@ impl StreamBuffer {
         side: &mut Side<'_>,
         report: &mut ReassemblyReport,
     ) {
-        if self.start.is_none() || ulp != Ulp::Http {
+        if ulp != Ulp::Http {
             return;
         }
         let Some(start) = self.start else {
@@ -1809,28 +1809,17 @@ impl StreamBuffer {
             return;
         }
         let fin_end = usize::try_from(relative).unwrap_or(usize::MAX);
-        let contiguous = self.covered_prefix();
-        if contiguous < fin_end {
+        if self.covered_prefix() < fin_end {
             return;
         }
-        let covered = contiguous.min(fin_end);
         let (framer, window) = self.http1();
-        let (_, message) = framer.frame(window, None, side);
-        let Some(message) = message.filter(|message| message.framing.header_len <= covered) else {
+        let window = window.get(..fin_end).unwrap_or(window);
+        let covered = window.len();
+        let Some((length, message)) = framer.frame_at_close(window, side) else {
             return;
         };
-        // RFC 9112 section 6.3 cases 5 and 8 end a response at FIN. Other
-        // messages had a framing delimiter and were already emitted.
-        let response = matches!(message.exchange, Some(HttpExchangeEvent::Response { .. }));
-        let close_delimited = matches!(
-            message.framing.body,
-            BodyPlan::CloseDelimited | BodyPlan::InvalidLength
-        );
-        if !response || !close_delimited {
-            return;
-        }
-        if message.framing.header_len > MAX_HEADER_BYTES {
-            report.oversized = Some("1 MiB header");
+        if let FrameLength::Oversized { reason, .. } = length {
+            report.oversized = Some(reason);
             report.error_frame = Some(frame);
             self.report_http_skip(message.exchange, side, report);
             self.clear(side);
@@ -2588,7 +2577,7 @@ impl ConversationStreams {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http_syntax::HttpFraming;
+    use crate::http_syntax::{HttpFraming, MAX_HEADER_BYTES};
     use crate::state::DEFAULT_STATE_BUDGET;
 
     #[test]

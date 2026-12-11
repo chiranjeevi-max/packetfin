@@ -24,10 +24,15 @@ fn fixture() -> PathBuf {
 
 /// Run the binary on the fixture and return stdout.
 fn run(args: &[&str]) -> Result<String, String> {
+    run_on(&fixture(), args)
+}
+
+/// Run the binary on `capture` and return stdout.
+fn run_on(capture: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new(BIN)
         .args(args)
         .arg("-r")
-        .arg(fixture())
+        .arg(capture)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -131,6 +136,36 @@ fn response_row<'a>(rows: &'a [Vec<String>], uri: &str) -> Result<&'a [String], 
         })
         .map(Vec::as_slice)
         .ok_or_else(|| format!("no 200 response row for {uri}"))
+}
+
+#[test]
+fn a_status_below_100_completes_no_request() -> Result<(), String> {
+    // Frame 18 answers request 17 with status 0, which RFC 9110 section 15
+    // gives no class; the 413 in frame 19 still answers that request.
+    let capture = golden::fixtures_dir().join("http-tree.pcap");
+    for passes in [&[][..], &["-2"]] {
+        let mut args = vec!["-n"];
+        args.extend_from_slice(passes);
+        args.extend_from_slice(&["-Y", "frame.number >= 17 && frame.number <= 19"]);
+        args.extend_from_slice(&["-T", "fields", "-e", "frame.number"]);
+        args.extend_from_slice(&["-e", "http.request_in", "-e", "http.response_in"]);
+        let output = run_on(&capture, &args)?;
+        let rows: Vec<Vec<&str>> = output
+            .lines()
+            .map(|line| line.split('\t').collect())
+            .collect();
+        let answer = if passes.is_empty() { "" } else { "19" };
+        assert_eq!(
+            rows,
+            [
+                vec!["17", "", answer],
+                vec!["18", "17", ""],
+                vec!["19", "17", ""]
+            ],
+            "{passes:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

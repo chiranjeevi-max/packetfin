@@ -3907,6 +3907,31 @@ mod tests {
     const GET_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
 
     #[test]
+    fn a_status_below_100_keeps_the_head_hint() {
+        let mut connection = Connection::new();
+        connection.send(0, HEAD_START);
+        let _ = connection.send(1, b"HTTP/1.1 099 Odd\r\n\r\n");
+        let response = connection.send(1, HEAD_RESPONSE);
+        assert!(
+            matches!(
+                response.actions.as_slice(),
+                [PduAction::Standalone {
+                    http_message: Some(HttpMessageFrame {
+                        framing: HttpFraming {
+                            body: BodyPlan::Empty,
+                            ..
+                        },
+                        ..
+                    }),
+                    ..
+                }]
+            ),
+            "{:?}",
+            response.actions
+        );
+    }
+
+    #[test]
     fn a_final_response_uses_the_head_hint_once() {
         let mut connection = Connection::new();
         connection.send(0, HEAD_START);

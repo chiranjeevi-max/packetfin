@@ -9,7 +9,16 @@
 //! view, which also covers a HEAD answered before its own header section
 //! completes.
 
-use crate::http_syntax::{RequestMethod, StartLine, is_informational};
+use crate::http_syntax::{RequestMethod, StartLine};
+
+/// Whether a response completes its exchange.
+///
+/// An informational (1xx) response does not (RFC 9110 section 15.2), and
+/// neither does a status below 100, which RFC 9110 section 15 gives no
+/// class: the request stays outstanding, as in the expected output.
+fn is_final(status: u32) -> bool {
+    status >= 200
+}
 
 /// What a message's start line says about its exchange (RFC 9112 section 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,12 +104,12 @@ impl<T> PendingRequest<T> {
     where
         T: Clone,
     {
-        // An informational response leaves the request outstanding (RFC 9112
-        // section 9.2). The first final response consumes it.
-        if is_informational(status) {
-            self.metadata().cloned()
-        } else {
+        // A response that is not final leaves the request outstanding (RFC
+        // 9112 section 9.2). The first final response consumes it.
+        if is_final(status) {
             self.pending.take().map(|(_, metadata)| metadata)
+        } else {
+            self.metadata().cloned()
         }
     }
 
@@ -225,7 +234,7 @@ impl Side<'_> {
                 let peer = self.exchange.sender_mut(self.direction ^ 1);
                 if peer.request.respond(status).is_none()
                     && answer == RequestMethod::Head
-                    && !is_informational(status)
+                    && is_final(status)
                     && peer.head == HeadStart::Waiting
                 {
                     peer.head = HeadStart::Answered;
@@ -316,6 +325,33 @@ mod tests {
         assert!(!slot.is_outstanding());
         assert_eq!(slot.answer(), RequestMethod::Other);
         assert_eq!(slot.apply(response(200), || 0), None);
+    }
+
+    #[test]
+    fn a_status_below_100_leaves_the_request_outstanding() {
+        // RFC 9110 section 15 defines no class below 100; such a response
+        // completes nothing, like an informational one.
+        let mut slot = PendingRequest::default();
+        let _ = slot.apply(request(RequestMethod::Head), || 7);
+        for status in [0, 99] {
+            assert_eq!(
+                slot.apply(response(status, RequestMethod::Head), || 0),
+                Some(7)
+            );
+            assert!(slot.is_outstanding(), "{status}");
+        }
+        assert_eq!(
+            slot.apply(response(200, RequestMethod::Head), || 0),
+            Some(7)
+        );
+        assert!(!slot.is_outstanding());
+
+        let mut exchange = ConnectionExchange::default();
+        exchange.side(CLIENT).start_head();
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(99, RequestMethod::Head));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
     }
 
     #[test]

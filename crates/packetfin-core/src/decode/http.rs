@@ -23,8 +23,8 @@ use crate::fields;
 use crate::http_exchange::{HttpExchangeEvent, MessageStart};
 use crate::http_syntax::{
     BodyPlan, ChunkInvalid, ChunkScanner, ChunkStep, Framing, HeaderBudget, HeaderLine,
-    HttpFraming, RequestMethod, StartLine, content_length_value, continuation_at, next_line,
-    parse_header_line, parse_start_line,
+    RequestMethod, StartLine, content_length_value, continuation_at, next_line, parse_header_line,
+    parse_start_line,
 };
 use crate::state::{ConversationKey, HttpMessageFrame, HttpPdu, HttpRequestInfo};
 use crate::tree::{Bytes, ExpertInfo, Group, HexShowname, Node, Range, Severity, Value};
@@ -162,8 +162,7 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
             base.saturating_add(offset),
             &MessageOptions {
                 tls_plaintext: context.tls_plaintext,
-                answer,
-                framing: None,
+                body: BodyFraming::Answering(answer),
                 export: context.objects.is_some(),
                 fin: false,
                 source: None,
@@ -251,8 +250,7 @@ fn decode_framed(
         base,
         &MessageOptions {
             tls_plaintext: context.tls_plaintext,
-            answer: RequestMethod::Other,
-            framing: Some(frame.framing),
+            body: BodyFraming::Framed(frame.framing.body),
             export: context.objects.is_some(),
             fin: pdu.fin,
             source: pdu.buffer.map(|buffer| (buffer, 0)),
@@ -421,11 +419,23 @@ struct RequestMeta {
 /// Options controlling one message parse.
 struct MessageOptions<'a> {
     tls_plaintext: bool,
-    answer: RequestMethod,
-    framing: Option<HttpFraming>,
+    body: BodyFraming,
     export: bool,
     fin: bool,
     source: Option<PduSource<'a>>,
+}
+
+/// How a parse learns where the message's body ends.
+#[derive(Clone, Copy)]
+enum BodyFraming {
+    /// The stream framer delimited the message with this body plan, so the
+    /// data is the whole message. The framer ends the header section at the
+    /// same octet as the parse (see
+    /// [`crate::http_syntax::header_section_end`]).
+    Framed(BodyPlan),
+    /// The data is an unframed segment: the header section gives the body
+    /// plan, framing a response as the answer to a request with this method.
+    Answering(RequestMethod),
 }
 
 /// What one parse found at the start of the data.
@@ -462,7 +472,6 @@ impl Parsed {
 /// Parse one message, or return `None` when it does not fit the segment.
 fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Option<Parsed> {
     let tls_plaintext = options.tls_plaintext;
-    let answer = options.answer;
     let export = options.export;
     let fin = options.fin;
     let source = options.source;
@@ -499,19 +508,13 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
         StartLine::Request { method, .. } => Some(*method),
         StartLine::Response { .. } => None,
     };
-    if let Some(framed) = options.framing {
-        // The framer ends the section with `header_section_end`, which keeps
-        // the line rule read above, so the two ends are the same octet.
-        debug_assert_eq!(offset, framed.header_len, "header section ends differ");
-        if offset != framed.header_len {
-            return None;
-        }
-        if refused {
-            return Some(Parsed::Refused {
-                consumed: data.len(),
-                start,
-            });
-        }
+    if refused && matches!(options.body, BodyFraming::Framed(_)) {
+        // The framer delimited the message, so one the budget refuses still
+        // owns the whole PDU.
+        return Some(Parsed::Refused {
+            consumed: data.len(),
+            start,
+        });
     }
     let framing = if refused {
         // The retained lines stopped at the cap; framing needs every field.
@@ -519,9 +522,10 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
     } else {
         Framing::of(first_line, headers.iter().copied())
     };
-    let plan = options
-        .framing
-        .map_or_else(|| framing.body_plan(answer), |framed| framed.body);
+    let plan = match options.body {
+        BodyFraming::Framed(plan) => plan,
+        BodyFraming::Answering(answer) => framing.body_plan(answer),
+    };
     let mut body = None;
     let consumed;
     match plan {
@@ -1739,8 +1743,7 @@ mod tests {
             0,
             &MessageOptions {
                 tls_plaintext: false,
-                answer: RequestMethod::Other,
-                framing: None,
+                body: BodyFraming::Answering(RequestMethod::Other),
                 export: false,
                 fin,
                 source: None,
@@ -1762,8 +1765,7 @@ mod tests {
             0,
             &MessageOptions {
                 tls_plaintext: false,
-                answer: RequestMethod::Connect,
-                framing: None,
+                body: BodyFraming::Answering(RequestMethod::Connect),
                 export: false,
                 fin: false,
                 source: None,
@@ -1856,8 +1858,7 @@ mod tests {
                 0,
                 &MessageOptions {
                     tls_plaintext: false,
-                    answer: RequestMethod::Other,
-                    framing: None,
+                    body: BodyFraming::Answering(RequestMethod::Other),
                     export: false,
                     fin: false,
                     source: None,

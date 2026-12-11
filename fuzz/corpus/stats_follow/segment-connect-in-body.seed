@@ -1,0 +1,19 @@
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuPOST /doc HTTP/1.1
+Content-Length: 64
+X-Pad: aaaaaaaaaaaaa
+
+HTTP/1.1 100 Continue
+X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuintro
+
+CONNECT h:443 HTTP/1.1
+
+.................................HTTP/1.1 200 OK
+Content-Length: 2
+X-Pad: aaaaaaaaaaaaaaa
+
+okuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuGET /after HTTP/1.1
+Host: h
+X-Pad: aaaaaaaaaaaaaaaaaaaaaaa
+

@@ -4,9 +4,9 @@
 //! The `http-framing-rfc` fixture has no golden case: its messages are exactly
 //! the shapes whose expected output disagrees with the standard, so the
 //! assertions below state the RFC rules (RFC 9112 sections 6.1, 6.3 and 7.1,
-//! RFC 9110 section 9.3.6) instead of storing expected output. Its last
-//! connection checks Packetfin's own header-retention cap, which keeps a
-//! refused message's framed length.
+//! RFC 9110 section 9.3.6) instead of storing expected output. The fixture
+//! also checks that Packetfin's header-retention cap keeps a refused
+//! message's framed length.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,10 +24,15 @@ fn fixture() -> PathBuf {
 
 /// Run the binary on the fixture and return stdout.
 fn run(args: &[&str]) -> Result<String, String> {
+    run_on(&fixture(), args)
+}
+
+/// Run the binary on `capture` and return stdout.
+fn run_on(capture: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new(BIN)
         .args(args)
         .arg("-r")
-        .arg(fixture())
+        .arg(capture)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -50,6 +55,15 @@ fn field_rows(columns: &[&str]) -> Result<Vec<Vec<String>>, String> {
 
 /// Run `-T fields` with extra decode options before the column list.
 fn field_rows_where(options: &[&str], columns: &[&str]) -> Result<Vec<Vec<String>>, String> {
+    field_rows_on(&fixture(), options, columns)
+}
+
+/// Run `-T fields` on `capture` with extra options before the column list.
+fn field_rows_on(
+    capture: &Path,
+    options: &[&str],
+    columns: &[&str],
+) -> Result<Vec<Vec<String>>, String> {
     let mut args = vec!["-n"];
     args.extend_from_slice(options);
     args.push("-T");
@@ -58,7 +72,7 @@ fn field_rows_where(options: &[&str], columns: &[&str]) -> Result<Vec<Vec<String
         args.push("-e");
         args.push(column);
     }
-    let output = run(&args)?;
+    let output = run_on(capture, &args)?;
     Ok(output
         .lines()
         .map(|line| line.split('\t').map(str::to_string).collect())
@@ -131,6 +145,32 @@ fn response_row<'a>(rows: &'a [Vec<String>], uri: &str) -> Result<&'a [String], 
         })
         .map(Vec::as_slice)
         .ok_or_else(|| format!("no 200 response row for {uri}"))
+}
+
+#[test]
+fn a_status_below_100_completes_no_request() -> Result<(), String> {
+    // Frame 18 answers request 17 with status 0, which RFC 9110 section 15
+    // gives no class; the 413 in frame 19 still answers that request.
+    let capture = golden::fixtures_dir().join("http-tree.pcap");
+    for passes in [&[][..], &["-2"]] {
+        let options = [passes, &["-Y", "frame.number >= 17 && frame.number <= 19"]].concat();
+        let rows = field_rows_on(
+            &capture,
+            &options,
+            &["frame.number", "http.request_in", "http.response_in"],
+        )?;
+        let answer = if passes.is_empty() { "" } else { "19" };
+        assert_eq!(
+            rows,
+            [
+                vec!["17", "", answer],
+                vec!["18", "17", ""],
+                vec!["19", "17", ""]
+            ],
+            "{passes:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -547,6 +587,202 @@ fn a_connect_tunnel_ends_the_follow() -> Result<(), String> {
             !output.contains("200 OK") && !output.contains("GET /inside"),
             "tunnel bytes are not HTTP records: {output}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_final_head_response_releases_the_request() -> Result<(), String> {
+    for desegment in ["TRUE", "FALSE"] {
+        let preference = format!("tcp.desegment_tcp_streams:{desegment}");
+        for options in [&["-o", &preference][..], &["-2", "-o", &preference]] {
+            let rows = field_rows_where(
+                options,
+                &[
+                    "frame.number",
+                    "http.response.code",
+                    "http.request_in",
+                    "http.request.uri",
+                    "http.file_data",
+                ],
+            )?;
+            for (frame, status) in [("59", "103"), ("60", "200")] {
+                let response = row(&rows, frame)?;
+                assert_eq!(column(response, 1)?, status, "{options:?}");
+                assert_eq!(column(response, 2)?, "58", "{options:?}");
+                assert_eq!(column(response, 3)?, "/with-hints", "{options:?}");
+                assert_eq!(column(response, 4)?, "", "{options:?}");
+            }
+            let unpaired = row(&rows, "61")?;
+            assert_eq!(column(unpaired, 1)?, "200", "{options:?}");
+            assert_eq!(column(unpaired, 2)?, "", "{options:?}");
+            assert_eq!(column(unpaired, 3)?, "", "{options:?}");
+            assert_eq!(column(unpaired, 4)?, "636170747572656421", "{options:?}");
+        }
+        let follow = run(&["-n", "-q", "-o", &preference, "-z", "follow,http,ascii,19"])?;
+        assert!(follow.contains("\t9\ncaptured!"), "{follow}");
+        let objects = exported_objects(&["-o", &preference])?;
+        assert!(
+            objects
+                .iter()
+                .any(|(name, bytes)| name == "object61.text%2fplain" && bytes == b"captured!"),
+            "{preference}: the response body uses its fallback name and media type"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bodyless_successful_connect_response_opens_the_tunnel() -> Result<(), String> {
+    for desegment in ["TRUE", "FALSE"] {
+        let preference = format!("tcp.desegment_tcp_streams:{desegment}");
+        let rows = field_rows_where(
+            &["-o", &preference],
+            &["frame.number", "http.response.code", "http.file_data"],
+        )?;
+        let response = row(&rows, "63")?;
+        assert_eq!(column(response, 1)?, "204", "{preference}");
+        assert_eq!(column(response, 2)?, "", "{preference}");
+        assert_eq!(column(row(&rows, "64")?, 1)?, "", "{preference}");
+        let follow = run(&["-n", "-q", "-o", &preference, "-z", "follow,http,ascii,20"])?;
+        assert!(follow.contains("204 No Content"), "{follow}");
+        assert!(follow.contains("opaque preface"), "{follow}");
+        assert!(!follow.contains("200 OK"), "{follow}");
+        let objects = exported_objects(&["-o", &preference])?;
+        assert!(
+            objects.iter().all(|(_, bytes)| bytes != b"opaque preface"),
+            "{preference}: tunnel bytes cannot be exported as an HTTP object"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_partial_pipelined_request_leaves_head_outstanding() -> Result<(), String> {
+    for options in [&[][..], &["-2"]] {
+        let rows = field_rows_where(
+            options,
+            &[
+                "frame.number",
+                "http.response.code",
+                "http.request_in",
+                "http.request.uri",
+                "http.file_data",
+            ],
+        )?;
+        for (frame, request, uri, body) in [
+            ("66", "65", "/pipelined-head", ""),
+            ("68", "67", "/pipelined-get", "7365636f6e642d626f6479"),
+        ] {
+            let response = row(&rows, frame)?;
+            assert_eq!(column(response, 1)?, "200", "{options:?} frame {frame}");
+            assert_eq!(column(response, 2)?, request, "{options:?} frame {frame}");
+            assert_eq!(column(response, 3)?, uri, "{options:?} frame {frame}");
+            assert_eq!(column(response, 4)?, body, "{options:?} frame {frame}");
+        }
+    }
+    let follow = run(&["-n", "-q", "-z", "follow,http,ascii,21"])?;
+    assert_eq!(follow.matches("HTTP/1.1 200 OK\r\n").count(), 2, "{follow}");
+    assert!(follow.contains("\t11\nsecond-body"), "{follow}");
+    Ok(())
+}
+
+#[test]
+fn a_captured_head_start_line_frames_only_its_own_response() -> Result<(), String> {
+    for options in [&[][..], &["-2"]] {
+        let rows = field_rows_where(
+            options,
+            &[
+                "frame.number",
+                "http.response.code",
+                "http.request_in",
+                "http.request.uri",
+                "http.file_data",
+            ],
+        )?;
+        for (frame, status, body) in [("70", "200", ""), ("71", "202", "61667465722d676170")] {
+            let response = row(&rows, frame)?;
+            assert_eq!(column(response, 1)?, status, "{options:?} frame {frame}");
+            assert_eq!(column(response, 2)?, "", "{options:?} frame {frame}");
+            assert_eq!(column(response, 3)?, "", "{options:?} frame {frame}");
+            assert_eq!(column(response, 4)?, body, "{options:?} frame {frame}");
+        }
+    }
+    let follow = run(&["-n", "-q", "-z", "follow,http,ascii,22"])?;
+    assert!(follow.contains("HTTP/1.1 200 OK\r\n"), "{follow}");
+    assert!(follow.contains("HTTP/1.1 202 Accepted\r\n"), "{follow}");
+    assert!(follow.contains("\n9\nafter-gap\n"), "{follow}");
+    Ok(())
+}
+
+#[test]
+fn a_bare_lf_head_request_still_pairs_its_answer() -> Result<(), String> {
+    for options in [&[][..], &["-2"]] {
+        let rows = field_rows_where(
+            options,
+            &[
+                "frame.number",
+                "http.response.code",
+                "http.request_in",
+                "http.file_data",
+            ],
+        )?;
+        let response = row(&rows, "73")?;
+        assert_eq!(column(response, 1)?, "200", "{options:?}");
+        assert_eq!(column(response, 2)?, "72", "{options:?}");
+        assert_eq!(column(response, 3)?, "", "{options:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bare_lf_empty_line_ends_the_header_section() -> Result<(), String> {
+    // RFC 9112 section 2.2 lets a recipient end a line at a bare LF, so the
+    // request's header section ends at `h\n\r\n` and the field line after it
+    // cannot begin a message.
+    for options in [&[][..], &["-2"], &["-o", "tcp.desegment_tcp_streams:FALSE"]] {
+        let rows = field_rows_where(
+            options,
+            &[
+                "frame.number",
+                "http.request.method",
+                "http.request.uri",
+                "http.excess_data",
+            ],
+        )?;
+        let request = row(&rows, "72")?;
+        assert_eq!(column(request, 1)?, "HEAD", "{options:?}");
+        assert_eq!(column(request, 2)?, "/mixed", "{options:?}");
+        assert_eq!(column(request, 3)?, "1", "{options:?}");
+        let mut args = vec!["-n", "-Y", "frame.number == 72"];
+        args.extend_from_slice(options);
+        let summary = run(&args)?;
+        assert!(
+            summary.contains("HTTP 100 HEAD /mixed HTTP/1.1 Continuation"),
+            "{options:?}: {summary}"
+        );
+    }
+    for desegment in ["TRUE", "FALSE"] {
+        let preference = format!("tcp.desegment_tcp_streams:{desegment}");
+        let follow = run(&["-n", "-q", "-o", &preference, "-z", "follow,http,ascii,23"])?;
+        assert!(
+            follow.contains("\n32\nHEAD /mixed HTTP/1.1\r\nHost: h\n\r\n\n14\nX-After: y\r\n"),
+            "{preference}: {follow}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_retransmitted_request_keeps_the_head_framing() -> Result<(), String> {
+    for options in [&[][..], &["-2"]] {
+        let rows = field_rows_where(
+            options,
+            &["frame.number", "http.response.code", "http.file_data"],
+        )?;
+        let response = row(&rows, "77")?;
+        assert_eq!(column(response, 1)?, "200", "{options:?}");
+        assert_eq!(column(response, 2)?, "", "{options:?}");
     }
     Ok(())
 }

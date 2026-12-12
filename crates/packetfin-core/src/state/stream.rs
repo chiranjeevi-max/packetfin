@@ -36,16 +36,18 @@
 //! rather than aborting. The whole window is charged to the global state
 //! ledger, which remains the real ceiling and evicts with an expert.
 
+mod http1;
+
 use std::mem::size_of;
 
+use self::http1::{FramedMessage, Http1Framer, start_line};
+use super::HttpMessageFrame;
 use super::SessionState;
 use super::budget::StateValue;
 use super::conversation::ConversationKey;
 use crate::capture::Timestamp;
-use crate::http_syntax::{
-    Answer, BodyPlan, ChunkScanner, ChunkStep, Framing, MAX_HEADER_BYTES, continuation,
-    header_section_end, next_line,
-};
+use crate::http_exchange::{ConnectionExchange, HttpExchangeEvent, PendingRequest, Side};
+use crate::http_syntax::{BodyPlan, RequestMethod, header_section_end};
 use crate::tree::Bytes;
 
 /// DNS's `dns.retransmission_timer` default in nanoseconds.
@@ -135,40 +137,25 @@ pub(crate) enum DnsResponseOutcome {
     Unsolicited,
 }
 
-/// One HTTP request/response pairing slot.
-#[derive(Clone, Debug, Default)]
-struct HttpExchange {
-    request_frame: u64,
-    /// Capture frame number the request came from.
-    request_file: u64,
-    request_time: Option<Timestamp>,
-    method: Option<String>,
-    uri: Option<String>,
-    full_uri: Option<String>,
-    response_frame: u64,
-    response_code: u16,
-}
-
-impl HttpExchange {
-    fn state_bytes(&self) -> usize {
-        self.method.as_ref().map_or(0, String::capacity)
-            + self.uri.as_ref().map_or(0, String::capacity)
-            + self.full_uri.as_ref().map_or(0, String::capacity)
-    }
-}
-
 /// HTTP state for one conversation.
+///
+/// The decoder pairs a response with the conversation's outstanding
+/// request, whichever peer sent it, as the expected output does. The stream
+/// framer and the follow tap frame a response by the oldest request its peer
+/// sent that is still unanswered (RFC 9112 section 9.2).
 #[derive(Debug, Default)]
 pub(crate) struct HttpConversation {
-    tail: Option<HttpExchange>,
-    /// A 2xx answer to CONNECT turned the connection into a tunnel
-    /// (RFC 9112 section 6.3), so it carries no further HTTP message.
+    pending: PendingRequest<HttpRequestInfo>,
+    /// A successful CONNECT established a tunnel (RFC 9110 section 9.3.6).
     tunnel: bool,
 }
 
 impl StateValue for HttpConversation {
     fn state_bytes(&self) -> usize {
-        self.tail.as_ref().map_or(0, HttpExchange::state_bytes)
+        self.pending.metadata().map_or(0, |request| {
+            request.uri.as_ref().map_or(0, String::capacity)
+                + request.full_uri.as_ref().map_or(0, String::capacity)
+        })
     }
 }
 
@@ -224,9 +211,9 @@ impl StateValue for TlsConversation {
     }
 }
 
-/// A frame's display and capture numbers for HTTP state.
+/// A frame's displayed and capture numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct HttpFrame {
+pub(crate) struct FrameNumbers {
     /// Number the output pass prints.
     pub display: u64,
     /// One-based capture frame number.
@@ -311,12 +298,16 @@ impl TlsPlaintext {
             .get(direction)
             .copied()
             .unwrap_or_default();
-        let inserted = self
-            .streams
-            .direction_mut(direction)
-            .insert_with_fin(sequence, bytes, frame, true, fin);
-        self.streams
-            .observe_http_actions(direction, &inserted.actions);
+        let inserted = self.streams.insert(
+            direction,
+            sequence,
+            bytes,
+            FrameNumbers {
+                display: frame,
+                file: frame,
+            },
+            fin,
+        );
         report.actions.extend(inserted.actions);
         report.error |= inserted.error;
         if report.error_frame.is_none() {
@@ -426,6 +417,21 @@ impl TlsPlaintext {
         self.streams.direction_mut(direction).set_ulp(ulp);
         self.flush_retained(direction, report);
         self.insert_direction(direction, frame, bytes, fin, report);
+    }
+
+    /// Drop continuation data from a connection that has carried no HTTP/1.x.
+    ///
+    /// The ALPN and end-of-stream fallbacks pick the HTTP/1.x framer, not the
+    /// protocol: bytes that begin no message are continuation data only once
+    /// either direction has carried a start line (RFC 9112 section 3). Until
+    /// then they stay application data, as on cleartext TCP.
+    fn withhold_unproven_continuations(&self, report: &mut ReassemblyReport) {
+        if self.http.contains(&true) || emits_http_message(&report.actions) {
+            return;
+        }
+        report
+            .actions
+            .retain(|action| !action.is_http_continuation());
     }
 }
 
@@ -672,6 +678,7 @@ impl SessionState {
         if let Some(slot) = plaintext.http.get_mut(direction) {
             *slot = http;
         }
+        plaintext.withhold_unproven_continuations(&mut report);
         self.tls_plaintext
             .put_with(&mut self.budget, key, plaintext);
         (report, http)
@@ -702,7 +709,7 @@ impl SessionState {
         if let Some(mut http) = self.http.take_with(&mut self.budget, &conversation)
             && http.tunnel
         {
-            http.tail = None;
+            http.pending = PendingRequest::default();
             self.http.put_with(&mut self.budget, conversation, http);
         }
     }
@@ -728,6 +735,7 @@ impl SessionState {
         // close-delimited message completes at the FIN; `set_ulp` keeps a
         // protocol the direction already selected.
         plaintext.decide(direction, Ulp::Http, frame, &[], true, &mut report);
+        plaintext.withhold_unproven_continuations(&mut report);
         self.tls_plaintext
             .put_with(&mut self.budget, key, plaintext);
         report
@@ -885,64 +893,16 @@ impl SessionState {
         outcome
     }
 
-    /// Record an HTTP request as the conversation's most recent exchange.
-    pub(crate) fn http_request(
+    /// Apply one complete HTTP/1.x message to the conversation.
+    ///
+    /// A request becomes the outstanding one, described by what `request`
+    /// builds; a response returns the request it answers, when that request
+    /// was captured.
+    pub(crate) fn http_exchange(
         &mut self,
         key: ConversationKey,
-        frame: HttpFrame,
-        time: Option<Timestamp>,
-        method: Option<&str>,
-        uri: Option<&str>,
-        full_uri: Option<&str>,
-    ) {
-        if self.budget.suspended() {
-            return;
-        }
-        let mut conversation = self
-            .http
-            .take_with(&mut self.budget, &key)
-            .unwrap_or_default();
-        conversation.tail = Some(HttpExchange {
-            request_frame: frame.display,
-            request_file: frame.file,
-            request_time: time,
-            method: method.map(str::to_string),
-            uri: uri.map(str::to_string),
-            full_uri: full_uri.map(str::to_string),
-            response_frame: 0,
-            response_code: 0,
-        });
-        self.http.put_with(&mut self.budget, key, conversation);
-    }
-
-    /// The method of the conversation's most recent request, if any.
-    ///
-    /// A response to HEAD carries no body, so the response parser needs the
-    /// request method before it can delimit the message.
-    pub(crate) fn http_pending_method(&mut self, key: ConversationKey) -> Option<String> {
-        if self.budget.suspended() {
-            return None;
-        }
-        let conversation = self.http.take_with(&mut self.budget, &key)?;
-        let method = conversation
-            .tail
-            .as_ref()
-            .and_then(|exchange| exchange.method.clone());
-        self.http.put_with(&mut self.budget, key, conversation);
-        method
-    }
-
-    /// Match an HTTP response against the conversation's most recent request.
-    ///
-    /// A response is matched unless the tail already carries a final response
-    /// (code 200 or above); informational responses reuse the same exchange.
-    /// An unmatched response opens an exchange of its own so a later response
-    /// is not paired with an older request.
-    pub(crate) fn http_response(
-        &mut self,
-        key: ConversationKey,
-        frame: u64,
-        code: u16,
+        event: HttpExchangeEvent,
+        request: impl FnOnce() -> HttpRequestInfo,
     ) -> Option<HttpRequestInfo> {
         if self.budget.suspended() {
             return None;
@@ -951,53 +911,28 @@ impl SessionState {
             .http
             .take_with(&mut self.budget, &key)
             .unwrap_or_default();
-        let reuse = conversation
-            .tail
-            .as_ref()
-            .is_some_and(|exchange| exchange.response_frame == 0 || exchange.response_code < 200);
-        let matched = if reuse {
-            conversation
-                .tail
-                .as_ref()
-                .filter(|exchange| exchange.request_frame != 0)
-                .map(|exchange| HttpRequestInfo {
-                    frame: exchange.request_frame,
-                    file: exchange.request_file,
-                    time: exchange.request_time,
-                    uri: exchange.uri.clone(),
-                    full_uri: exchange.full_uri.clone(),
-                })
-        } else {
-            None
-        };
-        let exchange = if reuse {
-            conversation.tail.get_or_insert_with(HttpExchange::default)
-        } else {
-            conversation.tail.insert(HttpExchange::default())
-        };
-        exchange.response_frame = frame;
-        exchange.response_code = code;
-        let answers_connect = matched.is_some()
-            && exchange
-                .method
-                .as_deref()
-                .is_some_and(|method| method.eq_ignore_ascii_case("CONNECT"));
-        conversation.tunnel |= answers_connect && (200..300).contains(&code);
-        self.http.put_with(&mut self.budget, key, conversation);
-        matched
+        let answered = conversation.pending.apply(event, request);
+        conversation.tunnel |= event.opens_tunnel();
+        if conversation.tunnel || conversation.pending.is_outstanding() {
+            self.http.put_with(&mut self.budget, key, conversation);
+        }
+        answered
+    }
+
+    /// The method of the request the conversation's next response answers.
+    pub(crate) fn http_pending_answer(&mut self, key: ConversationKey) -> RequestMethod {
+        self.http
+            .get_with(&mut self.budget, &key)
+            .map_or(RequestMethod::Other, |conversation| {
+                conversation.pending.answer()
+            })
     }
 
     /// Whether a 2xx answer to CONNECT made the conversation a tunnel.
     pub(crate) fn http_tunnel(&mut self, key: ConversationKey) -> bool {
-        if self.budget.suspended() {
-            return false;
-        }
-        let Some(conversation) = self.http.take_with(&mut self.budget, &key) else {
-            return false;
-        };
-        let tunnel = conversation.tunnel;
-        self.http.put_with(&mut self.budget, key, conversation);
-        tunnel
+        self.http
+            .get_with(&mut self.budget, &key)
+            .is_some_and(|conversation| conversation.tunnel)
     }
 }
 
@@ -1311,8 +1246,8 @@ pub(crate) enum PduAction {
         offset: usize,
         /// `tcp.pdu.size` when the protocol exposes it for a direct decode.
         pdu_size: Option<u32>,
-        /// The bytes are continuation file data, not a message.
-        continuation: bool,
+        /// The framer's reading of a complete HTTP/1.x message.
+        http_message: Option<HttpMessageFrame>,
         /// The segment carries FIN.
         fin: bool,
     },
@@ -1324,10 +1259,15 @@ pub(crate) enum PduAction {
         segment_data: SegmentDataPiece,
         /// `tcp.pdu.size` when the protocol exposes it.
         pdu_size: Option<u32>,
-        /// The bytes are continuation file data, not a message.
-        continuation: bool,
+        /// The framer's reading of a complete HTTP/1.x message.
+        http_message: Option<HttpMessageFrame>,
         /// The segment carries FIN.
         fin: bool,
+    },
+    /// A delimited HTTP message whose bytes exceeded the decoder's limits.
+    HttpSkipped {
+        /// What the skipped message did to its exchange.
+        event: HttpExchangeEvent,
     },
     /// This segment repeats stream bytes already consumed; it only carries
     /// `tcp.segment_data` and never decodes again.
@@ -1350,6 +1290,32 @@ pub(crate) enum PduAction {
     },
 }
 
+impl PduAction {
+    /// The upper protocol the action belongs to: its PDU's, or HTTP for a
+    /// skipped message.
+    pub(crate) fn ulp(&self) -> Option<Ulp> {
+        match self {
+            Self::Standalone { ulp, .. } | Self::Partial { ulp, .. } => Some(*ulp),
+            Self::Reassembled { pdu, .. } => Some(pdu.ulp),
+            Self::HttpSkipped { .. } => Some(Ulp::Http),
+            Self::SegmentData { .. } => None,
+        }
+    }
+
+    /// Whether the action delivers HTTP/1.x bytes that begin no message.
+    fn is_http_continuation(&self) -> bool {
+        match self {
+            Self::Standalone {
+                ulp, http_message, ..
+            } => *ulp == Ulp::Http && http_message.is_none(),
+            Self::Reassembled {
+                pdu, http_message, ..
+            } => pdu.ulp == Ulp::Http && http_message.is_none(),
+            Self::HttpSkipped { .. } | Self::SegmentData { .. } | Self::Partial { .. } => false,
+        }
+    }
+}
+
 /// Everything one segment did to the reassembly state.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReassemblyReport {
@@ -1365,6 +1331,25 @@ pub(crate) struct ReassemblyReport {
     pub(crate) limit_reached: bool,
     /// The fixed header was invalid for the protocol.
     pub(crate) malformed: Option<&'static str>,
+}
+
+impl ReassemblyReport {
+    /// Report the event of a message the decoder will not see, if it counts.
+    fn skipped(&mut self, event: Option<HttpExchangeEvent>) {
+        if let Some(event) = event {
+            self.actions.push(PduAction::HttpSkipped { event });
+        }
+    }
+}
+
+/// Skip a whole message in one step: it begins and ends at once.
+fn skip_whole(
+    event: Option<HttpExchangeEvent>,
+    side: &mut Side<'_>,
+    report: &mut ReassemblyReport,
+) {
+    report.skipped(side.skip(event));
+    report.skipped(side.skip_ended());
 }
 
 /// One contribution to the buffered byte window.
@@ -1391,15 +1376,15 @@ enum FrameLength {
     /// this message, then stop the direction so no later byte is framed as
     /// another message.
     Final(usize),
-    /// The bytes are a continuation, ending at this many bytes.
-    Continuation(usize),
     /// The declared length is invalid for the protocol.
     Invalid(&'static str),
-    /// The declared length is larger than the reassembly limit.
-    Oversized(usize),
-    /// The header block exceeds the shared decoder cap; skip one capped
-    /// window and keep the direction alive for later messages.
-    HeaderOversized(usize),
+    /// Skip a PDU that exceeds a decoding limit. A tunnel, not a message,
+    /// follows a `last` one, so the direction stops after it.
+    Oversized {
+        length: usize,
+        reason: &'static str,
+        last: bool,
+    },
     /// The message cannot be delimited within the limit; report and stop the
     /// direction rather than skipping into the middle of its body.
     FatalOversized(&'static str),
@@ -1407,7 +1392,15 @@ enum FrameLength {
 
 /// Per-insert facts shared by the PDU loop.
 #[derive(Clone, Copy)]
-struct InsertState {
+struct InsertState<'a> {
+    /// The upper protocol framing the direction.
+    ulp: Ulp,
+    /// Sequence number of `payload`.
+    sequence: u32,
+    /// The segment's frame number.
+    frame: u64,
+    /// The segment's bytes that are not below the window start.
+    payload: &'a [u8],
     /// Contiguous covered bytes before this insert filled its segment.
     contiguous_before: usize,
     /// The segment carries FIN.
@@ -1439,32 +1432,9 @@ pub(crate) struct StreamBuffer {
     /// Maintained incrementally so a one-byte-segment flood stays linear
     /// instead of rescanning the whole window on every insert.
     contiguous: usize,
-    /// Absolute index of the pending message's first LF, once found.
-    first_newline: Option<usize>,
-    /// Absolute prefix examined for `first_newline` with no match.
-    newline_scan: usize,
-    /// Absolute index of the first LF at or after the continuation probe.
-    continuation_newline: Option<usize>,
-    /// Absolute prefix examined for `continuation_newline`.
-    continuation_scan: usize,
-    /// Absolute end of the pending header block (`\r\n\r\n`).
-    header_end: Option<usize>,
-    /// Absolute prefix examined for `header_end` with no match.
-    header_scan: usize,
-    /// Parsed framing of the pending header block.
-    header_framing: Option<Framing>,
-    /// Cursor of the pending chunked-body parser.
-    chunk_parse: Option<ChunkScanner>,
-    /// The pending chunked body's framing was already found unusable.
-    ///
-    /// The scanner cannot continue past an unusable size line or a boundary
-    /// that is not CRLF, and the message ends when the covered prefix or the
-    /// stream does. Remembering that keeps a stream being finished from
-    /// rescanning the body from its first chunk on every insert.
-    chunk_invalid: bool,
-    /// New chunked scanners built for the pending body (tests only).
-    #[cfg(test)]
-    chunk_scans: usize,
+    /// The HTTP/1.x scans of the message at the window start. Their offsets
+    /// are relative to the window, so compaction keeps them.
+    http1: Http1Framer,
     /// Contributions from segments that supplied at least one new byte.
     contributions: Vec<Contribution>,
     /// Novel payload bytes retained outside the vectors above.
@@ -1475,16 +1445,8 @@ pub(crate) struct StreamBuffer {
     started_any: bool,
     /// Frame that supplied conflicting overlapping bytes to the pending PDU.
     conflict_frame: Option<u64>,
-    /// The next response in this direction answers a HEAD request.
-    head_pending: bool,
-    /// The next response is a 2xx reply to CONNECT.
-    connect_pending: bool,
-    /// A 2xx answer to CONNECT turned the connection into a tunnel, so this
-    /// direction never frames another message. [`Self::clear`] keeps it: the
-    /// tunnel lasts as long as the connection.
-    tunnel: bool,
-    /// Sequence just past an oversized PDU that must be skipped.
-    skip_until: Option<u32>,
+    /// The oversized PDU ends here, possibly in a later segment.
+    skip_end: Option<u32>,
     /// The pending PDU's first segment lacked its framing header.
     short_start: bool,
     /// The HTTP/2 connection preface has been consumed in this direction.
@@ -1554,7 +1516,6 @@ impl StreamBuffer {
         self.data.drain(..head);
         self.covered.drain(..head.min(self.covered.len()));
         self.contiguous = self.contiguous.saturating_sub(head);
-        self.reset_http_scan();
         for contribution in &mut self.contributions {
             if contribution.offset >= head {
                 contribution.offset = contribution.offset.saturating_sub(head);
@@ -1621,7 +1582,7 @@ impl StreamBuffer {
         self.heap = 0;
         self.head = 0;
         self.contiguous = 0;
-        self.reset_http_scan();
+        self.http1 = Http1Framer::default();
     }
 
     /// Drop the pending bytes and release large allocations.
@@ -1629,61 +1590,68 @@ impl StreamBuffer {
     /// Large allocations are released rather than kept for the next PDU: the
     /// state ledger counts `Vec` capacity, and a retained 65 MiB `data` plus
     /// `covered` pair would otherwise keep the conversation over its cap.
-    pub(crate) fn clear(&mut self) {
+    /// The exchange keeps the message those bytes began, for a pending skip
+    /// to complete; `clear` drops it.
+    fn reset(&mut self) {
         self.frontier = self.start.or(self.frontier);
         self.start = None;
         self.release_large_buffers();
         self.refused = false;
         self.conflict_frame = None;
-        self.head_pending = false;
-        self.connect_pending = false;
-        self.skip_until = None;
+        self.skip_end = None;
         self.short_start = false;
     }
 
-    /// Insert one segment payload and report every PDU it touched.
-    ///
-    /// `sequence` starts the payload and `frame` is its frame number. Bytes
-    /// already supplied by an earlier segment are kept; only new bytes extend
-    /// the window. A segment that begins after a hole still buffers, and the
-    /// PDU completes when the hole is filled. `_reassemble` mirrors
-    /// `tcp.reassemble_out_of_order`, but the buffer waits for the hole either
-    /// way.
-    #[cfg(test)]
-    pub(crate) fn insert(
-        &mut self,
-        sequence: u32,
-        payload: &[u8],
-        frame: u64,
-        reassemble: bool,
-    ) -> ReassemblyReport {
-        self.insert_with_file_and_fin(sequence, payload, frame, frame, reassemble, false)
+    /// Drop the pending message along with its bytes.
+    fn clear(&mut self, side: &mut Side<'_>) {
+        self.reset();
+        side.abandon();
     }
 
-    /// Insert one segment payload, retaining the capture frame number.
+    /// Drop the pending message and frame nothing more in this direction.
+    fn refuse(&mut self, side: &mut Side<'_>) {
+        self.clear(side);
+        self.refused = true;
+    }
+
+    /// Insert one segment payload without FIN, numbering both frames `frame`.
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, sequence: u32, payload: &[u8], frame: u64) -> ReassemblyReport {
+        self.insert_with_fin(sequence, payload, frame, false)
+    }
+
+    /// Insert one segment payload, numbering both frames `frame`.
     ///
-    /// The output pass renumbers displayed frames, while two-pass annotations
-    /// are keyed by the capture's own numbers.
-    /// Insert one segment payload, defaulting the capture frame to `frame`.
+    /// A lone direction never hears its peer, so a fresh exchange frames it
+    /// as the connection would.
+    #[cfg(test)]
     pub(crate) fn insert_with_fin(
         &mut self,
         sequence: u32,
         payload: &[u8],
         frame: u64,
-        reassemble: bool,
         fin: bool,
     ) -> ReassemblyReport {
-        self.insert_with_file_and_fin(sequence, payload, frame, frame, reassemble, fin)
+        let mut exchange = ConnectionExchange::default();
+        self.insert_with_file_and_fin(sequence, payload, frame, frame, fin, &mut exchange.side(0))
     }
 
-    pub(crate) fn insert_with_file_and_fin(
+    /// Insert one segment payload and report every PDU it touched.
+    ///
+    /// `sequence` starts the payload; `frame` is the displayed frame number
+    /// and `file` the capture's own, which keys two-pass annotations. Bytes
+    /// already supplied by an earlier segment are kept; only new bytes extend
+    /// the window. A segment that begins after a hole still buffers, and the
+    /// PDU completes when the hole is filled. `side` is this direction's side
+    /// of the connection's HTTP/1.x exchange.
+    fn insert_with_file_and_fin(
         &mut self,
         mut sequence: u32,
         payload: &[u8],
         frame: u64,
         file: u64,
-        _reassemble: bool,
         fin: bool,
+        side: &mut Side<'_>,
     ) -> ReassemblyReport {
         let mut report = ReassemblyReport::default();
         let Some(ulp) = self.ulp else {
@@ -1698,21 +1666,23 @@ impl StreamBuffer {
 
         // Drop bytes that belong to an oversized PDU whose body is not kept.
         let mut payload = payload;
-        if let Some(skip) = self.skip_until {
-            let difference = sequence.wrapping_sub(skip) as i32;
+        if let Some(end) = self.skip_end {
+            let difference = sequence.wrapping_sub(end) as i32;
             if difference < 0 {
                 let before = usize::try_from(-i64::from(difference)).unwrap_or(usize::MAX);
-                if before >= payload.len() {
+                if before > payload.len() {
                     return report;
                 }
                 payload = payload.get(before..).unwrap_or_default();
-                sequence = sequence.wrapping_add(u32::try_from(before).unwrap_or(u32::MAX));
+                sequence = end;
             }
-            self.skip_until = None;
+            self.skip_end = None;
+            self.frontier = Some(end);
+            report.skipped(side.skip_ended());
         }
         if payload.is_empty() {
             if fin {
-                self.finish_on_close(ulp, sequence, frame, &mut report);
+                self.finish_on_close(ulp, sequence, frame, file, side, &mut report);
             }
             return report;
         }
@@ -1777,12 +1747,7 @@ impl StreamBuffer {
             // same connection still decodes.
             report.oversized = Some(ulp.pdu_limit_label());
             report.error_frame = Some(frame);
-            let skip = self
-                .start
-                .unwrap_or(sequence)
-                .wrapping_add(u32::try_from(end).unwrap_or(u32::MAX));
-            self.clear();
-            self.skip_until = Some(skip);
+            self.skip_pdu(sequence, end, None, side, &mut report);
             return report;
         }
         self.ensure(end, window_limit);
@@ -1832,8 +1797,7 @@ impl StreamBuffer {
             {
                 report.error = true;
                 report.error_frame = Some(frame);
-                self.clear();
-                self.refused = true;
+                self.refuse(side);
                 return report;
             }
             self.contributions.push(Contribution {
@@ -1859,15 +1823,16 @@ impl StreamBuffer {
             None
         };
         self.emit_pdus(
-            ulp,
-            sequence,
-            frame,
-            payload,
             InsertState {
+                ulp,
+                sequence,
+                frame,
+                payload,
                 contiguous_before,
                 fin,
                 fin_end,
             },
+            side,
             &mut report,
         );
         prepend_dropped_prefix(&mut report.actions, &dropped_prefix);
@@ -1887,9 +1852,11 @@ impl StreamBuffer {
         ulp: Ulp,
         segment_sequence: u32,
         frame: u64,
+        file: u64,
+        side: &mut Side<'_>,
         report: &mut ReassemblyReport,
     ) {
-        if self.start.is_none() || ulp != Ulp::Http {
+        if ulp != Ulp::Http {
             return;
         }
         let Some(start) = self.start else {
@@ -1900,42 +1867,27 @@ impl StreamBuffer {
             return;
         }
         let fin_end = usize::try_from(relative).unwrap_or(usize::MAX);
-        let contiguous = self.covered_prefix();
-        if contiguous < fin_end {
+        if self.covered_prefix() < fin_end {
             return;
         }
-        let covered = contiguous.min(fin_end);
-        let data = self.extract_prefix(covered);
-        let Some(header_end) = header_section_end(&data) else {
+        let (framer, window) = self.http1();
+        let window = window.get(..fin_end).unwrap_or(window);
+        let covered = window.len();
+        let Some((length, message)) = framer.frame_at_close(window, side) else {
             return;
         };
-        if header_end > MAX_HEADER_BYTES {
-            // The decoder cannot accept this close-delimited message; report
-            // the header cap and do not emit partial framing at FIN.
-            report.oversized = Some("1 MiB header");
+        if let FrameLength::Oversized { reason, .. } = length {
+            report.oversized = Some(reason);
             report.error_frame = Some(frame);
-            self.clear();
+            skip_whole(message.event, side, report);
+            self.clear(side);
             return;
         }
-        let header = data.get(..header_end).unwrap_or_default();
-        if !matches!(http_start(header), Some(HttpStart::Response(_))) {
-            return;
-        }
-        // Only a response the rules delimit by the connection close belongs to
-        // this path (RFC 9112 section 6.3 cases 5 and 8); every other framing
-        // ends the message earlier and was already emitted.
-        if covered == 0
-            || !matches!(
-                Framing::of_block(header).body_plan(self.answer()),
-                BodyPlan::CloseDelimited | BodyPlan::InvalidLength
-            )
-        {
-            return;
-        }
+        let data = self.extract_prefix(covered);
         let mut segments = self.segment_list(covered, &data);
         segments.push(PduSegment {
             frame,
-            file: frame,
+            file,
             offset: covered,
             length: 0,
             data: Bytes::default(),
@@ -1957,7 +1909,7 @@ impl StreamBuffer {
                 retransmitted: false,
             },
             pdu_size: None,
-            continuation: false,
+            http_message: Some(message.complete(side)),
             fin: true,
         });
         if let Some(conflict_frame) = self.conflict_frame.take() {
@@ -1970,13 +1922,17 @@ impl StreamBuffer {
     /// Emit every complete PDU starting at the window's front.
     fn emit_pdus(
         &mut self,
-        ulp: Ulp,
-        segment_sequence: u32,
-        frame: u64,
-        payload: &[u8],
-        mut state: InsertState,
+        mut state: InsertState<'_>,
+        side: &mut Side<'_>,
         report: &mut ReassemblyReport,
     ) {
+        let InsertState {
+            ulp,
+            sequence: segment_sequence,
+            frame,
+            payload,
+            ..
+        } = state;
         let mut emitted = 0_usize;
         let mut grouping_used = false;
         loop {
@@ -1987,34 +1943,35 @@ impl StreamBuffer {
                 report.error = true;
                 report.error_frame = Some(frame);
                 report.limit_reached = true;
-                self.clear();
-                self.refused = true;
+                self.refuse(side);
                 return;
             }
-            let (length, continuation, last) = match self.frame_length(ulp, state.fin_end) {
+            let (extent, http_message) = self.frame_length(ulp, state.fin_end, side);
+            let (length, last) = match extent {
                 FrameLength::NeedMore => {
-                    self.add_partial(
-                        ulp,
-                        segment_sequence,
-                        payload,
-                        None,
-                        state.contiguous_before,
-                        report,
-                    );
+                    self.add_partial(state, None, http_message, report);
                     return;
                 }
                 FrameLength::Invalid(message) => {
                     report.malformed = Some(message);
-                    self.clear();
-                    self.refused = true;
+                    self.refuse(side);
                     return;
                 }
-                FrameLength::Oversized(length) => {
-                    report.oversized = Some(ulp.pdu_limit_label());
+                FrameLength::Oversized {
+                    length,
+                    reason,
+                    last,
+                } => {
+                    report.oversized = Some(reason);
                     report.error_frame = Some(frame);
+                    let event = http_message.and_then(|message| message.event);
+                    if last {
+                        skip_whole(event, side, report);
+                        self.refuse(side);
+                        return;
+                    }
                     if length > 0 && self.covered_prefix() >= length {
-                        // The declared end lies in this window; skip it and
-                        // keep parsing the bytes that follow in this segment.
+                        skip_whole(event, side, report);
                         self.consume(length);
                         state.contiguous_before = state.contiguous_before.saturating_sub(length);
                         if let Some(end) = state.fin_end.as_mut() {
@@ -2022,49 +1979,20 @@ impl StreamBuffer {
                         }
                         continue;
                     }
-                    let start = self.start.unwrap_or(segment_sequence);
-                    let skip = start.wrapping_add(u32::try_from(length).unwrap_or(u32::MAX));
-                    self.clear();
-                    self.skip_until = Some(skip);
-                    return;
-                }
-                FrameLength::HeaderOversized(length) => {
-                    report.oversized = Some("1 MiB header");
-                    report.error_frame = Some(frame);
-                    if length > 0 && self.covered_prefix() >= length {
-                        self.consume(length);
-                        state.contiguous_before = state.contiguous_before.saturating_sub(length);
-                        if let Some(end) = state.fin_end.as_mut() {
-                            *end = end.saturating_sub(length);
-                        }
-                        continue;
-                    }
-                    let start = self.start.unwrap_or(segment_sequence);
-                    let skip = start.wrapping_add(u32::try_from(length).unwrap_or(u32::MAX));
-                    self.clear();
-                    self.skip_until = Some(skip);
+                    self.skip_pdu(segment_sequence, length, event, side, report);
                     return;
                 }
                 FrameLength::FatalOversized(label) => {
                     report.oversized = Some(label);
                     report.error_frame = Some(frame);
-                    self.clear();
-                    self.refused = true;
+                    self.refuse(side);
                     return;
                 }
-                FrameLength::Complete(length) => (length, false, false),
-                FrameLength::Final(length) => (length, false, true),
-                FrameLength::Continuation(length) => (length, true, false),
+                FrameLength::Complete(length) => (length, false),
+                FrameLength::Final(length) => (length, true),
             };
             if length == 0 || self.covered_prefix() < length {
-                self.add_partial(
-                    ulp,
-                    segment_sequence,
-                    payload,
-                    Some(length),
-                    state.contiguous_before,
-                    report,
-                );
+                self.add_partial(state, Some(length), http_message, report);
                 return;
             }
             let grouped = self.short_start && !grouping_used && self.covered_prefix() > length;
@@ -2091,13 +2019,7 @@ impl StreamBuffer {
                 });
             let pdu_size =
                 |exposed: bool| exposed.then(|| u32::try_from(length).unwrap_or(u32::MAX));
-            if ulp == Ulp::Http
-                && let Some(HttpStart::Response(code)) = http_start(&data)
-                && code.is_none_or(|code| code >= 200)
-            {
-                self.head_pending = false;
-                self.connect_pending = false;
-            }
+            let http_message = http_message.map(|message| message.complete(side));
             if standalone {
                 let difference = pdu_start.wrapping_sub(segment_sequence) as i32;
                 let offset = usize::try_from(difference).unwrap_or(0);
@@ -2107,7 +2029,7 @@ impl StreamBuffer {
                         data: Bytes::from(bytes),
                         offset,
                         pdu_size: pdu_size(ulp.standalone_pdu_size()),
-                        continuation,
+                        http_message,
                         fin: state.fin,
                     });
                 }
@@ -2140,7 +2062,7 @@ impl StreamBuffer {
                     },
                     segment_data: piece,
                     pdu_size: pdu_size(ulp.reassembled_pdu_size()),
-                    continuation,
+                    http_message,
                     fin: state.fin,
                 });
             }
@@ -2159,8 +2081,7 @@ impl StreamBuffer {
                 // CONNECT tunnel leaves no further message on this direction.
                 // The emitted PDU is kept; the bytes after it are dropped
                 // along with the direction.
-                self.clear();
-                self.refused = true;
+                self.refuse(side);
                 return;
             }
             if let Some(next) = self.start {
@@ -2182,176 +2103,54 @@ impl StreamBuffer {
         }
     }
 
-    /// Forget the cached HTTP framing scans for the pending window.
-    fn reset_http_scan(&mut self) {
-        self.first_newline = None;
-        self.newline_scan = 0;
-        self.continuation_newline = None;
-        self.continuation_scan = 0;
-        self.header_end = None;
-        self.header_scan = 0;
-        self.header_framing = None;
-        self.chunk_parse = None;
-        self.chunk_invalid = false;
-        // The bounded-rescan test counts the scanners each message builds.
-        #[cfg(test)]
-        let _ = std::mem::take(&mut self.chunk_scans);
-    }
-
-    /// Advance the HTTP framing scans to the covered prefix.
-    ///
-    /// A hostile stream of one-byte segments with no newline must not make
-    /// every insert rescan the whole window; each byte is examined once per
-    /// pending message.
-    fn scan_http_prefix(&mut self) {
-        if self.ulp != Some(Ulp::Http) {
+    /// Skip a message whose end lies beyond the window until that end
+    /// arrives; the exchange decides when its event counts.
+    fn skip_pdu(
+        &mut self,
+        sequence: u32,
+        length: usize,
+        event: Option<HttpExchangeEvent>,
+        side: &mut Side<'_>,
+        report: &mut ReassemblyReport,
+    ) {
+        let start = self.start.unwrap_or(sequence);
+        // Sequence numbers compare only within half their space (RFC 1982
+        // section 3.2), so a longer message cannot be followed to its end: it
+        // settles now, and nothing after it in this direction is framed.
+        let Some(length) = u32::try_from(length)
+            .ok()
+            .filter(|length| *length < 1 << 31)
+        else {
+            skip_whole(event, side, report);
+            self.refuse(side);
             return;
-        }
+        };
+        report.skipped(side.skip(event));
+        self.reset();
+        self.skip_end = Some(start.wrapping_add(length));
+    }
+
+    /// The HTTP/1.x framer, with the covered window it frames.
+    fn http1(&mut self) -> (&mut Http1Framer, &[u8]) {
         let covered = self.covered_prefix();
-        let end = self.head.saturating_add(covered);
-        if self.first_newline.is_none() && self.newline_scan < end {
-            let start = self.newline_scan.max(self.head);
-            match self
-                .data
-                .get(start..end)
-                .and_then(|window| window.iter().position(|byte| *byte == b'\n'))
-            {
-                Some(index) => self.first_newline = Some(start.saturating_add(index)),
-                None => self.newline_scan = end,
-            }
-        }
-        // The continuation probe skips one leading CRLF (see
-        // `http_continuation_length`); invalidate a newline that belonged to
-        // that prefix once both bytes are covered.
-        let probe_start = if self
-            .data
-            .get(self.head..self.head.saturating_add(2))
-            .is_some_and(|prefix| prefix == b"\r\n")
-        {
-            self.head.saturating_add(2)
-        } else {
-            self.head
-        };
-        if self
-            .continuation_newline
-            .is_some_and(|index| index < probe_start)
-        {
-            self.continuation_newline = None;
-            self.continuation_scan = self.continuation_scan.max(probe_start);
-        }
-        if self.continuation_newline.is_none() {
-            let start = self.continuation_scan.max(probe_start);
-            if start < end {
-                match self
-                    .data
-                    .get(start..end)
-                    .and_then(|window| window.iter().position(|byte| *byte == b'\n'))
-                {
-                    Some(index) => {
-                        self.continuation_newline = Some(start.saturating_add(index));
-                    }
-                    None => self.continuation_scan = end,
-                }
-            }
-        }
-        if self.header_end.is_none() && self.header_scan < end {
-            // Keep the last three bytes so a CRLFCRLF split across inserts is
-            // still found.
-            let start = self.header_scan.saturating_sub(3).max(self.head);
-            match self
-                .data
-                .get(start..end)
-                .and_then(|window| window.windows(4).position(|w| w == b"\r\n\r\n"))
-            {
-                Some(index) => {
-                    self.header_end = Some(start.saturating_add(index).saturating_add(4))
-                }
-                None => self.header_scan = end,
-            }
-        }
-        if self.header_framing.is_none()
-            && let Some(header_end) = self.header_end
-        {
-            let header_end = header_end.saturating_sub(self.head);
-            let start_line = self
-                .relative_first_newline()
-                .map(|index| index.saturating_add(1))
-                .unwrap_or(0);
-            if header_end > start_line
-                && let Some(header) = self.data.get(self.head..self.head + header_end)
-            {
-                self.header_framing = Some(Framing::of_block(header));
-            }
-        }
-    }
-
-    /// The cached first newline relative to the current window.
-    fn relative_first_newline(&self) -> Option<usize> {
-        self.first_newline
-            .map(|index| index.saturating_sub(self.head))
-    }
-
-    /// The cached continuation newline relative to the current window.
-    fn relative_continuation_newline(&self) -> Option<usize> {
-        self.continuation_newline
-            .map(|index| index.saturating_sub(self.head))
-    }
-
-    /// The cached header end relative to the current window.
-    fn relative_header_end(&self) -> Option<usize> {
-        self.header_end.map(|index| index.saturating_sub(self.head))
-    }
-
-    /// Whether the pending HTTP message has a Content-Length or chunked body.
-    ///
-    /// A close-delimited response is reassembled silently until FIN; its
-    /// continuation segments show no HTTP start line.
-    fn http_pending_has_body_delimiter(&self) -> bool {
-        let Some(framing) = self.header_framing else {
-            return false;
-        };
-        matches!(
-            framing.body_plan(self.answer()),
-            BodyPlan::Fixed(_) | BodyPlan::Chunked
-        )
-    }
-
-    /// The peer-request facts the framing rules need (RFC 9112 section 6.3).
-    fn answer(&self) -> Answer {
-        Answer {
-            head: self.head_pending,
-            connect: self.connect_pending,
-        }
-    }
-
-    /// The pending PDU's first line, when one is buffered.
-    ///
-    /// A continuation segment shows the start line even though it arrived in
-    /// an earlier segment; the buffer supplies it.
-    fn partial_start_line(&self) -> Vec<u8> {
-        const MAX_START_LINE: usize = 1024;
-        let Some(data) = self.data.get(..self.covered_prefix()) else {
-            return Vec::new();
-        };
-        let end = self
-            .relative_first_newline()
-            .map(|index| index.saturating_add(1))
-            .unwrap_or(data.len())
-            .min(MAX_START_LINE)
-            .min(data.len());
-        data.get(..end).unwrap_or_default().to_vec()
+        let window = self.data.get(self.head..).unwrap_or_default();
+        (&mut self.http1, window.get(..covered).unwrap_or_default())
     }
 
     /// Add the partial-PDU action for this segment, if it contributed bytes.
     fn add_partial(
         &mut self,
-        ulp: Ulp,
-        segment_sequence: u32,
-        payload: &[u8],
+        state: InsertState<'_>,
         length: Option<usize>,
-        contiguous_before: usize,
+        http_message: Option<FramedMessage>,
         report: &mut ReassemblyReport,
     ) {
+        let InsertState {
+            ulp,
+            sequence: segment_sequence,
+            payload,
+            ..
+        } = state;
         let Some(start) = self.start else {
             return;
         };
@@ -2369,15 +2168,19 @@ impl StreamBuffer {
             // segment.
             return;
         }
-        let pdu_start = if !started_here
-            && segment_offset == contiguous_before
-            && ulp == Ulp::Http
-            && self.http_pending_has_body_delimiter()
-        {
-            self.partial_start_line()
-        } else {
-            Vec::new()
-        };
+        // A continuation segment of an HTTP message shows its start line,
+        // unless the message is a close-delimited response: that is
+        // reassembled silently until FIN.
+        let declares_body_end = http_message.is_some_and(|message| {
+            matches!(message.framing.body, BodyPlan::Fixed(_) | BodyPlan::Chunked)
+        });
+        let pdu_start =
+            if !started_here && segment_offset == state.contiguous_before && declares_body_end {
+                let (_, window) = self.http1();
+                start_line(window)
+            } else {
+                Vec::new()
+            };
         report.actions.push(PduAction::Partial {
             ulp,
             segment_data: piece,
@@ -2450,53 +2253,57 @@ impl StreamBuffer {
         })
     }
 
-    /// The declared PDU length once its fixed header is covered.
-    fn frame_length(&mut self, ulp: Ulp, fin_end: Option<usize>) -> FrameLength {
+    /// The PDU at the window's front: its declared length once its fixed
+    /// header is covered, with the framing of an HTTP/1.x message.
+    fn frame_length(
+        &mut self,
+        ulp: Ulp,
+        fin_end: Option<usize>,
+        side: &mut Side<'_>,
+    ) -> (FrameLength, Option<FramedMessage>) {
         let covered = self.covered_prefix();
-        match ulp {
-            Ulp::Dns => {
-                if covered < DNS_LENGTH_BYTES {
-                    return FrameLength::NeedMore;
-                }
-                match read_u16(self.window_data(), 0) {
-                    Some(length) => FrameLength::Complete(2 + usize::from(length)),
-                    None => FrameLength::NeedMore,
-                }
+        let length = match ulp {
+            Ulp::Dns if covered < DNS_LENGTH_BYTES => FrameLength::NeedMore,
+            Ulp::Dns => read_u16(self.window_data(), 0).map_or(FrameLength::NeedMore, |length| {
+                FrameLength::Complete(2 + usize::from(length))
+            }),
+            Ulp::Tls if covered < TLS_HEADER_BYTES => FrameLength::NeedMore,
+            Ulp::Tls => read_u16(self.window_data(), 3).map_or(FrameLength::NeedMore, |length| {
+                FrameLength::Complete(5 + usize::from(length))
+            }),
+            Ulp::Bgp => self.bgp_length(covered),
+            Ulp::Http => {
+                let (framer, window) = self.http1();
+                return framer.frame(window, fin_end, side);
             }
-            Ulp::Tls => {
-                if covered < TLS_HEADER_BYTES {
-                    return FrameLength::NeedMore;
-                }
-                match read_u16(self.window_data(), 3) {
-                    Some(length) => FrameLength::Complete(5 + usize::from(length)),
-                    None => FrameLength::NeedMore,
-                }
-            }
-            Ulp::Bgp => {
-                if covered < BGP_HEADER_BYTES {
-                    return FrameLength::NeedMore;
-                }
-                if !self
-                    .window_data()
-                    .get(..BGP_MARKER_BYTES)
-                    .is_some_and(|marker| marker.iter().all(|byte| *byte == 0xff))
-                {
-                    return FrameLength::Invalid("BGP marker is invalid");
-                }
-                let Some(length) = read_u16(self.window_data(), 16).map(usize::from) else {
-                    return FrameLength::NeedMore;
-                };
-                if length < BGP_HEADER_BYTES {
-                    return FrameLength::Invalid("BGP message length is invalid");
-                }
-                // An over-long message keeps its header, length and
-                // invalid-length expert; the body still has to arrive before
-                // the PDU completes, like any other length.
-                FrameLength::Complete(length)
-            }
-            Ulp::Http => self.http_length(covered, fin_end),
             Ulp::Http2 => self.http2_length(covered),
+        };
+        (length, None)
+    }
+
+    /// BGP: the 16-octet marker, then the message length (RFC 4271 section
+    /// 4.1).
+    fn bgp_length(&self, covered: usize) -> FrameLength {
+        if covered < BGP_HEADER_BYTES {
+            return FrameLength::NeedMore;
         }
+        if !self
+            .window_data()
+            .get(..BGP_MARKER_BYTES)
+            .is_some_and(|marker| marker.iter().all(|byte| *byte == 0xff))
+        {
+            return FrameLength::Invalid("BGP marker is invalid");
+        }
+        let Some(length) = read_u16(self.window_data(), 16).map(usize::from) else {
+            return FrameLength::NeedMore;
+        };
+        if length < BGP_HEADER_BYTES {
+            return FrameLength::Invalid("BGP message length is invalid");
+        }
+        // An over-long message keeps its header, length and invalid-length
+        // expert; the body still has to arrive before the PDU completes, like
+        // any other length.
+        FrameLength::Complete(length)
     }
 
     /// HTTP/2: the connection preface, then one frame per PDU.
@@ -2531,266 +2338,6 @@ impl StreamBuffer {
             return FrameLength::Invalid("HTTP/2 frame length is invalid");
         };
         FrameLength::Complete(HTTP2_HEADER_BYTES.saturating_add(length))
-    }
-
-    /// HTTP/1.x: the header block plus its content-length or chunked body.
-    fn http_length(&mut self, covered: usize, fin_end: Option<usize>) -> FrameLength {
-        // Advance the incremental framing scans before borrowing the window.
-        self.scan_http_prefix();
-        let limit = Ulp::Http.pdu_limit();
-        let continuation = {
-            let window = self.window_data();
-            let data = window.get(..covered).unwrap_or_default();
-            continuation(data, self.relative_continuation_newline()).map(|_| data.len())
-        };
-        if let Some(length) = continuation {
-            // Bytes that cannot begin a message are a "file data"
-            // continuation. A complete first line is enough; the continuation
-            // consumes the rest of the available bytes.
-            return FrameLength::Continuation(length);
-        }
-        let Some(header_end) = self.relative_header_end().filter(|end| *end <= covered) else {
-            // The shared header cap counts the start line as well as the
-            // field lines, like the decoder. Waiting past it could never
-            // produce a header the decoder accepts.
-            let header_area = covered;
-            if covered >= limit {
-                // A header that never terminates cannot be resynchronised.
-                return if header_area > MAX_HEADER_BYTES {
-                    FrameLength::FatalOversized("1 MiB header")
-                } else {
-                    FrameLength::FatalOversized(Ulp::Http.pdu_limit_label())
-                };
-            }
-            return FrameLength::NeedMore;
-        };
-        let Some(framing) = self.header_framing else {
-            // `scan_http_prefix` installs the framing as soon as the header
-            // block is complete.
-            return FrameLength::Oversized(limit);
-        };
-        let plan = framing.body_plan(self.answer());
-        let available = covered.saturating_sub(header_end);
-        if header_end > MAX_HEADER_BYTES {
-            // The decoder will not accept this header, but its framing still
-            // says where the message ends. Skip the whole message; never hand
-            // partial framing to the decoder.
-            return match plan {
-                // A bodyless status, or a response to HEAD, ends at the header
-                // section: a declared length describes a body the message does
-                // not carry.
-                BodyPlan::Empty => FrameLength::HeaderOversized(header_end),
-                // A 2xx answer to CONNECT is followed by tunnel bytes, not by
-                // another message, so nothing after the header can be framed.
-                BodyPlan::Answer => {
-                    self.tunnel = true;
-                    FrameLength::FatalOversized("1 MiB header")
-                }
-                BodyPlan::Fixed(length) => {
-                    FrameLength::HeaderOversized(header_end.saturating_add(length))
-                }
-                BodyPlan::Chunked => match self.chunked_body_end(header_end, covered, limit) {
-                    ChunkedEnd::Complete(end) => FrameLength::HeaderOversized(end),
-                    ChunkedEnd::NeedMore => {
-                        if let Some(end) = fin_end {
-                            if covered >= end {
-                                return FrameLength::HeaderOversized(end);
-                            }
-                            return FrameLength::NeedMore;
-                        }
-                        if covered >= limit {
-                            FrameLength::FatalOversized("1 MiB header")
-                        } else {
-                            FrameLength::NeedMore
-                        }
-                    }
-                    ChunkedEnd::TooLarge | ChunkedEnd::Invalid => {
-                        FrameLength::FatalOversized("1 MiB header")
-                    }
-                },
-                // A response without a declared end, close-delimited or with
-                // an unusable length, needs FIN to know its end.
-                BodyPlan::CloseDelimited => {
-                    if let Some(end) = fin_end {
-                        if covered < end {
-                            return FrameLength::NeedMore;
-                        }
-                        return FrameLength::HeaderOversized(end);
-                    }
-                    if covered >= limit {
-                        return FrameLength::FatalOversized("1 MiB header");
-                    }
-                    return FrameLength::NeedMore;
-                }
-                BodyPlan::InvalidLength if framing.response => {
-                    if let Some(end) = fin_end {
-                        if covered < end {
-                            return FrameLength::NeedMore;
-                        }
-                        return FrameLength::HeaderOversized(end);
-                    }
-                    if covered >= limit {
-                        return FrameLength::FatalOversized("1 MiB header");
-                    }
-                    return FrameLength::NeedMore;
-                }
-                // A request is never close-delimited (RFC 9112 section 6.3
-                // note), so an unusable length has no end to skip over.
-                BodyPlan::InvalidLength => FrameLength::FatalOversized("1 MiB header"),
-            };
-        }
-        match plan {
-            BodyPlan::Empty => FrameLength::Complete(header_end),
-            BodyPlan::Answer => {
-                // RFC 9112 section 6.3 case 2: a 2xx answer to CONNECT makes
-                // the connection a tunnel right after its header section
-                // (RFC 9110 section 9.3.6). The answer keeps the bytes already
-                // buffered, and neither direction frames a message again.
-                self.tunnel = true;
-                FrameLength::Final(header_end.saturating_add(available))
-            }
-            BodyPlan::Fixed(length) => {
-                let end = header_end.saturating_add(length);
-                if end > limit {
-                    // Skip to the declared end so a later message on the same
-                    // connection still decodes.
-                    FrameLength::Oversized(end)
-                } else {
-                    FrameLength::Complete(end)
-                }
-            }
-            BodyPlan::Chunked => match self.chunked_body_end(header_end, covered, limit) {
-                ChunkedEnd::Complete(end) => {
-                    if end > limit {
-                        FrameLength::Oversized(limit)
-                    } else {
-                        FrameLength::Complete(end)
-                    }
-                }
-                ChunkedEnd::NeedMore => match fin_end {
-                    Some(end) if covered < end => FrameLength::NeedMore,
-                    Some(end) => FrameLength::Complete(end.min(covered)),
-                    None if covered >= limit => {
-                        FrameLength::FatalOversized(Ulp::Http.pdu_limit_label())
-                    }
-                    None => FrameLength::NeedMore,
-                },
-                ChunkedEnd::TooLarge => FrameLength::FatalOversized(Ulp::Http.pdu_limit_label()),
-                ChunkedEnd::Invalid => match fin_end {
-                    Some(end) if covered < end => FrameLength::NeedMore,
-                    Some(end) => FrameLength::Complete(end.min(covered)),
-                    // An invalid chunk-size line loses the body's end, so no
-                    // later message boundary can be found on this direction
-                    // (RFC 9112 section 7.1). Emit the covered prefix and
-                    // refuse the direction like an unusable Content-Length.
-                    None => FrameLength::Final(covered),
-                },
-            },
-            BodyPlan::InvalidLength if framing.response => {
-                // An unusable Content-Length leaves a response without a
-                // declared boundary, so the connection close ends its body
-                // (RFC 9112 section 6.3 case 5 makes the framing invalid, and
-                // case 8 bounds it by the close). Waiting for FIN keeps a
-                // split capture and a one-segment capture identical.
-                let Some(end) = fin_end else {
-                    return FrameLength::NeedMore;
-                };
-                if covered < end {
-                    return FrameLength::NeedMore;
-                }
-                FrameLength::Complete(end.min(covered))
-            }
-            BodyPlan::InvalidLength => {
-                // RFC 9112 section 6.3 case 6: an invalid Content-Length makes
-                // the message framing unusable, and the connection cannot be
-                // reused for another message. A request is never
-                // close-delimited, so the captured remainder is the message;
-                // emit it and then stop the direction instead of framing
-                // later bytes as a new message.
-                FrameLength::Final(covered)
-            }
-            BodyPlan::CloseDelimited => {
-                // A response with no length is delimitable only by the
-                // connection close; wait for FIN and require the contiguous
-                // prefix to reach the FIN stream end (a gap exports nothing).
-                let Some(end) = fin_end else {
-                    return FrameLength::NeedMore;
-                };
-                if covered < end {
-                    return FrameLength::NeedMore;
-                }
-                FrameLength::Complete(end.min(covered))
-            }
-        }
-    }
-
-    /// Parse and cache one chunked body incrementally.
-    ///
-    /// The cursor and the pending chunk size survive between inserts, so each
-    /// chunk line is parsed once. Only the contiguous covered prefix is
-    /// trusted; a gap leaves the cursor at the incomplete construct.
-    fn chunked_body_end(&mut self, header_end: usize, covered: usize, limit: usize) -> ChunkedEnd {
-        if self.chunk_invalid {
-            // The body already failed its grammar; its end still depends on the
-            // covered prefix or the stream end, and rescanning the chunks could
-            // not produce a different answer.
-            return ChunkedEnd::Invalid;
-        }
-        let covered_end = self.head.saturating_add(covered);
-        let limit_end = self.head.saturating_add(limit);
-        let mut scanner = match self.chunk_parse {
-            Some(scanner) => scanner,
-            None => {
-                #[cfg(test)]
-                {
-                    self.chunk_scans = self.chunk_scans.saturating_add(1);
-                }
-                ChunkScanner::new(self.head.saturating_add(header_end))
-            }
-        };
-        loop {
-            match scanner.step(&self.data, covered_end) {
-                ChunkStep::Data { boundary_ok, .. } => {
-                    if !boundary_ok {
-                        // RFC 9112 section 7.1 requires CRLF; a message that
-                        // breaks the chunk framing cannot be delimited, so the
-                        // available prefix completes it.
-                        self.chunk_parse = None;
-                        self.chunk_invalid = true;
-                        return ChunkedEnd::Invalid;
-                    }
-                }
-                ChunkStep::Last | ChunkStep::Trailer { .. } => {}
-                ChunkStep::TrailerEnd { end, .. } => {
-                    self.chunk_parse = None;
-                    return if end > limit_end {
-                        ChunkedEnd::TooLarge
-                    } else {
-                        ChunkedEnd::Complete(end.saturating_sub(self.head))
-                    };
-                }
-                ChunkStep::Incomplete {
-                    pending, restart, ..
-                } => {
-                    // A declared chunk that cannot fit the reassembly limit is
-                    // refused before its bytes are buffered.
-                    let over = pending.is_some_and(|pending| {
-                        pending.data.saturating_add(pending.size).saturating_add(2) > limit_end
-                    }) || restart > limit_end;
-                    if over {
-                        self.chunk_parse = None;
-                        return ChunkedEnd::TooLarge;
-                    }
-                    self.chunk_parse = Some(scanner);
-                    return ChunkedEnd::NeedMore;
-                }
-                ChunkStep::Invalid { .. } => {
-                    self.chunk_parse = None;
-                    self.chunk_invalid = true;
-                    return ChunkedEnd::Invalid;
-                }
-            }
-        }
     }
 
     /// The number of contiguous covered bytes from the window start.
@@ -2866,7 +2413,7 @@ impl StreamBuffer {
     /// prefix later, so emitting many PDUs from one window stays linear.
     fn consume(&mut self, length: usize) {
         self.head = self.head.saturating_add(length);
-        self.reset_http_scan();
+        self.http1 = Http1Framer::default();
         self.start = self
             .start
             .map(|start| start.wrapping_add(u32::try_from(length).unwrap_or(u32::MAX)));
@@ -2948,30 +2495,10 @@ fn prepend_dropped_prefix(actions: &mut [PduAction], prefix: &[u8]) {
                 segment_data.offset = 0;
                 return;
             }
-            PduAction::SegmentData { .. } | PduAction::Standalone { .. } => {}
+            PduAction::SegmentData { .. }
+            | PduAction::Standalone { .. }
+            | PduAction::HttpSkipped { .. } => {}
         }
-    }
-}
-
-/// The first token of an HTTP message.
-enum HttpStart<'a> {
-    Request(&'a str),
-    Response(Option<u16>),
-}
-
-/// Read an HTTP request method or recognise a response start line.
-fn http_start(data: &[u8]) -> Option<HttpStart<'_>> {
-    let (line, _) = next_line(data, 0)?;
-    let line = crate::http_syntax::parse_start_line(line)?;
-    if line.is_response() {
-        return Some(HttpStart::Response(
-            line.response_code()
-                .and_then(|code| u16::try_from(code).ok()),
-        ));
-    }
-    match line {
-        crate::http_syntax::StartLine::Request { method, .. } => Some(HttpStart::Request(method)),
-        crate::http_syntax::StartLine::Response { .. } => None,
     }
 }
 
@@ -3000,18 +2527,12 @@ fn read_u24(data: &[u8], offset: usize) -> Option<u32> {
     )
 }
 
-/// Where a chunked body ends.
-enum ChunkedEnd {
-    Complete(usize),
-    NeedMore,
-    Invalid,
-    TooLarge,
-}
-
 /// Both directions of one conversation, each with its own reassembly limit.
 #[derive(Debug, Default)]
 pub(crate) struct ConversationStreams {
     directions: [StreamBuffer; 2],
+    /// The HTTP/1.x exchange both directions frame against.
+    exchange: ConnectionExchange,
 }
 
 impl ConversationStreams {
@@ -3020,40 +2541,6 @@ impl ConversationStreams {
         self.directions
             .get(direction.min(1))
             .unwrap_or_else(|| unreachable!("two directions are always present"))
-    }
-
-    /// Remember whether the next response in the other direction is bodyless.
-    ///
-    /// A response to HEAD carries no body even with Content-Length set
-    /// (RFC 9112 section 6.3). The request method is the only framing fact the
-    /// two directions share.
-    pub(crate) fn observe_http_request(&mut self, direction: usize, payload: &[u8]) {
-        let direction = direction.min(1);
-        let (first, second) = self.directions.split_at_mut(1);
-        let peer = if direction == 0 {
-            second.first_mut()
-        } else {
-            first.first_mut()
-        };
-        let Some(peer) = peer else {
-            return;
-        };
-        let line_end = payload.iter().position(|byte| *byte == b'\n');
-        let Some(line_end) = line_end else {
-            return;
-        };
-        let mut line = payload.get(..line_end).unwrap_or_default();
-        if let Some(stripped) = line.strip_suffix(b"\r") {
-            line = stripped;
-        }
-        if line.starts_with(b"HTTP/1.") {
-            return;
-        }
-        let Some(space) = line.iter().position(|byte| *byte == b' ') else {
-            return;
-        };
-        let method = line.get(..space).unwrap_or_default();
-        peer.head_pending = method.eq_ignore_ascii_case(b"HEAD");
     }
 
     pub(crate) fn direction_mut(&mut self, direction: usize) -> &mut StreamBuffer {
@@ -3065,7 +2552,11 @@ impl ConversationStreams {
 
     /// Bytes retained by both directions, including allocation capacity.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.directions.iter().map(StreamBuffer::heap_bytes).sum()
+        self.directions
+            .iter()
+            .map(StreamBuffer::heap_bytes)
+            .sum::<usize>()
+            .saturating_add(self.exchange.heap_bytes())
     }
 
     /// Payload bytes waiting in both direction buffers.
@@ -3080,78 +2571,175 @@ impl ConversationStreams {
             .sum()
     }
 
-    /// Track the request method for HTTP responses in the other direction.
-    ///
-    /// A response to HEAD has no body; the request method is the only
-    /// body-framing fact the two directions share.
-    pub(crate) fn observe_http_actions(&mut self, direction: usize, actions: &[PduAction]) {
+    /// Insert one direction's bytes, framed against the shared exchange.
+    pub(crate) fn insert(
+        &mut self,
+        direction: usize,
+        sequence: u32,
+        bytes: &[u8],
+        frame: FrameNumbers,
+        fin: bool,
+    ) -> ReassemblyReport {
         let direction = direction.min(1);
-        let (first, second) = self.directions.split_at_mut(1);
+        let tunnel = self.exchange.tunnel();
+        let Self {
+            directions,
+            exchange,
+        } = self;
+        let [first, second] = directions;
         let (current, peer) = if direction == 0 {
-            (first.first_mut(), second.first_mut())
+            (first, second)
         } else {
-            (second.first_mut(), first.first_mut())
+            (second, first)
         };
-        let (Some(current), Some(peer)) = (current, peer) else {
-            return;
-        };
-        for action in actions {
-            let (ulp, data) = match action {
-                PduAction::Standalone { ulp, data, .. } => (ulp, data.as_slice()),
-                PduAction::Reassembled { pdu, .. } => (&pdu.ulp, pdu.data.as_slice()),
-                _ => continue,
-            };
-            if *ulp != Ulp::Http {
-                continue;
-            }
-            match http_start(data) {
-                Some(HttpStart::Request(method)) => {
-                    peer.head_pending = method.eq_ignore_ascii_case("HEAD");
-                    peer.connect_pending = method.eq_ignore_ascii_case("CONNECT");
-                }
-                Some(HttpStart::Response(code)) if code.is_none_or(|code| code >= 200) => {
-                    current.head_pending = false;
-                    current.connect_pending = false;
-                }
-                Some(HttpStart::Response(_)) | None => {}
-            }
-        }
+        let report = current.insert_with_file_and_fin(
+            sequence,
+            bytes,
+            frame.display,
+            frame.file,
+            fin,
+            &mut exchange.side(direction),
+        );
         // The tunnel carries opaque bytes both ways (RFC 9110 section 9.3.6),
         // so the direction that sent CONNECT stops framing messages as well.
-        if current.tunnel && !peer.tunnel {
-            peer.clear();
-            peer.refused = true;
-            peer.tunnel = true;
+        if !tunnel && exchange.tunnel() {
+            peer.refuse(&mut exchange.side(direction ^ 1));
         }
+        report
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_syntax::{HttpFraming, MAX_HEADER_BYTES};
     use crate::state::DEFAULT_STATE_BUDGET;
 
     #[test]
     fn rejected_early_data_drops_its_request_but_keeps_the_tunnel() {
         let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
         let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 8080);
-        let frame = |number| HttpFrame {
-            display: number,
-            file: number,
-        };
         // A plain request on its own connection is forgotten entirely.
-        session.http_request(key, frame(1), None, Some("GET"), Some("/early"), None);
+        let _ = session.http_exchange(key, request(RequestMethod::Head), || info(1));
         session.discard_early_application(key);
-        assert_eq!(session.http_pending_method(key), None);
+        assert_eq!(session.http_pending_answer(key), RequestMethod::Other);
 
         // Beneath TLS inside a CONNECT tunnel, the 0-RTT request goes but the
         // tunnel the plaintext exchange opened stays.
-        session.http_request(key, frame(2), None, Some("CONNECT"), Some("h:443"), None);
-        let _ = session.http_response(key, 3, 200);
-        session.http_request(key, frame(4), None, Some("GET"), Some("/early"), None);
+        let _ = session.http_exchange(key, request(RequestMethod::Connect), || info(2));
+        let unused = || unreachable!("a response builds no request");
+        let _ = session.http_exchange(key, response(200, RequestMethod::Connect), unused);
+        let _ = session.http_exchange(key, request(RequestMethod::Head), || info(4));
         session.discard_early_application(key);
-        assert_eq!(session.http_pending_method(key), None);
+        assert_eq!(session.http_pending_answer(key), RequestMethod::Other);
         assert!(session.http_tunnel(key));
+    }
+
+    fn request(answer: RequestMethod) -> HttpExchangeEvent {
+        HttpExchangeEvent::Request(answer)
+    }
+
+    fn response(status: u32, answer: RequestMethod) -> HttpExchangeEvent {
+        HttpExchangeEvent::Response { status, answer }
+    }
+
+    fn info(frame: u64) -> HttpRequestInfo {
+        HttpRequestInfo {
+            frame,
+            file: frame,
+            time: None,
+            uri: Some(format!("/{frame}")),
+            full_uri: None,
+        }
+    }
+
+    #[test]
+    fn a_conversation_pairs_each_final_answer_with_its_request() {
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 80);
+        let unused = || unreachable!("a response builds no request");
+        assert!(
+            session
+                .http_exchange(key, response(200, RequestMethod::Other), unused)
+                .is_none()
+        );
+        assert_eq!(
+            session.http.len(),
+            0,
+            "an unanswered response keeps no state"
+        );
+
+        assert!(
+            session
+                .http_exchange(key, request(RequestMethod::Head), || info(3))
+                .is_none()
+        );
+        assert_eq!(session.http_pending_answer(key), RequestMethod::Head);
+        let early = session.http_exchange(key, response(103, RequestMethod::Head), unused);
+        assert_eq!(early.and_then(|request| request.uri), Some("/3".into()));
+        let last = session.http_exchange(key, response(200, RequestMethod::Head), unused);
+        assert_eq!(last.map(|request| request.frame), Some(3));
+        assert_eq!(session.http_pending_answer(key), RequestMethod::Other);
+        assert_eq!(session.http.len(), 0, "a consumed request leaves nothing");
+    }
+
+    #[test]
+    fn a_tunnel_outlives_its_request_and_a_suspended_budget_records_nothing() {
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 3128);
+        // A 2xx CONNECT answer opens the tunnel even when its request was
+        // not captured (RFC 9110 section 9.3.6).
+        let unused = || unreachable!("a response builds no request");
+        assert!(
+            session
+                .http_exchange(key, response(200, RequestMethod::Connect), unused)
+                .is_none()
+        );
+        assert!(session.http_tunnel(key));
+
+        // A quoted header decodes with the state suspended.
+        let mut quoted = SessionState::new(DEFAULT_STATE_BUDGET);
+        let _ = quoted.set_suspended(true);
+        let unused = || unreachable!("a suspended state builds no request");
+        assert!(
+            quoted
+                .http_exchange(key, request(RequestMethod::Head), unused)
+                .is_none()
+        );
+        let _ = quoted.set_suspended(false);
+        assert_eq!(quoted.http_pending_answer(key), RequestMethod::Other);
+    }
+
+    #[test]
+    fn a_suspended_close_leaves_a_plaintext_message_pending() {
+        // A close_notify quoted in an ICMP error decodes with the state
+        // suspended; only the connection's own close ends a message bounded
+        // by it (RFC 9112 section 6.3).
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 443);
+        let message = b"HTTP/1.1 200 OK\r\n\r\nclose-body";
+        let (open, _) =
+            session.insert_tls_plaintext(key, 1, 1, message, false, PlaintextAlpn::Other);
+        assert!(
+            matches!(open.actions.as_slice(), [PduAction::Partial { .. }]),
+            "{:?}",
+            open.actions
+        );
+        let _ = session.set_suspended(true);
+        let quoted = session.finish_tls_plaintext(key, 1, 2);
+        assert!(quoted.actions.is_empty(), "{:?}", quoted.actions);
+        let _ = session.set_suspended(false);
+        let closed = session.finish_tls_plaintext(key, 1, 3);
+        let completed: Vec<&[u8]> = closed
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PduAction::Standalone { data, .. } => Some(data.as_ref()),
+                PduAction::Reassembled { pdu, .. } => Some(pdu.data.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed, [message.as_slice()]);
     }
 
     #[test]
@@ -3443,6 +3031,58 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_beginning_no_message_is_http_only_after_one() {
+        // An ALPN protocol other than `h2`, or the end of the stream, picks
+        // the HTTP/1.x framer without evidence. Bytes that begin no message
+        // are continuation data only once the connection has carried a start
+        // line (RFC 9112 section 3), as on cleartext TCP.
+        fn continuations(report: &ReassemblyReport) -> Vec<&[u8]> {
+            report
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    PduAction::Standalone {
+                        ulp: Ulp::Http,
+                        data,
+                        http_message: None,
+                        ..
+                    } => Some(data.as_ref()),
+                    PduAction::Reassembled {
+                        pdu,
+                        http_message: None,
+                        ..
+                    } if pdu.ulp == Ulp::Http => Some(pdu.data.as_ref()),
+                    _ => None,
+                })
+                .collect()
+        }
+        let greeting = b"220 mail.example ESMTP\r\n";
+        let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 443);
+
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let (report, http) =
+            session.insert_tls_plaintext(key, 1, 1, greeting, false, PlaintextAlpn::Other);
+        assert!(!http);
+        assert!(continuations(&report).is_empty(), "{:?}", report.actions);
+
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let (report, _) =
+            session.insert_tls_plaintext(key, 1, 1, greeting, false, PlaintextAlpn::Unknown);
+        assert!(report.actions.is_empty(), "{:?}", report.actions);
+        let closed = session.finish_tls_plaintext(key, 1, 2);
+        assert!(continuations(&closed).is_empty(), "{:?}", closed.actions);
+
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let (_, http) =
+            session.insert_tls_plaintext(key, 0, 1, request, false, PlaintextAlpn::Other);
+        assert!(http);
+        let (report, _) =
+            session.insert_tls_plaintext(key, 1, 2, greeting, false, PlaintextAlpn::Other);
+        assert_eq!(continuations(&report), [greeting.as_slice()]);
+    }
+
+    #[test]
     fn adjacent_undecided_runs_from_one_frame_share_a_part() {
         // Two records of one frame form one run: the part's end advances
         // instead of a second part being pushed.
@@ -3534,7 +3174,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(6);
-        let report = buffer.insert(100, &pdu, 1, false);
+        let report = buffer.insert(100, &pdu, 1);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Standalone { .. })
@@ -3552,13 +3192,13 @@ mod tests {
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(6);
         let first_five = pdu.get(..5).unwrap_or_default();
-        let first = buffer.insert(100, first_five, 1, false);
+        let first = buffer.insert(100, first_five, 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Partial { segment_data, .. }) if segment_data.bytes == first_five
         ));
         let junk = pdu.get(5..).unwrap_or_default();
-        let completed = buffer.insert(105, junk, 2, false);
+        let completed = buffer.insert(105, junk, 2);
         assert_eq!(completed.actions.len(), 1, "{:?}", completed.actions);
         let Some(PduAction::Reassembled {
             pdu: reassembled, ..
@@ -3584,7 +3224,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(6);
-        let first = buffer.insert(100, pdu.get(..5).unwrap_or_default(), 1, false);
+        let first = buffer.insert(100, pdu.get(..5).unwrap_or_default(), 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Partial { .. })
@@ -3593,7 +3233,7 @@ mod tests {
         if let Some(byte) = junk.first_mut() {
             *byte = 0xff;
         }
-        let completed = buffer.insert(104, &junk, 2, false);
+        let completed = buffer.insert(104, &junk, 2);
         let Some(PduAction::Reassembled {
             pdu: reassembled, ..
         }) = completed.actions.first()
@@ -3619,14 +3259,14 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(10);
-        buffer.insert(100, pdu.get(..4).unwrap_or_default(), 1, false);
+        buffer.insert(100, pdu.get(..4).unwrap_or_default(), 1);
         let tail_bytes = pdu.get(6..).unwrap_or_default();
-        let tail = buffer.insert(106, tail_bytes, 2, false);
+        let tail = buffer.insert(106, tail_bytes, 2);
         assert!(matches!(
             tail.actions.first(),
             Some(PduAction::Partial { segment_data, .. }) if segment_data.bytes == tail_bytes
         ));
-        let fill = buffer.insert(104, pdu.get(4..6).unwrap_or_default(), 3, false);
+        let fill = buffer.insert(104, pdu.get(4..6).unwrap_or_default(), 3);
         let Some(PduAction::Reassembled {
             pdu: reassembled, ..
         }) = fill.actions.first()
@@ -3643,7 +3283,7 @@ mod tests {
         buffer.set_ulp(Ulp::Dns);
         let mut payload = dns_pdu(4);
         payload.extend_from_slice(&dns_pdu(5));
-        let report = buffer.insert(100, &payload, 1, false);
+        let report = buffer.insert(100, &payload, 1);
         let actions = actions(&report);
         assert_eq!(actions.len(), 2);
         assert!(matches!(
@@ -3659,14 +3299,14 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let first = dns_pdu(4);
-        let first_part = buffer.insert(100, first.get(..3).unwrap_or_default(), 1, false);
+        let first_part = buffer.insert(100, first.get(..3).unwrap_or_default(), 1);
         assert!(matches!(
             first_part.actions.first(),
             Some(PduAction::Partial { .. })
         ));
         let mut payload = first.get(3..).unwrap_or_default().to_vec();
         payload.extend_from_slice(&first);
-        let report = buffer.insert(103, &payload, 2, false);
+        let report = buffer.insert(103, &payload, 2);
         let actions = actions(&report);
         assert_eq!(actions.len(), 2);
         assert!(matches!(
@@ -3681,12 +3321,12 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(4);
-        let first = buffer.insert(100, &pdu, 1, false);
+        let first = buffer.insert(100, &pdu, 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Standalone { .. })
         ));
-        let repeat = buffer.insert(100, &pdu, 2, false);
+        let repeat = buffer.insert(100, &pdu, 2);
         assert!(matches!(
             repeat.actions.first(),
             Some(PduAction::SegmentData { segment_data }) if segment_data.bytes == pdu
@@ -3702,7 +3342,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         for sequence in 0..70_000_u32 {
-            let _ = buffer.insert(sequence, &[0x41], u64::from(sequence), false);
+            let _ = buffer.insert(sequence, &[0x41], u64::from(sequence));
         }
         // HTTP refuses at its segment-count cap long before the millionth
         // one-byte segment; the direction holds no retained bytes after it.
@@ -3723,7 +3363,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         for frame in 0..100_000_u64 {
-            let _ = buffer.insert(100, b"AAAAAAAAAA", frame, false);
+            let _ = buffer.insert(100, b"AAAAAAAAAA", frame);
         }
         assert!(buffer.heap_bytes() <= MAX_PDU_BYTES);
         assert!(!buffer.has_pending());
@@ -3743,12 +3383,7 @@ mod tests {
         payload.resize(MAX_PDU_BYTES, b'A');
         let mut last = ReassemblyReport::default();
         for frame in 0..(Ulp::Http.contribution_limit() / payload.len() + 2) {
-            last = buffer.insert(
-                100,
-                &payload,
-                u64::try_from(frame).unwrap_or(u64::MAX),
-                false,
-            );
+            last = buffer.insert(100, &payload, u64::try_from(frame).unwrap_or(u64::MAX));
             if buffer.refused {
                 break;
             }
@@ -3774,7 +3409,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         for sequence in 0..(Ulp::Http.segment_limit() as u32 + 100) {
-            let _ = buffer.insert(sequence, &[0x41], u64::from(sequence), false);
+            let _ = buffer.insert(sequence, &[0x41], u64::from(sequence));
         }
         assert!(!buffer.has_pending());
         assert!(buffer.refused);
@@ -3784,9 +3419,9 @@ mod tests {
     fn the_first_segment_must_carry_the_protocol_minimum() {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Bgp);
-        let outcome = buffer.insert(100, &[0xff; 10], 1, false);
+        let outcome = buffer.insert(100, &[0xff; 10], 1);
         assert!(outcome.actions.is_empty());
-        let later = buffer.insert(110, &[0xff; 10], 2, false);
+        let later = buffer.insert(110, &[0xff; 10], 2);
         assert!(later.actions.is_empty());
         assert!(!buffer.has_pending());
     }
@@ -3796,12 +3431,12 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let pdu = dns_pdu(6);
-        let first = buffer.insert(100, pdu.get(..1).unwrap_or_default(), 1, false);
+        let first = buffer.insert(100, pdu.get(..1).unwrap_or_default(), 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Partial { .. })
         ));
-        let completed = buffer.insert(101, pdu.get(1..).unwrap_or_default(), 2, false);
+        let completed = buffer.insert(101, pdu.get(1..).unwrap_or_default(), 2);
         assert!(matches!(
             completed.actions.first(),
             Some(PduAction::Reassembled { .. })
@@ -3815,7 +3450,7 @@ mod tests {
         let mut payload = vec![0xff; 16];
         payload.extend_from_slice(&19_u16.to_be_bytes());
         payload.push(4);
-        let first = buffer.insert(100, &payload, 1, false);
+        let first = buffer.insert(100, &payload, 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Standalone { .. })
@@ -3824,7 +3459,6 @@ mod tests {
             100_u32.saturating_add(u32::try_from(payload.len()).unwrap_or(0)),
             &[0xff; 10],
             2,
-            false,
         );
         assert!(short.actions.is_empty());
         assert!(!buffer.refused);
@@ -3837,14 +3471,14 @@ mod tests {
         let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
         let mut first = header.to_vec();
         first.extend_from_slice(b"close-");
-        let report = buffer.insert(1000, &first, 1, false);
+        let report = buffer.insert(1000, &first, 1);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Partial { .. })
         ));
         assert!(buffer.has_pending());
         let sequence = 1000_u32.saturating_add(u32::try_from(first.len()).unwrap_or(0));
-        let report = buffer.insert_with_fin(sequence, b"body", 2, false, true);
+        let report = buffer.insert_with_fin(sequence, b"body", 2, true);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Reassembled { .. })
@@ -3872,7 +3506,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let header = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\n";
-        let report = buffer.insert(1000, header, 1, false);
+        let report = buffer.insert(1000, header, 1);
         assert!(
             matches!(report.actions.first(), Some(PduAction::Partial { .. })),
             "the message must stay pending: {:?}",
@@ -3880,7 +3514,7 @@ mod tests {
         );
         assert!(buffer.has_pending());
         let sequence = 1000_u32.saturating_add(u32::try_from(header.len()).unwrap_or(0));
-        let report = buffer.insert(sequence, b"hello!", 2, false);
+        let report = buffer.insert(sequence, b"hello!", 2);
         assert!(
             !report.actions.iter().any(|action| matches!(
                 action,
@@ -3890,7 +3524,7 @@ mod tests {
             report.actions
         );
         let fin = sequence.saturating_add(6);
-        let report = buffer.insert_with_fin(fin, b"", 3, false, true);
+        let report = buffer.insert_with_fin(fin, b"", 3, true);
         assert!(
             matches!(report.actions.first(), Some(PduAction::Reassembled { .. })),
             "{:?}",
@@ -3919,7 +3553,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message = b"POST /x HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\nhello!";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         assert!(
             matches!(report.actions.first(), Some(PduAction::Standalone { .. })),
             "{:?}",
@@ -3942,7 +3576,7 @@ mod tests {
         buffer.set_ulp(Ulp::Http);
         let message: &[u8] =
             b"POST /x HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\nhello!";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         assert!(
             matches!(
                 report.actions.first(),
@@ -3954,7 +3588,7 @@ mod tests {
         assert!(buffer.refused);
         let sequence = 1000_u32.saturating_add(u32::try_from(message.len()).unwrap_or(0));
         let second: &[u8] = b"GET /next HTTP/1.1\r\nHost: split.test\r\n\r\n";
-        let report = buffer.insert(sequence, second, 2, false);
+        let report = buffer.insert(sequence, second, 2);
         assert!(
             report.actions.is_empty(),
             "the unusable direction frames no further message: {:?}",
@@ -3969,13 +3603,13 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nclose-body";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Partial { .. })
         ));
         let sequence = 1000_u32.saturating_add(u32::try_from(message.len()).unwrap_or(0));
-        let report = buffer.insert_with_fin(sequence, b"", 2, false, true);
+        let report = buffer.insert_with_fin(sequence, b"", 2, true);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Reassembled { .. })
@@ -3993,7 +3627,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message = b"HTTP/1.1 200 OK\r\n\r\nclose-body";
-        let report = buffer.insert_with_fin(1000, message, 1, false, true);
+        let report = buffer.insert_with_fin(1000, message, 1, true);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Standalone { .. })
@@ -4009,7 +3643,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let payload = b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGE";
-        let report = buffer.insert(100, payload, 1, false);
+        let report = buffer.insert(100, payload, 1);
         assert_eq!(report.actions.len(), 2, "{:?}", report.actions);
         assert!(matches!(
             report.actions.first(),
@@ -4029,7 +3663,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc1.1 200 OK\r\nContent-Len";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         let data: Vec<&[u8]> = report
             .actions
             .iter()
@@ -4051,7 +3685,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let payload = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx\r\nGET /next HTTP/1.1\r\nHost: h\r\n\r\n";
-        let report = buffer.insert(100, payload, 1, false);
+        let report = buffer.insert(100, payload, 1);
         let requests: Vec<&[u8]> = report
             .actions
             .iter()
@@ -4074,7 +3708,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message = b"HTTP/1.1 200 OK\r\n\r\nclose-body";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         assert!(matches!(
             report.actions.first(),
             Some(PduAction::Partial { .. })
@@ -4087,7 +3721,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Dns);
         let payload = vec![0_u8; 20_000];
-        let report = buffer.insert(100, &payload, 1, false);
+        let report = buffer.insert(100, &payload, 1);
         assert!(report.limit_reached);
         assert!(report.actions.len() <= MAX_PDUS_PER_INSERT);
         assert!(buffer.refused);
@@ -4104,7 +3738,7 @@ mod tests {
         for _ in 0..400 {
             payload.extend_from_slice(&[0, 0, 1, 0, 0, 0, 0, 0, 1, b'A']);
         }
-        let report = buffer.insert(100, &payload, 1, false);
+        let report = buffer.insert(100, &payload, 1);
         assert!(report.limit_reached);
         assert!(report.actions.len() <= MAX_HTTP2_PDUS_PER_INSERT);
         assert!(buffer.refused);
@@ -4117,7 +3751,7 @@ mod tests {
         let message =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\n\r\n";
         let split = message.len() - 5;
-        let first = buffer.insert(100, message.get(..split).unwrap_or_default(), 1, false);
+        let first = buffer.insert(100, message.get(..split).unwrap_or_default(), 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Partial { .. })
@@ -4126,7 +3760,6 @@ mod tests {
             100 + u32::try_from(split).unwrap_or(0),
             message.get(split..).unwrap_or_default(),
             2,
-            false,
         );
         let Some(PduAction::Reassembled { pdu, .. }) = completed.actions.first() else {
             return;
@@ -4147,7 +3780,7 @@ mod tests {
             message.get(cut..cut.saturating_add(8)),
             Some(b"-Length:".as_slice())
         );
-        let first = buffer.insert(100, message.get(..cut).unwrap_or_default(), 1, false);
+        let first = buffer.insert(100, message.get(..cut).unwrap_or_default(), 1);
         assert!(matches!(
             first.actions.first(),
             Some(PduAction::Partial { .. })
@@ -4157,7 +3790,6 @@ mod tests {
             100_u32.saturating_add(u32::try_from(cut).unwrap_or(u32::MAX)),
             message.get(cut..).unwrap_or_default(),
             2,
-            false,
         );
         let Some(PduAction::Reassembled { pdu, .. }) = completed.actions.first() else {
             return;
@@ -4183,7 +3815,7 @@ mod tests {
         let mut sequence = 100_u32;
         let mut report = ReassemblyReport::default();
         for chunk in message.chunks(1460) {
-            report = buffer.insert(sequence, chunk, 1, false);
+            report = buffer.insert(sequence, chunk, 1);
             sequence = sequence.wrapping_add(u32::try_from(chunk.len()).unwrap_or(u32::MAX));
         }
         let Some(PduAction::Reassembled { pdu, .. }) = report.actions.first() else {
@@ -4199,7 +3831,7 @@ mod tests {
         buffer.set_ulp(Ulp::Http);
         let mut message = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
         message.extend_from_slice(b"4600000\r\n");
-        let outcome = buffer.insert(100, &message, 1, false);
+        let outcome = buffer.insert(100, &message, 1);
         assert_eq!(outcome.oversized, Some("64 MiB HTTP"));
         assert!(!buffer.has_pending());
         assert!(buffer.refused);
@@ -4218,7 +3850,7 @@ mod tests {
             b'A',
         );
         message.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
-        let outcome = buffer.insert(100, &message, 1, false);
+        let outcome = buffer.insert(100, &message, 1);
         assert_eq!(outcome.oversized, Some("1 MiB header"));
         assert!(!buffer.has_pending());
         assert!(!buffer.refused);
@@ -4231,7 +3863,7 @@ mod tests {
         let declared = MAX_HTTP_MESSAGE_BYTES.saturating_add(1);
         let mut pdu = format!("POST / HTTP/1.1\r\nContent-Length: {declared}\r\n\r\n").into_bytes();
         pdu.resize(64, 0x41);
-        let outcome = buffer.insert(100, &pdu, 1, false);
+        let outcome = buffer.insert(100, &pdu, 1);
         assert_eq!(outcome.oversized, Some("64 MiB HTTP"));
         assert!(!buffer.has_pending());
     }
@@ -4242,7 +3874,7 @@ mod tests {
         buffer.set_ulp(Ulp::Dns);
         let mut pdu = 4_u16.to_be_bytes().to_vec();
         pdu.resize(MAX_PDU_BYTES.saturating_add(1), 0x41);
-        let outcome = buffer.insert(100, &pdu, 1, false);
+        let outcome = buffer.insert(100, &pdu, 1);
         assert_eq!(outcome.oversized, Some("1 MiB"));
         assert!(!buffer.has_pending());
         assert_eq!(outcome.actions.len(), 0);
@@ -4263,7 +3895,7 @@ mod tests {
         let mut sequence = 100_u32;
         let mut report = ReassemblyReport::default();
         for chunk in message.chunks(MAX_PDU_BYTES) {
-            report = buffer.insert(sequence, chunk, 1, false);
+            report = buffer.insert(sequence, chunk, 1);
             sequence = sequence.wrapping_add(u32::try_from(chunk.len()).unwrap_or(u32::MAX));
         }
         let actions = report.actions.len();
@@ -4292,12 +3924,10 @@ mod tests {
             format!("HTTP/1.1 200 OK\r\nContent-Length: {body_bytes}\r\n\r\n").into_bytes();
         message.resize(message.len().saturating_add(body_bytes), b'A');
         let first = message.len().saturating_sub(body_bytes / 2);
-        let http = streams.direction_mut(0).insert(
-            100,
-            message.get(..first).unwrap_or_default(),
-            1,
-            false,
-        );
+        let http =
+            streams
+                .direction_mut(0)
+                .insert(100, message.get(..first).unwrap_or_default(), 1);
         assert!(matches!(
             http.actions.first(),
             Some(PduAction::Partial { .. })
@@ -4305,7 +3935,7 @@ mod tests {
         let pdu = dns_pdu(65_000);
         let dns = streams
             .direction_mut(1)
-            .insert(200, pdu.get(..2).unwrap_or_default(), 2, false);
+            .insert(200, pdu.get(..2).unwrap_or_default(), 2);
         assert!(matches!(
             dns.actions.first(),
             Some(PduAction::Partial { .. })
@@ -4319,13 +3949,13 @@ mod tests {
 
     /// Two HTTP directions that observe each other's messages, as the TCP
     /// state drives them.
-    struct HttpExchange {
+    struct Connection {
         streams: ConversationStreams,
         next_sequence: [u32; 2],
         frame: u64,
     }
 
-    impl HttpExchange {
+    impl Connection {
         fn new() -> Self {
             let mut streams = ConversationStreams::default();
             streams.direction_mut(0).set_ulp(Ulp::Http);
@@ -4339,39 +3969,233 @@ mod tests {
 
         /// Deliver one in-order segment and report what it framed.
         fn send(&mut self, direction: usize, payload: &[u8]) -> ReassemblyReport {
-            self.frame = self.frame.saturating_add(1);
             let slot = self
                 .next_sequence
                 .get_mut(direction)
                 .unwrap_or_else(|| unreachable!("a direction is zero or one"));
             let sequence = *slot;
             *slot = sequence.wrapping_add(u32::try_from(payload.len()).unwrap_or(u32::MAX));
-            let report = self
-                .streams
-                .direction_mut(direction)
-                .insert(sequence, payload, self.frame, false);
-            self.streams
-                .observe_http_actions(direction, &report.actions);
-            report
+            self.deliver(direction, sequence, payload)
+        }
+
+        /// Deliver one segment at `sequence`, in the next frame.
+        fn deliver(&mut self, direction: usize, sequence: u32, payload: &[u8]) -> ReassemblyReport {
+            self.frame = self.frame.saturating_add(1);
+            self.streams.insert(
+                direction,
+                sequence,
+                payload,
+                FrameNumbers {
+                    display: self.frame,
+                    file: self.frame,
+                },
+                false,
+            )
         }
     }
 
     const CONNECT: &[u8] = b"CONNECT example.com:443 HTTP/1.1\r\nHost: h\r\n\r\n";
     const LATER_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
     const LATER_REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+    const HEAD_START: &[u8] = b"HEAD / HTTP/1.1\r\nHost:";
+    const HEAD_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n";
+    const GET_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+
+    #[test]
+    fn a_status_below_100_keeps_the_head_start() {
+        let mut connection = Connection::new();
+        connection.send(0, HEAD_START);
+        let _ = connection.send(1, b"HTTP/1.1 099 Odd\r\n\r\n");
+        let response = connection.send(1, HEAD_RESPONSE);
+        assert!(
+            matches!(
+                response.actions.as_slice(),
+                [PduAction::Standalone {
+                    http_message: Some(HttpMessageFrame {
+                        framing: HttpFraming {
+                            body: BodyPlan::Empty,
+                            ..
+                        },
+                        ..
+                    }),
+                    ..
+                }]
+            ),
+            "{:?}",
+            response.actions
+        );
+    }
+
+    #[test]
+    fn a_final_response_uses_the_head_start_once() {
+        let mut connection = Connection::new();
+        connection.send(0, HEAD_START);
+        let early = connection.send(1, b"HTTP/1.1 103 Early Hints\r\n\r\n");
+        assert_eq!(
+            exchange_events(&early),
+            [Some(HttpExchangeEvent::Response {
+                status: 103,
+                answer: RequestMethod::Head,
+            })]
+        );
+        let response = connection.send(1, HEAD_RESPONSE);
+        assert!(matches!(
+            response.actions.as_slice(),
+            [PduAction::Standalone {
+                http_message: Some(HttpMessageFrame {
+                    framing: HttpFraming {
+                        body: BodyPlan::Empty,
+                        ..
+                    },
+                    ..
+                }),
+                ..
+            }]
+        ));
+
+        let _ = connection.deliver(0, 1, HEAD_START);
+        let request = connection.send(0, b" h\r\n\r\n");
+        assert!(matches!(
+            request.actions.as_slice(),
+            [PduAction::Reassembled {
+                http_message: Some(HttpMessageFrame { exchange: None, .. }),
+                ..
+            }]
+        ));
+        assert!(matches!(
+            connection.send(1, GET_RESPONSE).actions.as_slice(),
+            [PduAction::Standalone { data, .. }] if data.as_slice() == GET_RESPONSE
+        ));
+    }
+
+    #[test]
+    fn a_retransmitted_request_segment_keeps_the_head_start() {
+        let mut connection = Connection::new();
+        connection.send(0, &[LATER_REQUEST, HEAD_START].concat());
+        connection.send(1, GET_RESPONSE);
+        // A copy of the GET lies below the completed frontier, so it only
+        // repeats consumed bytes; it says nothing new about the HEAD.
+        let repeat = connection.deliver(0, 1, LATER_REQUEST);
+        assert!(matches!(
+            repeat.actions.as_slice(),
+            [PduAction::SegmentData { .. }]
+        ));
+        assert!(matches!(
+            connection.send(1, HEAD_RESPONSE).actions.as_slice(),
+            [PduAction::Standalone {
+                http_message: Some(HttpMessageFrame {
+                    framing: HttpFraming {
+                        body: BodyPlan::Empty,
+                        ..
+                    },
+                    ..
+                }),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_head_start_skipped_past_the_window_frames_nothing() {
+        // A segment beyond the window skips the HEAD's message with no event
+        // to complete it later, so its start line frames no answer.
+        let mut connection = Connection::new();
+        connection.send(0, HEAD_START);
+        let far = 1_u32.wrapping_add(u32::try_from(Ulp::Http.window_limit(0)).unwrap_or(u32::MAX));
+        let skipped = connection.deliver(0, far, b"x");
+        assert_eq!(skipped.oversized, Some("64 MiB HTTP"));
+        assert_eq!(
+            exchange_events(&connection.send(1, GET_RESPONSE)),
+            [Some(HttpExchangeEvent::Response {
+                status: 200,
+                answer: RequestMethod::Other,
+            })]
+        );
+        // The skip ends after the far segment; the next request counts.
+        let request = connection.deliver(0, far.wrapping_add(1), LATER_REQUEST);
+        assert_eq!(
+            exchange_events(&request),
+            [Some(HttpExchangeEvent::Request(RequestMethod::Other))]
+        );
+    }
+
+    #[test]
+    fn a_complete_get_takes_precedence_over_the_head_start() {
+        let mut connection = Connection::new();
+        connection.send(0, &[LATER_REQUEST, HEAD_START].concat());
+        let report = connection.send(1, &[GET_RESPONSE, HEAD_RESPONSE].concat());
+        assert!(matches!(
+            report.actions.as_slice(),
+            [
+                PduAction::Standalone { data: get, .. },
+                PduAction::Standalone {
+                    http_message: Some(HttpMessageFrame {
+                        framing: HttpFraming { body: BodyPlan::Empty, .. },
+                        ..
+                    }),
+                    ..
+                },
+            ] if get.as_slice() == GET_RESPONSE
+        ));
+        assert!(matches!(
+            connection.send(1, GET_RESPONSE).actions.as_slice(),
+            [PduAction::Standalone { data, .. }] if data.as_slice() == GET_RESPONSE
+        ));
+    }
+
+    /// The exchange event each emitted HTTP/1.x message carries.
+    fn exchange_events(report: &ReassemblyReport) -> Vec<Option<HttpExchangeEvent>> {
+        report
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PduAction::Standalone { http_message, .. }
+                | PduAction::Reassembled { http_message, .. } => {
+                    http_message.map(|message| message.exchange)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_complete_message_carries_its_exchange_event() {
+        let mut connection = Connection::new();
+        let request = connection.send(0, CONNECT);
+        assert_eq!(
+            exchange_events(&request),
+            [Some(HttpExchangeEvent::Request(RequestMethod::Connect))]
+        );
+        let early = connection.send(1, b"HTTP/1.1 100 Continue\r\n\r\n");
+        assert_eq!(
+            exchange_events(&early),
+            [Some(HttpExchangeEvent::Response {
+                status: 100,
+                answer: RequestMethod::Connect,
+            })]
+        );
+        let answer = connection.send(1, b"HTTP/1.1 200 Connection established\r\n\r\n");
+        assert_eq!(
+            exchange_events(&answer),
+            [Some(HttpExchangeEvent::Response {
+                status: 200,
+                answer: RequestMethod::Connect,
+            })]
+        );
+    }
 
     #[test]
     fn a_connect_tunnel_frames_no_later_message_in_either_direction() {
         // RFC 9112 section 6.3 case 2: after a 2xx answer to CONNECT the
         // connection is a tunnel, so later bytes that look like messages are
         // tunnel data in both directions.
-        let mut exchange = HttpExchange::new();
-        assert!(emits_http_message(&exchange.send(0, CONNECT).actions));
-        let answer = exchange.send(1, b"HTTP/1.1 200 Connection established\r\n\r\n");
+        let mut connection = Connection::new();
+        assert!(emits_http_message(&connection.send(0, CONNECT).actions));
+        let answer = connection.send(1, b"HTTP/1.1 200 Connection established\r\n\r\n");
         assert!(emits_http_message(&answer.actions));
-        let response = exchange.send(1, LATER_RESPONSE);
+        let response = connection.send(1, LATER_RESPONSE);
         assert!(response.actions.is_empty(), "{:?}", response.actions);
-        let request = exchange.send(0, LATER_REQUEST);
+        let request = connection.send(0, LATER_REQUEST);
         assert!(request.actions.is_empty(), "{:?}", request.actions);
     }
 
@@ -4379,16 +4203,40 @@ mod tests {
     fn a_refused_connect_keeps_framing_messages() {
         // Only a 2xx answer opens a tunnel. After a 407 the client may send
         // another request on the same connection, and its answer is framed.
-        let mut exchange = HttpExchange::new();
-        exchange.send(0, CONNECT);
-        let refusal = exchange.send(
+        let mut connection = Connection::new();
+        connection.send(0, CONNECT);
+        let refusal = connection.send(
             1,
             b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
         );
         assert!(emits_http_message(&refusal.actions));
-        assert!(emits_http_message(&exchange.send(0, LATER_REQUEST).actions));
         assert!(emits_http_message(
-            &exchange.send(1, LATER_RESPONSE).actions
+            &connection.send(0, LATER_REQUEST).actions
+        ));
+        assert!(emits_http_message(
+            &connection.send(1, LATER_RESPONSE).actions
+        ));
+    }
+
+    #[test]
+    fn a_retransmitted_connect_does_not_reopen_a_completed_exchange() {
+        let mut connection = Connection::new();
+        connection.send(0, CONNECT);
+        connection.send(
+            1,
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n",
+        );
+        connection.send(0, LATER_REQUEST);
+        let retransmission = connection.deliver(0, 1, CONNECT);
+        assert!(matches!(
+            retransmission.actions.as_slice(),
+            [PduAction::SegmentData { .. }]
+        ));
+        assert!(emits_http_message(
+            &connection.send(1, LATER_RESPONSE).actions
+        ));
+        assert!(emits_http_message(
+            &connection.send(0, LATER_REQUEST).actions
         ));
     }
 
@@ -4396,17 +4244,131 @@ mod tests {
     fn an_oversized_connect_answer_still_opens_the_tunnel() {
         // The answer's header section is over the decoder cap, so it is not
         // decoded, but the tunnel still begins after it.
-        let mut exchange = HttpExchange::new();
-        exchange.send(0, CONNECT);
+        let mut connection = Connection::new();
+        connection.send(0, CONNECT);
         let mut answer = b"HTTP/1.1 200 Connection established\r\nX-Pad: ".to_vec();
         answer.resize(answer.len().saturating_add(MAX_HEADER_BYTES), b'a');
         answer.extend_from_slice(b"\r\n\r\n");
-        let oversized = exchange.send(1, &answer);
+        let oversized = connection.send(1, &answer);
         assert_eq!(oversized.oversized, Some("1 MiB header"));
-        let response = exchange.send(1, LATER_RESPONSE);
+        let response = connection.send(1, LATER_RESPONSE);
         assert!(response.actions.is_empty(), "{:?}", response.actions);
-        let request = exchange.send(0, LATER_REQUEST);
+        let request = connection.send(0, LATER_REQUEST);
         assert!(request.actions.is_empty(), "{:?}", request.actions);
+    }
+
+    #[test]
+    fn a_body_past_half_the_sequence_space_ends_the_direction() {
+        // Sequence numbers compare only within half their space (RFC 1982
+        // section 3.2), so a body that long cannot be followed past its end;
+        // its answer still settles the request it answers.
+        let mut connection = Connection::new();
+        connection.send(0, LATER_REQUEST);
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 4000000000\r\n\r\n".to_vec();
+        response.extend_from_slice(&[b'b'; 100]);
+        let report = connection.send(1, &response);
+        assert_eq!(report.oversized, Some("64 MiB HTTP"));
+        assert!(
+            matches!(
+                report.actions.as_slice(),
+                [PduAction::HttpSkipped {
+                    event: HttpExchangeEvent::Response {
+                        status: 200,
+                        answer: RequestMethod::Other,
+                    },
+                }]
+            ),
+            "{:?}",
+            report.actions
+        );
+        connection.send(0, b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n");
+        let later = connection.send(1, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+        assert!(later.actions.is_empty(), "{:?}", later.actions);
+    }
+
+    #[test]
+    fn the_state_budget_charges_queued_requests() {
+        let mut streams = ConversationStreams::default();
+        let before = streams.heap_bytes();
+        let _ = streams
+            .exchange
+            .side(0)
+            .complete(HttpExchangeEvent::Request(RequestMethod::Head));
+        assert!(streams.heap_bytes() > before);
+    }
+
+    #[test]
+    fn a_skipped_request_behind_a_head_leaves_the_head_answered_first() {
+        // Responses answer requests in order (RFC 9112 section 9.3.2): a POST
+        // pipelined behind a HEAD and skipped for its header does not take
+        // the HEAD's place, so the next response has no body (RFC 9110
+        // section 9.3.2) and the one after it answers the POST.
+        let mut connection = Connection::new();
+        connection.send(0, b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n");
+        let mut post = b"POST /up HTTP/1.1\r\nHost: h\r\nX-Big: ".to_vec();
+        post.extend(std::iter::repeat_n(b'a', MAX_HEADER_BYTES));
+        post.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let skipped = connection.send(0, &post);
+        assert!(
+            matches!(
+                skipped.actions.as_slice(),
+                [PduAction::HttpSkipped {
+                    event: HttpExchangeEvent::Request(RequestMethod::Other),
+                }]
+            ),
+            "{:?}",
+            skipped.actions
+        );
+        for answer in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".as_slice(),
+            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let report = connection.send(1, answer);
+            assert!(
+                matches!(
+                    report.actions.as_slice(),
+                    [PduAction::Standalone {
+                        http_message: Some(_),
+                        ..
+                    }]
+                ),
+                "{:?}",
+                report.actions
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_too_long_to_follow_still_awaits_its_answer() {
+        // Nothing after the request ends it, so it settles as it is skipped;
+        // its answer is still a response to HEAD (RFC 9110 section 9.3.2).
+        let mut connection = Connection::new();
+        let mut request =
+            b"HEAD / HTTP/1.1\r\nHost: h\r\nContent-Length: 4000000000\r\n\r\n".to_vec();
+        request.extend_from_slice(&[b'b'; 100]);
+        let report = connection.send(0, &request);
+        assert!(
+            matches!(
+                report.actions.as_slice(),
+                [PduAction::HttpSkipped {
+                    event: HttpExchangeEvent::Request(RequestMethod::Head),
+                }]
+            ),
+            "{:?}",
+            report.actions
+        );
+        let answer = connection.send(1, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+        assert!(
+            matches!(
+                answer.actions.as_slice(),
+                [PduAction::Standalone {
+                    http_message: Some(_),
+                    ..
+                }]
+            ),
+            "{:?}",
+            answer.actions
+        );
     }
 
     #[test]
@@ -4415,18 +4377,140 @@ mod tests {
         buffer.set_ulp(Ulp::Http);
         let declared = MAX_HTTP_MESSAGE_BYTES.saturating_add(4096);
         let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n");
-        let outcome = buffer.insert(100, header.as_bytes(), 1, false);
+        let outcome = buffer.insert(100, header.as_bytes(), 1);
         assert_eq!(outcome.oversized, Some("64 MiB HTTP"));
+        assert!(matches!(
+            outcome.actions.as_slice(),
+            [PduAction::HttpSkipped {
+                event: HttpExchangeEvent::Response {
+                    status: 200,
+                    answer: RequestMethod::Other,
+                },
+            }]
+        ));
         assert!(!buffer.has_pending());
         assert!(!buffer.refused);
         let next = 100_u32
             .wrapping_add(u32::try_from(header.len().saturating_add(declared)).unwrap_or(u32::MAX));
         let small = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
-        let outcome = buffer.insert(next, small, 2, false);
-        let Some(PduAction::Standalone { data, .. }) = outcome.actions.first() else {
-            return;
-        };
-        assert_eq!(data, small);
+        let outcome = buffer.insert(next, small, 2);
+        assert!(matches!(
+            outcome.actions.as_slice(),
+            [PduAction::Standalone { data, .. }] if data.as_slice() == small
+        ));
+    }
+
+    #[test]
+    fn an_oversized_request_leaves_head_pending_until_the_skip_ends() {
+        let mut connection = Connection::new();
+        let declared = MAX_HTTP_MESSAGE_BYTES.saturating_add(4096);
+        let requests = format!(
+            "HEAD / HTTP/1.1\r\nHost: h\r\n\r\nPOST /upload HTTP/1.1\r\nHost: h\r\nContent-Length: {declared}\r\n\r\n"
+        );
+        let report = connection.send(0, requests.as_bytes());
+        assert_eq!(report.oversized, Some("64 MiB HTTP"));
+        assert!(matches!(
+            report.actions.as_slice(),
+            [PduAction::Standalone { .. }]
+        ));
+
+        let response = connection.send(1, b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n");
+        assert!(matches!(
+            response.actions.as_slice(),
+            [PduAction::Standalone {
+                http_message: Some(HttpMessageFrame {
+                    framing: HttpFraming {
+                        body: BodyPlan::Empty,
+                        ..
+                    },
+                    ..
+                }),
+                ..
+            }]
+        ));
+
+        let last = u32::try_from(requests.len().saturating_add(declared)).unwrap_or(u32::MAX);
+        let report = connection.deliver(0, last, b"x");
+        assert!(matches!(
+            report.actions.as_slice(),
+            [PduAction::HttpSkipped {
+                event: HttpExchangeEvent::Request(RequestMethod::Other)
+            }]
+        ));
+    }
+
+    /// Deliver `first` and then `second` in order on one HTTP direction.
+    fn insert_twice(first: &[u8], second: &[u8]) -> [ReassemblyReport; 2] {
+        let mut buffer = StreamBuffer::default();
+        buffer.set_ulp(Ulp::Http);
+        let next = 100_u32.wrapping_add(u32::try_from(first.len()).unwrap_or(u32::MAX));
+        let first = buffer.insert(100, first, 1);
+        let second = buffer.insert(next, second, 2);
+        assert!(!buffer.has_pending(), "{:?}", second.actions);
+        [first, second]
+    }
+
+    /// The bytes of the message an insert completed after earlier
+    /// segments.
+    fn reassembled(report: &ReassemblyReport) -> &[u8] {
+        match report.actions.as_slice() {
+            [PduAction::Reassembled { pdu, .. }] => pdu.data.as_ref(),
+            actions => unreachable!("one reassembled message: {actions:?}"),
+        }
+    }
+
+    /// Prefix `message` with a complete one, so the next insert begins by
+    /// compacting the window it starts.
+    fn after_a_message(message: &[u8]) -> Vec<u8> {
+        [GET_RESPONSE, message].concat()
+    }
+
+    #[test]
+    fn a_chunk_scan_resumes_after_the_window_compacts() {
+        let message =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        // Cut inside the second chunk's data, so the scan holds a pending
+        // chunk when the window moves.
+        let (head, tail) = message.split_at(message.len() - 11);
+        assert_eq!(tail, b"orld\r\n0\r\n\r\n");
+        let [_, completed] = insert_twice(&after_a_message(head), tail);
+        assert_eq!(reassembled(&completed), message);
+    }
+
+    #[test]
+    fn a_header_end_split_after_a_completed_message_is_found() {
+        let message = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        // The empty line's CR LF CR arrives behind the message the window
+        // compacts away; its final LF arrives next.
+        let (head, tail) = message.split_at(message.len() - 3);
+        assert_eq!(tail, b"\nok");
+        let [_, completed] = insert_twice(&after_a_message(head), tail);
+        assert_eq!(reassembled(&completed), message);
+    }
+
+    #[test]
+    fn a_continuation_segment_shows_the_start_line_after_compaction() {
+        let message = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef";
+        let (head, tail) = message.split_at(message.len() - 4);
+        let mut buffer = StreamBuffer::default();
+        buffer.set_ulp(Ulp::Http);
+        let first = after_a_message(head);
+        let next = 100_u32.wrapping_add(u32::try_from(first.len()).unwrap_or(u32::MAX));
+        buffer.insert(100, &first, 1);
+        let (middle, last) = tail.split_at(2);
+        let partial = buffer.insert(next, middle, 2);
+        match partial.actions.as_slice() {
+            [
+                PduAction::Partial {
+                    started_here: false,
+                    pdu_start,
+                    ..
+                },
+            ] => assert_eq!(pdu_start, b"HTTP/1.1 200 OK\r\n"),
+            actions => unreachable!("one continuation segment: {actions:?}"),
+        }
+        let completed = buffer.insert(next.wrapping_add(2), last, 3);
+        assert_eq!(reassembled(&completed), message);
     }
 
     #[test]
@@ -4444,7 +4528,7 @@ mod tests {
         message.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
         let small = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
         message.extend_from_slice(small);
-        let outcome = buffer.insert(100, &message, 1, false);
+        let outcome = buffer.insert(100, &message, 1);
         assert_eq!(outcome.oversized, Some("1 MiB header"));
         assert!(!buffer.refused);
         let Some(PduAction::Standalone { data, .. }) = outcome
@@ -4458,6 +4542,74 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_response_answers_its_request_before_a_pipelined_one() {
+        // Responses answer requests in order (RFC 9112 section 9.3.2): the
+        // skipped one answers the GET, so the HEAD sent while its body is in
+        // flight frames the next.
+        let mut connection = Connection::new();
+        connection.send(0, b"GET / HTTP/1.1\r\nHost: h\r\n\r\n");
+        let mut response = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        response.resize(response.len().saturating_add(MAX_HEADER_BYTES), b'a');
+        response.extend_from_slice(b"\r\nContent-Length: 40000\r\n\r\n0123456789");
+        let report = connection.send(1, &response);
+        assert_eq!(report.oversized, Some("1 MiB header"));
+        connection.send(0, b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n");
+
+        let mut rest = vec![b'b'; 40_000 - 10];
+        rest.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+        let report = connection.send(1, &rest);
+        assert!(
+            report.actions.iter().any(|action| matches!(
+                action,
+                PduAction::Standalone {
+                    http_message: Some(HttpMessageFrame {
+                        framing: HttpFraming {
+                            body: BodyPlan::Empty,
+                            ..
+                        },
+                        ..
+                    }),
+                    ..
+                }
+            )),
+            "{:?}",
+            report.actions
+        );
+    }
+
+    #[test]
+    fn a_skipped_final_response_releases_head_before_the_next_pdu() {
+        let mut connection = Connection::new();
+        connection.send(0, b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n");
+        let mut response = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        response.resize(response.len().saturating_add(MAX_HEADER_BYTES), b'a');
+        response.extend_from_slice(b"\r\nContent-Length: 9\r\n\r\n");
+        response.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+
+        let report = connection.send(1, &response);
+        assert_eq!(report.oversized, Some("1 MiB header"));
+        assert!(matches!(
+            report.actions.as_slice(),
+            [
+                PduAction::HttpSkipped {
+                    event: HttpExchangeEvent::Response {
+                        status: 200,
+                        answer: RequestMethod::Head,
+                    },
+                },
+                PduAction::Standalone {
+                    data,
+                    http_message: Some(HttpMessageFrame {
+                        framing: HttpFraming { body: BodyPlan::Fixed(5), .. },
+                        ..
+                    }),
+                    ..
+                },
+            ] if data.ends_with(b"hello")
+        ));
+    }
+
+    #[test]
     fn a_far_segment_does_not_drop_a_pending_message() {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
@@ -4468,16 +4620,16 @@ mod tests {
         let far_sequence = 100_u32.wrapping_add(
             u32::try_from(MAX_HTTP_MESSAGE_BYTES.saturating_sub(1)).unwrap_or(u32::MAX),
         );
-        let outcome = buffer.insert(far_sequence, &far, 1, false);
+        let outcome = buffer.insert(far_sequence, &far, 1);
         assert!(!outcome.oversized.is_some(), "{:?}", outcome.oversized);
         assert!(!buffer.refused);
         let header = b"HTTP/1.1 200 OK\r\nContent-Length: 62914560\r\n\r\n";
-        let outcome = buffer.insert(100, header, 2, false);
+        let outcome = buffer.insert(100, header, 2);
         assert!(!outcome.oversized.is_some(), "{:?}", outcome.oversized);
         assert!(!buffer.refused);
         assert!(buffer.has_pending());
         let later = far_sequence.wrapping_add(61_000);
-        let outcome = buffer.insert(later, b"GET /later HTTP/1.1\r\n\r\n", 3, false);
+        let outcome = buffer.insert(later, b"GET /later HTTP/1.1\r\n\r\n", 3);
         assert!(!outcome.oversized.is_some(), "{:?}", outcome.oversized);
         assert!(!buffer.refused);
     }
@@ -4493,7 +4645,7 @@ mod tests {
         let mut sequence = 100_u32;
         let mut report = ReassemblyReport::default();
         for chunk in message.chunks(1460) {
-            report = buffer.insert(sequence, chunk, 1, false);
+            report = buffer.insert(sequence, chunk, 1);
             sequence = sequence.wrapping_add(u32::try_from(chunk.len()).unwrap_or(u32::MAX));
         }
         let Some(PduAction::Reassembled { pdu, .. }) = report.actions.first() else {
@@ -4504,35 +4656,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unusable_chunk_body_is_not_scanned_again() {
-        // Once the chunk grammar fails, the message can only end at the
-        // covered prefix or at the stream close; rescanning the body from its
-        // first chunk on every later insert would be quadratic on a hostile
-        // stream.
-        let mut message = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
-        message.extend_from_slice(b"1\r\naXX");
-        let header_end = header_section_end(&message).unwrap_or_default();
-        let mut buffer = StreamBuffer::default();
-        buffer.set_ulp(Ulp::Http);
-        buffer.data = message;
-        buffer.covered = vec![true; buffer.data.len()];
-        buffer.contiguous = buffer.data.len();
-        let covered = buffer.data.len();
-        assert!(matches!(
-            buffer.chunked_body_end(header_end, covered, MAX_PDU_BYTES),
-            ChunkedEnd::Invalid
-        ));
-        let scans = buffer.chunk_scans;
-        assert_eq!(scans, 1, "the body must be scanned once");
-        // A later call for the same pending message reuses the failed result.
-        assert!(matches!(
-            buffer.chunked_body_end(header_end, covered, MAX_PDU_BYTES),
-            ChunkedEnd::Invalid
-        ));
-        assert_eq!(buffer.chunk_scans, scans, "the body was scanned again");
-    }
-
-    #[test]
     fn an_unusable_chunk_body_refuses_later_messages() {
         // An invalid chunk-size line loses the body's end, so the message
         // ends at the covered prefix and no later message boundary can be
@@ -4540,7 +4663,7 @@ mod tests {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
         let message: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n";
-        let report = buffer.insert(1000, message, 1, false);
+        let report = buffer.insert(1000, message, 1);
         assert!(
             matches!(
                 report.actions.first(),
@@ -4553,7 +4676,7 @@ mod tests {
         assert!(!buffer.has_pending());
         let sequence = 1000_u32.saturating_add(u32::try_from(message.len()).unwrap_or(0));
         let second: &[u8] = b"GET /body HTTP/1.1\r\n\r\n";
-        let report = buffer.insert(sequence, second, 2, false);
+        let report = buffer.insert(sequence, second, 2);
         assert!(
             report.actions.is_empty(),
             "the unusable direction frames no further message: {:?}",
@@ -4581,7 +4704,7 @@ mod tests {
         let mut sequence = 100_u32;
         let mut report = ReassemblyReport::default();
         for chunk in message.chunks(1460) {
-            report = buffer.insert(sequence, chunk, 1, false);
+            report = buffer.insert(sequence, chunk, 1);
             sequence = sequence.wrapping_add(u32::try_from(chunk.len()).unwrap_or(u32::MAX));
         }
         assert_eq!(report.oversized, Some("1 MiB header"));
@@ -4599,6 +4722,29 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_fin_that_ends_a_body_keeps_its_file_number() {
+        // A two-pass recording pass renumbers frames for its read filter,
+        // while annotations stay keyed by the capture's own numbers.
+        let mut buffer = StreamBuffer::default();
+        buffer.set_ulp(Ulp::Http);
+        let mut exchange = ConnectionExchange::default();
+        let response = b"HTTP/1.1 200 OK\r\n\r\nhello";
+        buffer.insert_with_file_and_fin(100, response, 1, 11, false, &mut exchange.side(1));
+        let fin = 100_u32.wrapping_add(u32::try_from(response.len()).unwrap_or(u32::MAX));
+        let report = buffer.insert_with_file_and_fin(fin, &[], 2, 12, true, &mut exchange.side(1));
+        match report.actions.as_slice() {
+            [PduAction::Reassembled { pdu, .. }] => assert_eq!(
+                pdu.segments
+                    .iter()
+                    .map(|segment| (segment.frame, segment.file))
+                    .collect::<Vec<_>>(),
+                [(1, 11), (2, 12)]
+            ),
+            actions => unreachable!("one reassembled message: {actions:?}"),
+        }
+    }
+
+    #[test]
     fn an_oversized_close_delimited_header_is_not_exported_at_fin() {
         let mut buffer = StreamBuffer::default();
         buffer.set_ulp(Ulp::Http);
@@ -4611,12 +4757,20 @@ mod tests {
             b'A',
         );
         message.extend_from_slice(b"\r\n\r\nbody");
-        let first = buffer.insert(100, &message, 1, false);
+        let first = buffer.insert(100, &message, 1);
         assert!(!first.oversized.is_some(), "{:?}", first.oversized);
         let sequence = 100_u32.wrapping_add(u32::try_from(message.len()).unwrap_or(u32::MAX));
-        let fin = buffer.insert_with_fin(sequence, &[], 2, false, true);
+        let fin = buffer.insert_with_fin(sequence, &[], 2, true);
         assert_eq!(fin.oversized, Some("1 MiB header"));
-        assert!(fin.actions.is_empty(), "{:?}", fin.actions.len());
+        assert!(matches!(
+            fin.actions.as_slice(),
+            [PduAction::HttpSkipped {
+                event: HttpExchangeEvent::Response {
+                    status: 200,
+                    answer: RequestMethod::Other,
+                },
+            }]
+        ));
         assert!(!buffer.has_pending());
     }
 

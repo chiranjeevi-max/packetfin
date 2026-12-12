@@ -55,9 +55,7 @@ use sequence::SequenceCache;
 pub(crate) use sequence::{SequenceKey, SequenceState};
 pub(crate) use snmp::{SnmpTransaction, SnmpTransactionKey};
 use stream::{DnsConversation, HttpConversation, TlsConversation, TlsHandshake};
-pub(crate) use stream::{
-    DnsRequestOutcome, DnsResponseOutcome, HttpFrame, HttpRequestInfo, elapsed_nanos,
-};
+pub(crate) use stream::{DnsRequestOutcome, DnsResponseOutcome, HttpRequestInfo, elapsed_nanos};
 use template::TemplateCache;
 pub(crate) use template::{
     ExporterAddress, MAX_TEMPLATE_FIELDS, TemplateEntry, TemplateField, TemplateKey, TemplateKind,
@@ -128,6 +126,91 @@ pub struct StreamKey {
     pub destination_port: u16,
 }
 
+/// One HTTP/1.x PDU accepted by stream reassembly.
+#[derive(Clone, Copy)]
+pub struct HttpPdu<'a> {
+    /// Captured bytes of the PDU, including any in-segment tunnel data.
+    pub data: &'a [u8],
+    /// Where a complete message's header section and body lie in `data`;
+    /// none for a continuation.
+    pub(crate) framing: Option<crate::http_syntax::HttpFraming>,
+}
+
+/// One PDU stream reassembly delimited, with what its decoder needs beyond
+/// its bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct StreamPdu<'a> {
+    /// The PDU's captured bytes, including any in-segment tunnel data.
+    /// Decoded bodies share them instead of copying.
+    pub(crate) bytes: &'a crate::tree::Bytes,
+    /// The segment completing the PDU carried FIN.
+    pub(crate) fin: bool,
+    /// The PDU starts after other bytes of its segment.
+    excess: bool,
+    /// How the HTTP/1.x framer delimited a complete message.
+    pub(crate) http: Option<HttpMessageFrame>,
+}
+
+impl<'a> StreamPdu<'a> {
+    /// A PDU that lies inside one segment, `offset` bytes into its payload.
+    pub(crate) fn standalone(
+        bytes: &'a crate::tree::Bytes,
+        offset: usize,
+        fin: bool,
+        http: Option<HttpMessageFrame>,
+    ) -> Self {
+        Self {
+            bytes,
+            fin,
+            excess: offset > 0,
+            http,
+        }
+    }
+
+    /// A PDU completed from earlier segments; it starts its window.
+    pub(crate) fn reassembled(
+        bytes: &'a crate::tree::Bytes,
+        fin: bool,
+        http: Option<HttpMessageFrame>,
+    ) -> Self {
+        Self {
+            bytes,
+            fin,
+            excess: false,
+            http,
+        }
+    }
+
+    /// Whether the PDU starts after other bytes of its segment.
+    pub(crate) fn excess(self) -> bool {
+        self.excess
+    }
+
+    /// The PDU's captured bytes.
+    pub(crate) fn data(self) -> &'a [u8] {
+        self.bytes.as_slice()
+    }
+
+    /// The PDU as a stream observer sees it.
+    pub(crate) fn observed(self) -> HttpPdu<'a> {
+        HttpPdu {
+            data: self.data(),
+            framing: self.http.map(|message| message.framing),
+        }
+    }
+}
+
+/// How the stream framer delimited one complete HTTP/1.x message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HttpMessageFrame {
+    /// Where its header section ends and how its body is delimited.
+    pub(crate) framing: crate::http_syntax::HttpFraming,
+    /// What the message did to its exchange. None when its first line is
+    /// not a start line, or for a request the peer answered before it
+    /// completed.
+    pub(crate) exchange: Option<crate::http_exchange::HttpExchangeEvent>,
+}
+
 /// Receives the payload facts a follow statistic needs.
 pub trait StreamObserver {
     /// One TCP segment payload, in arrival order.
@@ -144,8 +227,8 @@ pub trait StreamObserver {
     /// One UDP datagram payload, in arrival order.
     fn udp_payload(&mut self, _key: StreamKey, _direction: u8, _payload: &[u8]) {}
 
-    /// One complete HTTP/1.x message (header block plus body).
-    fn http_message(&mut self, _key: StreamKey, _direction: u8, _message: &[u8]) {}
+    /// One HTTP/1.x PDU with the stream framer's decision.
+    fn http_pdu(&mut self, _key: StreamKey, _direction: u8, _pdu: HttpPdu<'_>) {}
 }
 
 /// A [`StreamObserver`] that ignores every event.

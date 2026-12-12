@@ -12085,6 +12085,12 @@ static FIXTURES: &[Fixture] = &[
         case_specs: &[],
     },
     Fixture {
+        name: "tls12-gcm-excess",
+        extension: "pcap",
+        builder: build_tls12_gcm_excess,
+        case_specs: &[],
+    },
+    Fixture {
         name: "tls12-cbc-etm",
         extension: "pcap",
         builder: build_tls12_cbc_etm,
@@ -31462,6 +31468,27 @@ impl<'a> ObjectConnection<'a> {
         Ok(())
     }
 
+    /// Advance the client sequence over bytes the capture missed.
+    fn client_missed(&mut self, payload: &[u8]) {
+        self.client_sequence = self
+            .client_sequence
+            .saturating_add(u32::try_from(payload.len()).unwrap_or(u32::MAX));
+    }
+
+    /// Repeat bytes at an already-used client sequence (a retransmission).
+    fn client_at(&mut self, sequence: u32, payload: &[u8]) -> Result<(), String> {
+        self.frames.push(tcp_payload_between(
+            T20_CLIENT,
+            T20_SERVER,
+            self.client_port,
+            80,
+            sequence,
+            self.server_sequence,
+            payload,
+        )?);
+        Ok(())
+    }
+
     /// Repeat bytes at an already-used server sequence (a conflicting overlap).
     fn server_at(&mut self, sequence: u32, payload: &[u8]) -> Result<(), String> {
         self.frames.push(tcp_payload_between(
@@ -33522,6 +33549,40 @@ fn build_tls12(suite_id: u16, encrypt_then_mac: bool) -> Result<Vec<u8>, String>
         b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
     );
     tls_exchange(443, &exchanges)
+}
+
+/// One bodyless answer followed by a line that opens no message, sent in
+/// clear on port 80 and again in TLS on port 443. The answer ends at its
+/// header section (RFC 9112 section 6.3 case 1), so the line is excess data
+/// on both connections. The TLS keys are those of `tls12-gcm-keys`.
+fn build_tls12_gcm_excess() -> Result<Vec<u8>, String> {
+    let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+    let response = b"HTTP/1.1 204 No Content\r\n\r\njunk line\r\n";
+    let mut frames = Vec::new();
+    let mut client_sequence = 30_000_u32;
+    let mut server_sequence = 70_000_u32;
+    http_objects_push(
+        T20_CLIENT,
+        T20_SERVER,
+        40_000,
+        80,
+        &mut client_sequence,
+        request,
+        &mut frames,
+    )?;
+    http_objects_push(
+        T20_SERVER,
+        T20_CLIENT,
+        80,
+        40_000,
+        &mut server_sequence,
+        response,
+        &mut frames,
+    )?;
+    let mut writer = tls::Tls12Writer::new(0xc030, false);
+    let exchanges = tls12_exchanges(&mut writer, &[0x91; 32], None, false, request, response);
+    frames.extend(tls_frames_from(443, 40_001, &exchanges)?);
+    link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
 }
 
 fn build_tls12_keys(suite_id: u16, encrypt_then_mac: bool) -> Result<Vec<u8>, String> {
@@ -37263,6 +37324,78 @@ fn build_http_framing_rfc() -> Result<Vec<u8>, String> {
         connection.client(&crowded)?;
         connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")?;
         connection.server_fin(b"")?;
+    }
+
+    // An informational response leaves HEAD outstanding (RFC 9112 section
+    // 9.2). The capture misses the GET that follows the final HEAD response.
+    {
+        let mut connection = ObjectConnection::new(&mut frames, 40_619);
+        connection.client(b"HEAD /with-hints HTTP/1.1\r\nHost: h\r\n\r\n")?;
+        connection.server(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload; as=style\r\n\r\n",
+        )?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")?;
+        connection.client_missed(b"GET /missed HTTP/1.1\r\nHost: h\r\n\r\n");
+        connection.server(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\ncaptured!",
+        )?;
+    }
+
+    // RFC 9110 section 9.3.6 switches to the tunnel on any 2xx CONNECT
+    // response, even when that status independently forbids a body.
+    {
+        let mut connection = ObjectConnection::new(&mut frames, 40_620);
+        connection.client(b"CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n")?;
+        connection.server(b"HTTP/1.1 204 No Content\r\n\r\nopaque preface")?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")?;
+    }
+
+    // The HEAD response arrives before the next request's headers finish
+    // (RFC 9112 section 9.2).
+    {
+        let mut connection = ObjectConnection::new(&mut frames, 40_621);
+        connection.client(
+            b"HEAD /pipelined-head HTTP/1.1\r\nHost: h\r\n\r\n\
+              GET /pipelined-get HTTP/1.1\r\nHost:",
+        )?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n")?;
+        connection.client(b" h\r\n\r\n")?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nsecond-body")?;
+    }
+
+    // The capture retains the HEAD start line but misses the rest of its
+    // headers and the later GET. The server's ACKs still cover those bytes.
+    {
+        let mut connection = ObjectConnection::new(&mut frames, 40_622);
+        connection.client(b"HEAD /gap-head HTTP/1.1\r\nHost:")?;
+        connection.client_missed(b" h\r\n\r\n");
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n")?;
+        connection.client_missed(b"GET /gap-get HTTP/1.1\r\nHost: h\r\n\r\n");
+        connection.server(b"HTTP/1.1 202 Accepted\r\nContent-Length: 9\r\n\r\nafter-gap")?;
+    }
+
+    // A field line ended by a bare LF (RFC 9112 section 2.2) is followed by
+    // the empty line that ends this HEAD request, so the field line after it
+    // is a continuation, not part of the request. The request still frames
+    // its answer, which carries no body despite its Content-Length.
+    {
+        let mut connection = ObjectConnection::new(&mut frames, 40_623);
+        connection.client(b"HEAD /mixed HTTP/1.1\r\nHost: h\n\r\nX-After: y\r\n\r\n")?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")?;
+    }
+
+    // A copy of a completed request arrives while the HEAD after it is still
+    // incomplete. The copy repeats consumed bytes only, so the HEAD still
+    // frames its answer, which carries no body despite its Content-Length
+    // (RFC 9112 section 6.3 case 1).
+    {
+        let get = b"GET /first HTTP/1.1\r\nHost: h\r\n\r\n";
+        let mut connection = ObjectConnection::new(&mut frames, 40_624);
+        let sequence = connection.client_sequence;
+        connection.client(&[get.as_slice(), b"HEAD /second HTTP/1.1\r\nHost:"].concat())?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst")?;
+        connection.client_at(sequence, get)?;
+        connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n")?;
     }
 
     link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)

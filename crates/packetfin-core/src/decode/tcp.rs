@@ -24,7 +24,7 @@ use crate::fields::Protocol;
 use crate::state::{
     ConversationKey, PduAction, TcpAnalysisOptions, TcpObservation, TcpPacketState, TcpSegment, Ulp,
 };
-use crate::state::{StreamAddress, StreamKey};
+use crate::state::{HttpPdu, StreamAddress, StreamKey, StreamPdu};
 use crate::tree::{ExpertInfo, Field, Group, Node, Range, RawField, RawSource, Severity, Value};
 
 const MIN_HEADER_LENGTH: usize = 20;
@@ -254,7 +254,6 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
                 analyze: context.options.preferences.tcp_analyze_sequence_numbers,
                 relative: context.options.preferences.tcp_relative_sequence_numbers,
                 track_bytes_in_flight: context.options.preferences.tcp_track_bytes_in_flight,
-                reassemble_out_of_order: context.options.preferences.tcp_reassemble_out_of_order,
                 default_window_scaling: context.options.preferences.tcp_default_window_scaling,
                 fastrt_supersedes_ooo: context.options.preferences.tcp_fastrt_supersedes_ooo,
             };
@@ -765,37 +764,27 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
         context.transport_ports = saved_ports;
         context.tcp_stream = saved_stream;
         context.tcp_sequence = saved_sequence;
-        if detected_ulp == Some(Ulp::Http)
-            && (context.quoted || !context.options.preferences.tcp_desegment_tcp_streams)
-        {
-            notify_http(context, state.stream, payload);
-        }
     }
     parent.add_child(node);
     context.depth = context.depth.saturating_sub(1);
 }
 
-/// Forward one complete HTTP message to the follow observer.
-fn notify_http_pdu(context: &mut DecodeContext<'_>, message: &[u8]) {
-    let Some(index) = context.tcp_stream.map(|assignment| assignment.index) else {
-        return;
-    };
-    notify_http(context, index, message);
+/// Forward one framed HTTP message to the follow observer.
+fn notify_http_pdu(context: &mut DecodeContext<'_>, pdu: HttpPdu<'_>) {
+    if let Some(index) = context.tcp_stream.map(|assignment| assignment.index)
+        && let Some((key, direction)) = stream_key_and_direction(context, index)
+    {
+        context.observer.http_pdu(key, direction, pdu);
+    }
 }
 
-fn notify_http(context: &mut DecodeContext<'_>, index: u32, message: &[u8]) {
-    let Some((source_port, destination_port)) = context.transport_ports else {
-        return;
-    };
-    let Some(key) = stream_key(context, index, source_port, destination_port) else {
-        return;
-    };
-    let Some((_, direction)) = conversation_key(context, source_port, destination_port) else {
-        return;
-    };
-    context
-        .observer
-        .http_message(key, u8::try_from(direction).unwrap_or(1), message);
+/// The follow-visible key for a transport segment and the direction it
+/// travels in.
+fn stream_key_and_direction(context: &DecodeContext<'_>, index: u32) -> Option<(StreamKey, u8)> {
+    let (source_port, destination_port) = context.transport_ports?;
+    let key = stream_key(context, index, source_port, destination_port)?;
+    let (_, direction) = conversation_key(context, source_port, destination_port)?;
+    Some((key, u8::from(direction != 0)))
 }
 
 /// The follow-visible key for a transport segment.
@@ -1367,6 +1356,7 @@ fn add_reassembly_fields(
             PduAction::Partial { segment_data, .. } | PduAction::SegmentData { segment_data } => {
                 add_segment_data(node, payload_offset, segment_data);
             }
+            PduAction::HttpSkipped { .. } => {}
         }
     }
     for action in &report.actions {
@@ -1601,13 +1591,10 @@ fn decode_stream_pdus(
                 ulp,
                 data,
                 offset,
-                continuation,
+                http_message,
                 fin,
                 ..
             }) => {
-                context.http_pdu_offset = *offset;
-                context.http_continuation = *continuation;
-                context.http_fin = *fin;
                 if *ulp == Ulp::Tls {
                     // A run of complete TLS records is one TLS node: hand the
                     // rest of the segment tail to the record loop, which also
@@ -1617,40 +1604,32 @@ fn decode_stream_pdus(
                         context,
                         node,
                         Ulp::Tls,
-                        tail,
-                        payload_offset.saturating_add(*offset),
                         segment_sequence.saturating_add(*offset as u32),
                         &mut info,
+                        |context, node| {
+                            tls(context, node, tail, payload_offset.saturating_add(*offset));
+                        },
                     );
                     break;
                 }
+                let framed = StreamPdu::standalone(data, *offset, *fin, *http_message);
+                let base = payload_offset.saturating_add(*offset);
                 run_decoder(
                     context,
                     node,
                     *ulp,
-                    data,
-                    payload_offset.saturating_add(*offset),
                     segment_sequence.saturating_add(*offset as u32),
                     &mut info,
+                    |context, node| decode_ulp(context, node, *ulp, framed, base),
                 );
-                if *ulp == Ulp::Http {
-                    notify_http_pdu(context, data);
-                }
             }
             Some(PduAction::Reassembled {
                 pdu,
-                continuation,
+                http_message,
                 fin,
                 ..
             }) => {
-                context.http_pdu_offset = 0;
-                context.http_continuation = *continuation;
-                context.http_fin = *fin;
                 let saved_source = context.tls_record_source;
-                let saved_pdu = context.pdu_bytes.take();
-                if pdu.ulp == Ulp::Http {
-                    context.pdu_bytes = Some(pdu.data.clone());
-                }
                 let record_source = if matches!(pdu.ulp, Ulp::Tls | Ulp::Http2) {
                     // The PDU bytes are the reassembly buffer, not the frame
                     // at offset zero; record fields must read this source.
@@ -1663,18 +1642,17 @@ fn decode_stream_pdus(
                 } else {
                     None
                 };
+                let framed = StreamPdu::reassembled(&pdu.data, *fin, *http_message);
                 let before = node.children.len();
                 run_decoder(
                     context,
                     node,
                     pdu.ulp,
-                    &pdu.data,
-                    0,
                     segment_sequence,
                     &mut info,
+                    |context, node| decode_ulp(context, node, pdu.ulp, framed, 0),
                 );
                 context.tls_record_source = saved_source;
-                context.pdu_bytes = saved_pdu;
                 if let Some(source) = record_source
                     && let Some(children) = node.children.get_mut(before..)
                 {
@@ -1688,12 +1666,9 @@ fn decode_stream_pdus(
                     Some(grouped) => &grouped.segments,
                     None => &pdu.segments,
                 };
-                if pdu.ulp == Ulp::Http {
-                    notify_http_pdu(context, &pdu.data);
-                    if view_segments.iter().any(|segment| segment.conflict) {
-                        append_info(context, "[Illegal Segments]");
-                        info = context.columns.info.clone();
-                    }
+                if pdu.ulp == Ulp::Http && view_segments.iter().any(|segment| segment.conflict) {
+                    append_info(context, "[Illegal Segments]");
+                    info = context.columns.info.clone();
                 }
                 if pdu.ulp == Ulp::Tls {
                     // The remainder of the segment is a separate TLS node.
@@ -1701,7 +1676,9 @@ fn decode_stream_pdus(
                         let offset = match next {
                             PduAction::Partial { offset, .. }
                             | PduAction::Standalone { offset, .. } => *offset,
-                            PduAction::Reassembled { .. } | PduAction::SegmentData { .. } => 0,
+                            PduAction::Reassembled { .. }
+                            | PduAction::SegmentData { .. }
+                            | PduAction::HttpSkipped { .. } => 0,
                         };
                         let tail = payload.get(offset..).unwrap_or_default();
                         if !tail.is_empty() {
@@ -1709,10 +1686,11 @@ fn decode_stream_pdus(
                                 context,
                                 node,
                                 Ulp::Tls,
-                                tail,
-                                payload_offset.saturating_add(offset),
                                 segment_sequence.saturating_add(offset as u32),
                                 &mut info,
+                                |context, node| {
+                                    tls(context, node, tail, payload_offset.saturating_add(offset));
+                                },
                             );
                         }
                         break;
@@ -1734,10 +1712,16 @@ fn decode_stream_pdus(
                                 context,
                                 node,
                                 Ulp::Tls,
-                                tail,
-                                payload_offset.saturating_add(*offset),
                                 segment_sequence.saturating_add(*offset as u32),
                                 &mut info,
+                                |context, node| {
+                                    tls(
+                                        context,
+                                        node,
+                                        tail,
+                                        payload_offset.saturating_add(*offset),
+                                    );
+                                },
                             );
                         } else {
                             decode_tls_partial(
@@ -1799,6 +1783,7 @@ fn decode_stream_pdus(
                     }
                 }
             }
+            Some(PduAction::HttpSkipped { event }) => http::observe_skipped(context, *event),
             Some(PduAction::SegmentData { .. }) => {}
             None => break,
         }
@@ -1809,21 +1794,19 @@ fn decode_stream_pdus(
     }
 }
 
-/// Append a bracketed TCP tag to the Info column with one separating space.
-/// Run one upper-layer decoder and join its Info column with earlier PDUs.
+/// Run a decoder at the PDU sequence and join its Info with earlier PDUs.
 fn run_decoder(
     context: &mut DecodeContext<'_>,
     node: &mut Node,
     ulp: Ulp,
-    data: &[u8],
-    base: usize,
     sequence: u32,
     info: &mut Option<String>,
+    decode: impl FnOnce(&mut DecodeContext<'_>, &mut Node),
 ) {
     let previous = context.columns.info.take();
     let saved_sequence = context.tcp_sequence;
     context.tcp_sequence = Some(sequence);
-    decode_ulp(context, node, ulp, data, base);
+    decode(context, node);
     context.tcp_sequence = saved_sequence;
     if let Some(current) = context.columns.info.take() {
         // HTTP appends each message's start line with no separator, while
@@ -1852,19 +1835,24 @@ fn run_decoder(
 }
 
 /// Decode one complete application PDU with the transport context set.
+///
+/// Only HTTP/1.x reads more of `pdu` than its bytes.
 fn decode_ulp(
     context: &mut DecodeContext<'_>,
     node: &mut Node,
     ulp: Ulp,
-    data: &[u8],
+    pdu: StreamPdu<'_>,
     base: usize,
 ) {
     match ulp {
-        Ulp::Dns => dns::decode_tcp(context, node, data, base),
-        Ulp::Tls => tls(context, node, data, base),
-        Ulp::Bgp => bgp(context, node, data, base),
-        Ulp::Http => http(context, node, data, base),
-        Ulp::Http2 => crate::decode::http2::decode(context, node, data, base),
+        Ulp::Dns => dns::decode_tcp(context, node, pdu.data(), base),
+        Ulp::Tls => tls(context, node, pdu.data(), base),
+        Ulp::Bgp => bgp(context, node, pdu.data(), base),
+        Ulp::Http => {
+            http::decode_pdu(context, node, pdu, base);
+            notify_http_pdu(context, pdu.observed());
+        }
+        Ulp::Http2 => crate::decode::http2::decode(context, node, pdu.data(), base),
     }
 }
 

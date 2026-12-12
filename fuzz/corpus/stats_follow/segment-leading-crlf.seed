@@ -1,0 +1,10 @@
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuGET /k HTTP/1.1
+Host: h
+X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+
+HTTP/1.1 200 OK
+Content-Length: 2
+
+okHTTP/1.1 304 Fresh
+

@@ -1,8 +1,8 @@
-//! HTTP/1.x message framing shared by the reassembler, the decoder and the
-//! follow tap.
+//! HTTP/1.x message framing rules shared by the stream framer, the decoder
+//! and the follow tap.
 //!
 //! Three consumers need the same answer to "where does this message end": the
-//! reassembler (`state/stream.rs`) picks the PDU boundary, the decoder
+//! stream framer (`state/stream/http1.rs`) picks the PDU boundary, the decoder
 //! (`decode/http.rs`) builds the body and chunk fields, and the follow tap
 //! (`stats/follow.rs`) splits records. This module owns the rules once, so a
 //! message cannot be delimited one way to decide its boundary and shown
@@ -12,7 +12,7 @@
 //! the order its cases are written, and section 7.1 for the chunked transfer
 //! coding: size line with optional extensions, chunk data followed by CRLF,
 //! last-chunk and trailer section. The start-line grammar lives here as well
-//! because the reassembler must recognise a message before the decoder has
+//! because the stream framer must recognise a message before the decoder has
 //! validated it.
 //!
 //! Repeated Content-Length fields must agree (RFC 9112 section 6.3), only a
@@ -60,21 +60,6 @@ pub(crate) enum StartLine<'a> {
         /// Reason phrase, empty when absent.
         phrase: &'a str,
     },
-}
-
-impl StartLine<'_> {
-    /// Whether this is a response status line.
-    pub(crate) fn is_response(&self) -> bool {
-        matches!(self, Self::Response { .. })
-    }
-
-    /// The response status code, when this is a status line.
-    pub(crate) fn response_code(&self) -> Option<u32> {
-        match self {
-            Self::Response { code, .. } => Some(*code),
-            Self::Request { .. } => None,
-        }
-    }
 }
 
 /// Parse and validate a request or status line.
@@ -138,28 +123,46 @@ pub(crate) fn parse_start_line(line: &[u8]) -> Option<StartLine<'_>> {
 /// Split one LF-terminated line from `data` at `offset`.
 ///
 /// A line ends at LF and a CR immediately before that LF belongs to the
-/// terminator. A bare LF is accepted because the direct decode path sees
-/// un-reassembled payloads, where the expected output reads lines that way.
-/// Returns the line without its terminator and the bytes consumed, terminator
-/// included.
+/// terminator. A bare LF ends a line as well, as RFC 9112 section 2.2 lets a
+/// recipient accept and as the expected output reads lines, reassembled or
+/// not. Returns the line without its terminator and the bytes consumed,
+/// terminator included.
 pub(crate) fn next_line(data: &[u8], offset: usize) -> Option<(&[u8], usize)> {
     let rest = data.get(offset..)?;
     let index = rest.iter().position(|byte| *byte == b'\n')?;
-    let mut line = rest.get(..index)?;
-    if let Some(stripped) = line.strip_suffix(b"\r") {
-        line = stripped;
-    }
+    let (line, _) = split_terminator(rest.get(..=index)?);
     Some((line, index.saturating_add(1)))
+}
+
+/// Split a line from the CRLF or bare LF that ends it, as [`next_line`]
+/// reads lines. A line without an LF keeps every byte.
+fn split_terminator(line: &[u8]) -> (&[u8], &[u8]) {
+    let text = line
+        .strip_suffix(b"\n")
+        .map_or(line, |text| text.strip_suffix(b"\r").unwrap_or(text));
+    line.split_at_checked(text.len()).unwrap_or((line, &[]))
 }
 
 /// The offset just past the empty line that ends a header section.
 ///
-/// The reassembler and the follow tap look for the RFC 9112 section 2.1 field
-/// terminator (CRLF CRLF) before they hand bytes to the framer.
+/// Lines end as [`next_line`] splits them, so the empty line is an LF or a
+/// CRLF right after the LF of the line before it (RFC 9112 sections 2.1 and
+/// 2.2). The reassembler, the follow tap and the message decoder therefore
+/// end every header section at the same octet.
 pub(crate) fn header_section_end(data: &[u8]) -> Option<usize> {
-    data.windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| index.saturating_add(4))
+    let mut line_start = 0_usize;
+    loop {
+        let newline = data
+            .get(line_start..)?
+            .iter()
+            .position(|byte| *byte == b'\n')?;
+        line_start = line_start.saturating_add(newline).saturating_add(1);
+        match data.get(line_start..)? {
+            [b'\n', ..] => return Some(line_start.saturating_add(1)),
+            [b'\r', b'\n', ..] => return Some(line_start.saturating_add(2)),
+            _ => {}
+        }
+    }
 }
 
 /// One header field line and the parts the field tree needs.
@@ -180,6 +183,9 @@ pub(crate) struct HeaderLine<'a> {
     pub(crate) value_bytes: &'a [u8],
     /// The line without its terminator.
     pub(crate) raw: &'a [u8],
+    /// The CRLF or bare LF that ended the line (RFC 9112 section 2.2), empty
+    /// for a line given without one.
+    pub(crate) terminator: &'a [u8],
     /// Offset of the line within the message, after the start line.
     pub(crate) offset: usize,
     /// Whether a colon separates a name from a value.
@@ -188,14 +194,25 @@ pub(crate) struct HeaderLine<'a> {
     pub(crate) valid: bool,
 }
 
+impl HeaderLine<'_> {
+    /// The octets the line occupies, terminator included.
+    pub(crate) fn wire_len(&self) -> usize {
+        self.raw.len().saturating_add(self.terminator.len())
+    }
+}
+
 /// Split one header line at its colon and validate the field name.
+///
+/// The line may still end with the terminator [`next_line`] found.
 pub(crate) fn parse_header_line(line: &[u8], offset: usize) -> HeaderLine<'_> {
+    let (line, terminator) = split_terminator(line);
     let Some(colon) = line.iter().position(|byte| *byte == b':') else {
         return HeaderLine {
             name: "",
             value: "",
             value_bytes: &[],
             raw: line,
+            terminator,
             offset,
             colon: false,
             valid: false,
@@ -212,6 +229,7 @@ pub(crate) fn parse_header_line(line: &[u8], offset: usize) -> HeaderLine<'_> {
         value: std::str::from_utf8(value).map(str::trim).unwrap_or(""),
         value_bytes: trim_optional_whitespace(value),
         raw: line,
+        terminator,
         offset,
         colon: true,
         valid,
@@ -269,13 +287,35 @@ impl HeaderBudget {
     }
 }
 
-/// The peer request that a response answers, as both directions share it.
+/// A request's method, as far as it frames the response.
+///
+/// A response to HEAD carries no body, and a successful response to CONNECT
+/// turns the connection into a tunnel (RFC 9112 section 6.3); every other
+/// method frames its response alike.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Answer {
-    /// The request method was HEAD.
-    pub(crate) head: bool,
-    /// The request method was CONNECT.
-    pub(crate) connect: bool,
+pub(crate) enum RequestMethod {
+    #[default]
+    Other,
+    Head,
+    Connect,
+}
+
+impl RequestMethod {
+    /// The method a request-line token names, as far as framing its answer
+    /// depends on it.
+    pub(crate) fn of(method: &str) -> Self {
+        // HTTP method tokens are case-sensitive (RFC 9110 section 9.1).
+        match method {
+            "HEAD" => Self::Head,
+            "CONNECT" => Self::Connect,
+            _ => Self::Other,
+        }
+    }
+
+    /// Any 2xx answer to CONNECT opens the tunnel (RFC 9110 section 9.3.6).
+    pub(crate) fn opens_tunnel(self, status: u32) -> bool {
+        self == Self::Connect && (200..300).contains(&status)
+    }
 }
 
 /// The body-length facts of one HTTP/1.x header block (RFC 9112 section 6.3).
@@ -301,9 +341,12 @@ impl Framing {
     /// Read the framing facts from a complete header block.
     ///
     /// `block` starts at the start line and ends after the empty line that
-    /// closes the header section. A block without a complete start line
-    /// contributes the facts of an empty one, which is what a caller that has
-    /// already delimited CRLF CRLF can only reach for a block of two CRLFs.
+    /// closes the header section. A block that opens with the empty line
+    /// ignored before a start line (RFC 9112 section 2.2) reads it as an
+    /// empty start line: the real start line then reads as an invalid field
+    /// line, and only the fields frame the body. A block without an LF reads
+    /// as an empty start line and no fields; [`header_section_end`] never
+    /// delimits one.
     pub(crate) fn of_block(block: &[u8]) -> Self {
         let (start, consumed) = next_line(block, 0).unwrap_or((&[], 0));
         Self::of(start, HeaderLines::new(block, consumed))
@@ -376,28 +419,32 @@ impl Framing {
 
     /// Whether this is the response to a HEAD request (RFC 9112 section 6.3,
     /// case 1): the response never carries the body its headers describe.
-    pub(crate) fn answers_head(&self, answer: Answer) -> bool {
-        self.response && answer.head
+    pub(crate) fn answers_head(&self, answer: RequestMethod) -> bool {
+        self.response && answer == RequestMethod::Head
     }
 
     /// Whether this is a 2xx response to CONNECT (RFC 9110 section 9.3.6):
     /// after the header section the connection carries the tunnel.
-    pub(crate) fn answers_connect(&self, answer: Answer) -> bool {
-        self.response && answer.connect && self.code.is_some_and(|code| (200..300).contains(&code))
+    pub(crate) fn answers_connect(&self, answer: RequestMethod) -> bool {
+        self.response
+            && self
+                .code
+                .is_some_and(|code| answer.opens_tunnel(u32::from(code)))
     }
 
     /// The body-length rule of RFC 9112 section 6.3 in its precedence order.
-    pub(crate) fn body_plan(&self, answer: Answer) -> BodyPlan {
+    pub(crate) fn body_plan(&self, answer: RequestMethod) -> BodyPlan {
+        if self.answers_connect(answer) {
+            // Any 2xx CONNECT response switches to the tunnel at the end of
+            // the header section, including a bodyless 204 (RFC 9110 section
+            // 9.3.6 and RFC 9112 section 6.3).
+            return BodyPlan::Tunnel;
+        }
         if self.status_bodyless() || self.answers_head(answer) {
             // Case 1: 1xx, 204, 304 and every response to HEAD end at the
             // first empty line after the header fields, whatever the fields
             // say about a body.
             return BodyPlan::Empty;
-        }
-        if self.answers_connect(answer) {
-            // Section 9.3.6: a 2xx answer to CONNECT turns the connection into
-            // a tunnel, so every captured trailing byte belongs to the answer.
-            return BodyPlan::Answer;
         }
         if self.chunked {
             // Case 4: a final chunked coding delimits the body itself and
@@ -435,6 +482,16 @@ impl Framing {
     }
 }
 
+/// The header extent and body plan of one framed HTTP/1.x message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HttpFraming {
+    /// Octets from the start line through the empty line that ends the
+    /// header section.
+    pub(crate) header_len: usize,
+    /// How the bytes after the header section are delimited.
+    pub(crate) body: BodyPlan,
+}
+
 /// How the bytes after the header section are delimited (RFC 9112 section
 /// 6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,9 +500,9 @@ pub(crate) enum BodyPlan {
     Empty,
     /// Exactly this many bytes follow it.
     Fixed(usize),
-    /// A 2xx answer to CONNECT: the connection becomes a tunnel, so every
-    /// captured trailing byte belongs to the answer (RFC 9110 section 9.3.6).
-    Answer,
+    /// A successful CONNECT switches to a tunnel after the header section
+    /// (RFC 9110 section 9.3.6).
+    Tunnel,
     /// The framing fields are unusable; the captured remainder is body.
     InvalidLength,
     /// The chunked transfer coding delimits the body (RFC 9112 section 7.1).
@@ -585,7 +642,10 @@ impl<'a> Iterator for HeaderLines<'a> {
             self.done = true;
             return None;
         }
-        Some(parse_header_line(line, offset))
+        Some(parse_header_line(
+            self.data.get(offset..self.offset).unwrap_or(line),
+            offset,
+        ))
     }
 }
 
@@ -638,8 +698,9 @@ pub(crate) fn continuation_at(data: &[u8]) -> Option<Continuation<'_>> {
     continuation(data, Some(newline))
 }
 
-/// The offset of the continuation probe, past one leading CRLF.
-fn probe_start(data: &[u8]) -> usize {
+/// The offset past one leading CRLF, the empty line a recipient ignores
+/// before a start line (RFC 9112 section 2.2) and before a continuation.
+pub(crate) fn probe_start(data: &[u8]) -> usize {
     if data.starts_with(b"\r\n") { 2 } else { 0 }
 }
 
@@ -706,8 +767,6 @@ pub(crate) enum ChunkStep<'a> {
         restart: usize,
         /// The chunk whose data is still arriving.
         pending: Option<PendingChunk>,
-        /// The stop is inside the trailer section.
-        trailers: bool,
     },
     /// A size line is not a usable hexadecimal length.
     Invalid {
@@ -758,7 +817,6 @@ impl ChunkScanner {
                     return ChunkStep::Incomplete {
                         restart: self.position,
                         pending: None,
-                        trailers: true,
                     };
                 };
                 self.line_scan = 0;
@@ -784,7 +842,6 @@ impl ChunkScanner {
                     return ChunkStep::Incomplete {
                         restart: pending.data,
                         pending: Some(pending),
-                        trailers: false,
                     };
                 }
                 let bytes = data.get(pending.data..data_end).unwrap_or_default();
@@ -807,7 +864,6 @@ impl ChunkScanner {
                 return ChunkStep::Incomplete {
                     restart: self.position,
                     pending: None,
-                    trailers: false,
                 };
             };
             self.line_scan = 0;
@@ -866,8 +922,17 @@ mod tests {
         Framing::of_block(block)
     }
 
-    fn plan(block: &[u8], answer: Answer) -> BodyPlan {
+    fn plan(block: &[u8], answer: RequestMethod) -> BodyPlan {
         framing(block).body_plan(answer)
+    }
+
+    #[test]
+    fn only_uppercase_head_and_connect_change_response_framing() {
+        assert_eq!(RequestMethod::of("HEAD"), RequestMethod::Head);
+        assert_eq!(RequestMethod::of("CONNECT"), RequestMethod::Connect);
+        for method in ["head", "connect", "GET"] {
+            assert_eq!(RequestMethod::of(method), RequestMethod::Other);
+        }
     }
 
     #[test]
@@ -889,7 +954,7 @@ mod tests {
         let facts = framing(block);
         assert!(facts.chunked);
         assert_eq!(facts.content_length, Some(5));
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Chunked);
+        assert_eq!(facts.body_plan(RequestMethod::default()), BodyPlan::Chunked);
     }
 
     #[test]
@@ -899,13 +964,25 @@ mod tests {
         // length. Case 4 then leaves a response to the connection close; a
         // request that carries such a coding cannot be framed at all.
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: gzip\r\n\r\n";
-        assert_eq!(plan(response, Answer::default()), BodyPlan::CloseDelimited);
+        assert_eq!(
+            plan(response, RequestMethod::default()),
+            BodyPlan::CloseDelimited
+        );
         let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n";
-        assert_eq!(plan(response, Answer::default()), BodyPlan::CloseDelimited);
+        assert_eq!(
+            plan(response, RequestMethod::default()),
+            BodyPlan::CloseDelimited
+        );
         let request = b"POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: gzip\r\n\r\n";
-        assert_eq!(plan(request, Answer::default()), BodyPlan::InvalidLength);
+        assert_eq!(
+            plan(request, RequestMethod::default()),
+            BodyPlan::InvalidLength
+        );
         let request = b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n";
-        assert_eq!(plan(request, Answer::default()), BodyPlan::InvalidLength);
+        assert_eq!(
+            plan(request, RequestMethod::default()),
+            BodyPlan::InvalidLength
+        );
     }
 
     #[test]
@@ -916,7 +993,10 @@ mod tests {
         let facts = framing(block);
         assert!(!facts.chunked);
         assert!(!facts.transfer_coding);
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Fixed(4));
+        assert_eq!(
+            facts.body_plan(RequestMethod::default()),
+            BodyPlan::Fixed(4)
+        );
     }
 
     #[test]
@@ -929,7 +1009,7 @@ mod tests {
             let facts = framing(block.as_bytes());
             assert!(facts.transfer_coding, "value {value:?}");
             assert!(facts.chunked, "value {value:?}");
-            assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Chunked);
+            assert_eq!(facts.body_plan(RequestMethod::default()), BodyPlan::Chunked);
         }
         for value in ["chunked, gzip", "chunked,chunked, gzip", "xchunked", "gzip"] {
             let block = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {value}\r\n\r\n");
@@ -937,7 +1017,7 @@ mod tests {
             assert!(facts.transfer_coding, "value {value:?}");
             assert!(!facts.chunked, "value {value:?}");
             assert_eq!(
-                facts.body_plan(Answer::default()),
+                facts.body_plan(RequestMethod::default()),
                 BodyPlan::CloseDelimited,
                 "value {value:?}"
             );
@@ -964,7 +1044,7 @@ mod tests {
         let facts = framing(block);
         assert!(facts.transfer_coding);
         assert!(facts.chunked);
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Chunked);
+        assert_eq!(facts.body_plan(RequestMethod::default()), BodyPlan::Chunked);
         // The replacement character inside the quoted string keeps the quoted
         // comma with its coding, so the next element is still the final one.
         let block = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: example; p=\"\xff,a\", chunked\r\n\r\n";
@@ -983,13 +1063,19 @@ mod tests {
         let facts = framing(block.as_bytes());
         assert!(facts.invalid_length);
         assert_eq!(facts.content_length, None);
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::InvalidLength);
+        assert_eq!(
+            facts.body_plan(RequestMethod::default()),
+            BodyPlan::InvalidLength
+        );
 
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: \t 5 \t\r\n\r\n";
         let facts = framing(block);
         assert!(!facts.invalid_length);
         assert_eq!(facts.content_length, Some(5));
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Fixed(5));
+        assert_eq!(
+            facts.body_plan(RequestMethod::default()),
+            BodyPlan::Fixed(5)
+        );
     }
 
     #[test]
@@ -1003,7 +1089,7 @@ mod tests {
             let facts = framing(block.as_bytes());
             assert!(facts.chunked, "value {value:?}");
             assert_eq!(
-                facts.body_plan(Answer::default()),
+                facts.body_plan(RequestMethod::default()),
                 BodyPlan::Chunked,
                 "value {value:?}"
             );
@@ -1022,9 +1108,9 @@ mod tests {
     #[test]
     fn content_length_is_the_body_length_when_nothing_overrides_it() {
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n";
-        assert_eq!(plan(block, Answer::default()), BodyPlan::Fixed(17));
+        assert_eq!(plan(block, RequestMethod::default()), BodyPlan::Fixed(17));
         let block = b"POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\n";
-        assert_eq!(plan(block, Answer::default()), BodyPlan::Fixed(3));
+        assert_eq!(plan(block, RequestMethod::default()), BodyPlan::Fixed(3));
     }
 
     #[test]
@@ -1036,15 +1122,18 @@ mod tests {
         let facts = framing(same);
         assert!(!facts.invalid_length);
         assert_eq!(facts.content_length, Some(5));
-        assert_eq!(facts.body_plan(Answer::default()), BodyPlan::Fixed(5));
+        assert_eq!(
+            facts.body_plan(RequestMethod::default()),
+            BodyPlan::Fixed(5)
+        );
 
         // "05" and "5" carry the same decimal value.
         let padded = b"HTTP/1.1 200 OK\r\nContent-Length: 05\r\nContent-Length: 5\r\n\r\n";
-        assert_eq!(plan(padded, Answer::default()), BodyPlan::Fixed(5));
+        assert_eq!(plan(padded, RequestMethod::default()), BodyPlan::Fixed(5));
 
         // A single field may list identical decimal values.
         let listed = b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\n";
-        assert_eq!(plan(listed, Answer::default()), BodyPlan::Fixed(5));
+        assert_eq!(plan(listed, RequestMethod::default()), BodyPlan::Fixed(5));
 
         for block in [
             b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\n".as_slice(),
@@ -1059,7 +1148,7 @@ mod tests {
             assert!(facts.invalid_length, "{block:?}");
             assert_eq!(facts.content_length, None, "{block:?}");
             assert_eq!(
-                facts.body_plan(Answer::default()),
+                facts.body_plan(RequestMethod::default()),
                 BodyPlan::InvalidLength,
                 "{block:?}"
             );
@@ -1077,14 +1166,15 @@ mod tests {
             b"HTTP/1.1 304 Not Modified\r\n\r\n",
             b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
         ] {
-            assert_eq!(plan(line, Answer::default()), BodyPlan::Empty, "{line:?}");
+            assert_eq!(
+                plan(line, RequestMethod::default()),
+                BodyPlan::Empty,
+                "{line:?}"
+            );
         }
         // A response to HEAD describes the body a GET answer would carry and
         // carries none of it.
-        let head = Answer {
-            head: true,
-            connect: false,
-        };
+        let head = RequestMethod::Head;
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
         assert_eq!(plan(block, head), BodyPlan::Empty);
         assert_eq!(plan(b"HTTP/1.1 200 OK\r\n\r\n", head), BodyPlan::Empty);
@@ -1094,13 +1184,10 @@ mod tests {
     fn only_a_connect_tunnel_owns_its_captured_bytes() {
         // RFC 9110 section 9.3.6: a 2xx answer to CONNECT turns the connection
         // into a tunnel, and every captured trailing byte belongs to it.
-        let connect = Answer {
-            head: false,
-            connect: true,
-        };
+        let connect = RequestMethod::Connect;
         let block = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
-        assert_eq!(plan(block, connect), BodyPlan::Answer);
-        assert_eq!(plan(b"HTTP/1.1 200 OK\r\n\r\n", connect), BodyPlan::Answer);
+        assert_eq!(plan(block, connect), BodyPlan::Tunnel);
+        assert_eq!(plan(b"HTTP/1.1 200 OK\r\n\r\n", connect), BodyPlan::Tunnel);
         // A failed CONNECT keeps the response rules.
         let failed = b"HTTP/1.1 403 Forbidden\r\n\r\n";
         assert_eq!(plan(failed, connect), BodyPlan::CloseDelimited);
@@ -1109,9 +1196,12 @@ mod tests {
     #[test]
     fn a_close_delimited_response_and_a_bodyless_request() {
         let response = b"HTTP/1.1 200 OK\r\n\r\n";
-        assert_eq!(plan(response, Answer::default()), BodyPlan::CloseDelimited);
+        assert_eq!(
+            plan(response, RequestMethod::default()),
+            BodyPlan::CloseDelimited
+        );
         let request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
-        assert_eq!(plan(request, Answer::default()), BodyPlan::Empty);
+        assert_eq!(plan(request, RequestMethod::default()), BodyPlan::Empty);
     }
 
     #[test]
@@ -1163,14 +1253,14 @@ mod tests {
         }
         block.extend_from_slice(b"Content-Length: 7\r\n\r\n");
         assert_eq!(
-            framing(&block).body_plan(Answer::default()),
+            framing(&block).body_plan(RequestMethod::default()),
             BodyPlan::Fixed(7)
         );
         let mut block = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
         block.resize(MAX_HEADER_BYTES, b'a');
         block.extend_from_slice(b"\r\n\r\n");
         assert_eq!(
-            framing(&block).body_plan(Answer::default()),
+            framing(&block).body_plan(RequestMethod::default()),
             BodyPlan::CloseDelimited
         );
     }
@@ -1202,6 +1292,45 @@ mod tests {
             Some((b"HTTP/1.1 200 OK".as_slice(), 17))
         );
         assert_eq!(header_section_end(b"no terminator"), None);
+    }
+
+    /// The header end the decoder reaches: the start line, then field lines
+    /// up to the first empty one.
+    fn line_reader_header_end(data: &[u8]) -> Option<usize> {
+        let (_, mut offset) = next_line(data, 0)?;
+        loop {
+            let (line, consumed) = next_line(data, offset)?;
+            offset = offset.saturating_add(consumed);
+            if line.is_empty() {
+                return Some(offset);
+            }
+        }
+    }
+
+    #[test]
+    fn the_header_section_ends_where_the_line_reader_finds_an_empty_line() {
+        // RFC 9112 section 2.2 lets a recipient end a line at a bare LF, so
+        // the section can end at LF LF, LF CRLF or CRLF LF as well as at
+        // CRLF CRLF. Every string of up to eight CR, LF and other octets is
+        // checked, which covers every split of every terminator.
+        const ALPHABET: &[u8; 3] = b"\r\nx";
+        let mut data = Vec::new();
+        for length in 0..=8_u32 {
+            for mut code in 0..3_usize.pow(length) {
+                data.clear();
+                for _ in 0..length {
+                    data.push(ALPHABET.get(code % 3).copied().unwrap_or(b'x'));
+                    code /= 3;
+                }
+                assert_eq!(
+                    header_section_end(&data),
+                    line_reader_header_end(&data),
+                    "{data:?}"
+                );
+            }
+        }
+        let mixed = b"HEAD /mixed HTTP/1.1\r\nHost: h\n\r\nX-After: y\r\n\r\n";
+        assert_eq!(header_section_end(mixed), Some(32));
     }
 
     #[test]
@@ -1251,7 +1380,6 @@ mod tests {
             ChunkStep::Incomplete {
                 restart: 0,
                 pending: None,
-                trailers: false
             }
         ));
         let step = scanner.step(body, body.len());
@@ -1289,13 +1417,11 @@ mod tests {
         let ChunkStep::Incomplete {
             restart,
             pending: Some(pending),
-            trailers,
         } = step
         else {
             unreachable!("the step was asserted to carry a pending chunk");
         };
         assert_eq!(restart, 3);
-        assert!(!trailers);
         assert_eq!(pending.data, 3);
         assert_eq!(pending.size, 5);
         // The reassembler uses the pending size to refuse a chunk longer than
@@ -1375,13 +1501,12 @@ mod tests {
         ));
         let step = scanner.step(body, body.len());
         assert!(
-            matches!(step, ChunkStep::Incomplete { trailers: true, .. }),
+            matches!(step, ChunkStep::Incomplete { pending: None, .. }),
             "an unterminated trailer section must wait for bytes: {step:?}"
         );
         let ChunkStep::Incomplete {
             restart,
             pending: None,
-            trailers: true,
         } = step
         else {
             unreachable!("the step was asserted to be an incomplete trailer section");
@@ -1395,31 +1520,16 @@ mod tests {
             let block = format!(
                 "HTTP/1.1 {status} Status\r\nContent-Length: 1, 2\r\nTransfer-Encoding: chunked\r\n\r\n"
             );
-            assert_eq!(plan(block.as_bytes(), Answer::default()), BodyPlan::Empty);
+            assert_eq!(
+                plan(block.as_bytes(), RequestMethod::default()),
+                BodyPlan::Empty
+            );
         }
         let block =
             b"HTTP/1.1 200 OK\r\nContent-Length: invalid\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert_eq!(
-            plan(
-                block,
-                Answer {
-                    head: true,
-                    connect: false
-                }
-            ),
-            BodyPlan::Empty
-        );
-        assert_eq!(
-            plan(
-                block,
-                Answer {
-                    head: false,
-                    connect: true
-                }
-            ),
-            BodyPlan::Answer
-        );
-        assert_eq!(plan(block, Answer::default()), BodyPlan::Chunked);
+        assert_eq!(plan(block, RequestMethod::Head), BodyPlan::Empty);
+        assert_eq!(plan(block, RequestMethod::Connect), BodyPlan::Tunnel);
+        assert_eq!(plan(block, RequestMethod::default()), BodyPlan::Chunked);
     }
 
     #[test]
@@ -1431,7 +1541,7 @@ mod tests {
             ] {
                 let block = format!("POST / HTTP/1.1\r\n{fields}\r\n");
                 assert_eq!(
-                    plan(block.as_bytes(), Answer::default()),
+                    plan(block.as_bytes(), RequestMethod::default()),
                     BodyPlan::InvalidLength,
                     "{fields:?}"
                 );
@@ -1446,7 +1556,7 @@ mod tests {
                 "POST / HTTP/1.1\r\nContent-Length: {value}\r\nContent-Length: {expected}\r\n\r\n"
             );
             assert_eq!(
-                plan(block.as_bytes(), Answer::default()),
+                plan(block.as_bytes(), RequestMethod::default()),
                 BodyPlan::Fixed(expected)
             );
         }

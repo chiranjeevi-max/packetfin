@@ -1,0 +1,18 @@
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuGET /a HTTP/1.1
+Host: h
+X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+HTTP/1.1 200 OK
+Content-Length: 64
+X-Pad: aaaaaaaaaaaaaaaa
+
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuGET /b HTTP/1.1
+Host: h
+X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+line one
+
+line two
+
+line three
+.................................

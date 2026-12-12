@@ -48,6 +48,42 @@ fn temp_path(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn a_line_after_a_bodyless_answer_is_excess_in_clear_and_in_tls() {
+    // The 204 ends at its header section (RFC 9112 section 6.3 case 1), so
+    // the line after it, which opens no message, is excess data on the
+    // cleartext connection and on the TLS one alike.
+    let capture = fixture("tls12-gcm-excess.pcap");
+    let keylog = fixture("tls12-gcm-keys.log");
+    let args: Vec<OsString> = [
+        "-n",
+        "-r",
+        capture.to_string_lossy().as_ref(),
+        "-o",
+        &format!("tls.keylog_file:{}", keylog.display()),
+        "-Y",
+        "http.response",
+        "-T",
+        "fields",
+        "-e",
+        "tcp.srcport",
+        "-e",
+        "http.file_data",
+        "-e",
+        "http.excess_data",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let output = run(&args, &[], None);
+    let (stdout, stderr) = text(&output);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert_eq!(
+        stdout,
+        "80\t6a756e6b206c696e650d0a\t1\n443\t6a756e6b206c696e650d0a\t1\n"
+    );
+}
+
+#[test]
 fn keylog_decrypts_a_tls13_connection() {
     let capture = fixture("tls13-aes256.pcap");
     let keylog = fixture("tls13-aes256-keys.log");

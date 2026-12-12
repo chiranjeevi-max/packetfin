@@ -30,7 +30,7 @@ use crate::decode::DecodeContext;
 use crate::decode::bytes::{hex_lower, read_u16_be, read_u24_be, read_u32_be};
 use crate::decode::http;
 use crate::fields;
-use crate::state::{ConversationKey, PduAction, PlaintextAlpn};
+use crate::state::{ConversationKey, PduAction, PlaintextAlpn, StreamPdu, Ulp};
 use crate::tree::{Field, Node, Range, RawField, RawSource, Value};
 
 use self::cipher::{Suite, suite};
@@ -784,30 +784,46 @@ fn decode_plaintext_actions(
     actions: Vec<PduAction>,
     mut info: Option<String>,
 ) -> Option<String> {
-    for action in actions {
-        let (ulp, data) = match action {
-            PduAction::Standalone { ulp, data, .. } => (ulp, data),
-            PduAction::Reassembled { pdu, .. } => (pdu.ulp, pdu.data),
-            _ => continue,
-        };
-        // A disabled protocol leaves the plaintext undecoded; the TLS records
-        // that carried it keep their own fields.
-        let protocol = match ulp {
-            crate::state::Ulp::Http => fields::Protocol::Http,
-            crate::state::Ulp::Http2 => fields::Protocol::Http2,
+    for action in &actions {
+        // A disabled protocol leaves the plaintext undecoded and its exchange
+        // alone; the TLS records that carried it keep their own fields.
+        let protocol = match action.ulp() {
+            Some(Ulp::Http) => fields::Protocol::Http,
+            Some(Ulp::Http2) => fields::Protocol::Http2,
             _ => continue,
         };
         if !context.options.policy.enabled(protocol) {
             continue;
         }
+        let pdu = match action {
+            PduAction::Standalone {
+                data,
+                offset,
+                http_message,
+                fin,
+                ..
+            } => StreamPdu::standalone(data, *offset, *fin, *http_message),
+            PduAction::Reassembled {
+                pdu,
+                http_message,
+                fin,
+                ..
+            } => StreamPdu::reassembled(&pdu.data, *fin, *http_message),
+            PduAction::HttpSkipped { event } => {
+                http::observe_skipped(context, *event);
+                continue;
+            }
+            PduAction::Partial { .. } | PduAction::SegmentData { .. } => continue,
+        };
+        let http2 = protocol == fields::Protocol::Http2;
         let before = parent.children.len();
         let source = context.reserve_plaintext_source();
         let previous = std::mem::replace(&mut context.tls_plaintext, true);
         let previous_info = context.columns.info.take();
-        if ulp == crate::state::Ulp::Http2 {
-            crate::decode::http2::decode(context, parent, &data, 0);
+        if http2 {
+            crate::decode::http2::decode(context, parent, pdu.data(), 0);
         } else {
-            http::decode(context, parent, &data, 0);
+            http::decode_pdu(context, parent, pdu, 0);
         }
         context.tls_plaintext = previous;
         let current = context.columns.info.take();
@@ -821,13 +837,9 @@ fn decode_plaintext_actions(
         }
         // Keep the decoded PDU in the data source. It shares the reassembly
         // allocation with the fields already added, so no body copy is made.
-        context.set_data_source(source, data);
+        context.set_data_source(source, pdu.bytes.clone());
         if let Some(current) = current {
-            info = Some(join_plaintext_info(
-                info,
-                current,
-                ulp == crate::state::Ulp::Http2,
-            ));
+            info = Some(join_plaintext_info(info, current, http2));
         }
     }
     info

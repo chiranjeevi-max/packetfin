@@ -240,11 +240,6 @@ pub struct DecodeContext<'a> {
     /// Data source holding a reassembled PDU's ciphertext, when the caller
     /// decodes one from the TCP reassembly buffer instead of a frame.
     pub(crate) tls_record_source: Option<u32>,
-    /// The reassembly buffer backing the current HTTP PDU.
-    ///
-    /// A body slice of this buffer is shared into the field tree instead of
-    /// copied, so a multi-MiB object has one retained allocation.
-    pub(crate) pdu_bytes: Option<Bytes>,
     /// Whether this frame only updates cross-packet state.
     ///
     /// The two-pass output pass decodes read-filter-rejected frames so split
@@ -288,12 +283,6 @@ pub struct DecodeContext<'a> {
     /// preceded it; a continuation in a new frame has no association and uses
     /// the `object<frame>` fallback.
     pub(crate) http_last_uri: Option<String>,
-    /// Offset of the current HTTP PDU within the enclosing TCP payload.
-    pub(crate) http_pdu_offset: usize,
-    /// The current HTTP PDU is continuation file data.
-    pub(crate) http_continuation: bool,
-    /// The current HTTP PDU was completed at end of stream.
-    pub(crate) http_fin: bool,
     /// Decrypted plaintext buffers produced by this frame's decoders.
     ///
     /// A [`Range`] with a nonzero source indexes this vector one-based; the
@@ -819,7 +808,6 @@ pub(crate) fn decode_frame_inner(
             depth: 0,
             tls_plaintext: false,
             tls_record_source: None,
-            pdu_bytes: None,
             observe_only,
             quoted: false,
             transport_ports: None,
@@ -832,9 +820,6 @@ pub(crate) fn decode_frame_inner(
             objects,
             observer,
             http_last_uri: None,
-            http_pdu_offset: 0,
-            http_continuation: false,
-            http_fin: false,
             data_sources: &mut data_sources,
             data_source_kinds: &mut data_source_kinds,
             pass,

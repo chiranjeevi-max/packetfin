@@ -638,8 +638,13 @@ impl crate::state::StreamObserver for StatsSet<'_> {
         self.forward_follow(|state| state.udp_event(key, payload));
     }
 
-    fn http_message(&mut self, key: crate::state::StreamKey, _direction: u8, message: &[u8]) {
-        self.forward_follow(|state| state.http_event(key, message));
+    fn http_pdu(
+        &mut self,
+        key: crate::state::StreamKey,
+        _direction: u8,
+        pdu: crate::state::HttpPdu<'_>,
+    ) {
+        self.forward_follow(|state| state.http_pdu_event(key, &pdu));
     }
 }
 
@@ -915,6 +920,92 @@ mod tests {
             section_number: None,
             comments: Vec::new(),
             options: crate::capture::PacketOptions::default(),
+        }
+    }
+
+    /// An Ethernet frame carrying the IPv4 datagram `packet`.
+    fn ethernet_ipv4_frame(number: u64, packet: &[u8]) -> Frame {
+        let mut captured = vec![0x02, 0, 0, 0, 0, 0x02, 0x02, 0, 0, 0, 0, 0x01, 0x08, 0x00];
+        captured.extend_from_slice(packet);
+        let mut frame = ethernet_udp_frame(number);
+        frame.original_len = u32::try_from(captured.len()).unwrap_or(u32::MAX);
+        frame.captured = captured;
+        frame
+    }
+
+    /// An IPv4 datagram, header checksum left zero.
+    fn ipv4(source: [u8; 4], destination: [u8; 4], protocol: u8, payload: &[u8]) -> Vec<u8> {
+        let length = u16::try_from(payload.len().saturating_add(20)).unwrap_or(u16::MAX);
+        let mut packet = vec![0x45, 0];
+        packet.extend_from_slice(&length.to_be_bytes());
+        packet.extend_from_slice(&[0, 1, 0x40, 0, 64, protocol, 0, 0]);
+        packet.extend_from_slice(&source);
+        packet.extend_from_slice(&destination);
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    /// A PSH+ACK segment from port 40000 to port 80.
+    fn http_segment(sequence: u32, payload: &[u8]) -> Vec<u8> {
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&40_000_u16.to_be_bytes());
+        segment.extend_from_slice(&80_u16.to_be_bytes());
+        segment.extend_from_slice(&sequence.to_be_bytes());
+        segment.extend_from_slice(&1_u32.to_be_bytes());
+        segment.extend_from_slice(&[0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+        segment.extend_from_slice(payload);
+        segment
+    }
+
+    #[test]
+    fn a_quoted_http_request_stays_out_of_the_http_follow() {
+        // A destination-unreachable error quotes a datagram that never
+        // reached its destination (RFC 792), so its HTTP bytes are not part
+        // of the conversation.
+        const CLIENT: [u8; 4] = [192, 0, 2, 1];
+        const SERVER: [u8; 4] = [198, 51, 100, 2];
+        const ROUTER: [u8; 4] = [192, 0, 2, 254];
+        let first = b"GET /first HTTP/1.1\r\nHost: h\r\n\r\n";
+        let next = 1000_u32.wrapping_add(u32::try_from(first.len()).unwrap_or(0));
+        let quoted = ipv4(
+            CLIENT,
+            SERVER,
+            6,
+            &http_segment(next, b"GET /quoted HTTP/1.1\r\nHost: h\r\n\r\n"),
+        );
+        // Destination unreachable, fragmentation needed, next-hop MTU 1400.
+        let mut unreachable = vec![3, 4, 0, 0, 0, 0, 0x05, 0x78];
+        unreachable.extend_from_slice(&quoted);
+        let packets = [
+            ipv4(CLIENT, SERVER, 6, &http_segment(1000, first)),
+            ipv4(ROUTER, CLIENT, 1, &unreachable),
+            ipv4(
+                CLIENT,
+                SERVER,
+                6,
+                &http_segment(next, b"GET /second HTTP/1.1\r\nHost: h\r\n\r\n"),
+            ),
+        ];
+        for desegment in [true, false] {
+            let options = StatsOptions {
+                specs: vec![spec("follow,http,ascii,0")],
+                budget: DEFAULT_STATS_BUDGET,
+            };
+            let mut set = StatsSet::new(&options);
+            set.set_http_desegment(desegment);
+            let mut decode_options = crate::decode::DecodeOptions::default();
+            decode_options.preferences.tcp_desegment_tcp_streams = desegment;
+            let mut session = crate::state::DecodeSession::new(decode_options);
+            for (number, packet) in (1..).zip(&packets) {
+                let frame = ethernet_ipv4_frame(number, packet);
+                let decoded = session.decode_observed(&frame, set.stream_observer());
+                set.observe(&frame, &decoded);
+            }
+            let mut output = String::new();
+            assert!(set.finish(&mut output).is_ok());
+            assert!(output.contains("GET /first"), "{desegment}: {output}");
+            assert!(output.contains("GET /second"), "{desegment}: {output}");
+            assert!(!output.contains("/quoted"), "{desegment}: {output}");
         }
     }
 

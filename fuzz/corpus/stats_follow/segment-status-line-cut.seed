@@ -1,0 +1,16 @@
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuGET /1 HTTP/1.1
+Host: h
+X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+HTTP/1.1 200 OK
+Content-Length: 2
+X-Pad: aaaaa
+
+okHTTP/1.1 2uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuGET /2 HTTP/1.1
+Host: h
+X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+00 OK
+Content-Length: 0
+X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaa
+

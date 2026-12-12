@@ -17,7 +17,7 @@ use std::mem::size_of;
 
 use crate::capture::Timestamp;
 
-use super::stream::{ConversationStreams, ReassemblyReport, Ulp};
+use super::stream::{ConversationStreams, FrameNumbers, ReassemblyReport, Ulp};
 
 /// One TCP segment's facts, as the decoder observed them.
 #[derive(Clone, Debug)]
@@ -67,8 +67,6 @@ pub(crate) struct TcpAnalysisOptions {
     pub(crate) relative: bool,
     /// `tcp.track_bytes_in_flight`.
     pub(crate) track_bytes_in_flight: bool,
-    /// `tcp.reassemble_out_of_order`.
-    pub(crate) reassemble_out_of_order: bool,
     /// `tcp.default_window_scaling`: `-1` means "Not known".
     pub(crate) default_window_scaling: i8,
     /// `tcp.fastrt_supersedes_ooo`.
@@ -353,7 +351,7 @@ impl TcpAnalysisState {
         let reassembly = if quoted {
             ReassemblyReport::default()
         } else {
-            self.reassemble(&observation, options, file)
+            self.reassemble(&observation, file)
         };
         if self.first_time.is_none() {
             self.first_time = observation.timestamp;
@@ -460,34 +458,21 @@ impl TcpAnalysisState {
         }
     }
 
-    fn reassemble(
-        &mut self,
-        observation: &TcpObservation,
-        options: TcpAnalysisOptions,
-        file: u64,
-    ) -> ReassemblyReport {
+    fn reassemble(&mut self, observation: &TcpObservation, file: u64) -> ReassemblyReport {
         let direction = observation.direction.min(1);
         if let Some(ulp) = observation.ulp {
             self.streams.direction_mut(direction).set_ulp(ulp);
-            if ulp == Ulp::Http {
-                self.streams
-                    .observe_http_request(direction, &observation.payload);
-            }
         }
-        let report = self
-            .streams
-            .direction_mut(direction)
-            .insert_with_file_and_fin(
-                observation.sequence,
-                &observation.payload,
-                observation.frame,
+        self.streams.insert(
+            direction,
+            observation.sequence,
+            &observation.payload,
+            FrameNumbers {
+                display: observation.frame,
                 file,
-                options.reassemble_out_of_order,
-                observation.fin,
-            );
-        self.streams
-            .observe_http_actions(direction, &report.actions);
-        report
+            },
+            observation.fin,
+        )
     }
 }
 
@@ -1049,7 +1034,6 @@ mod tests {
             analyze: true,
             relative: true,
             track_bytes_in_flight: true,
-            reassemble_out_of_order: false,
             default_window_scaling: -1,
             fastrt_supersedes_ooo: true,
         }
@@ -1663,10 +1647,33 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_segment_frames_nothing_and_leaves_no_trace() {
+        // An ICMP error quotes a copy of the segment (RFC 792); the copy
+        // never reaches a stream decoder, so the segment itself still frames.
+        let message = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let segment = TcpObservation {
+            ulp: Some(Ulp::Http),
+            payload: message.to_vec(),
+            ..observation(0, 7_777, u32::try_from(message.len()).unwrap_or(0))
+        };
+        let mut state = TcpAnalysisState::default();
+        let quoted = state.observe(segment.clone(), options(), 0, 1, true);
+        assert!(quoted.reassembly.actions.is_empty());
+        let original = state.observe(segment, options(), 0, 2, false);
+        assert!(
+            matches!(
+                original.reassembly.actions.as_slice(),
+                [crate::state::PduAction::Standalone { .. }]
+            ),
+            "{:?}",
+            original.reassembly.actions
+        );
+    }
+
+    #[test]
     fn a_retransmission_is_flagged_and_times_the_original() {
         let mut state = TcpAnalysisState::default();
-        let mut options = options();
-        options.reassemble_out_of_order = false;
+        let options = options();
         let _ = state.observe(syn(0, 1_000), options, 0, 1, false);
         let _ = state.observe(
             TcpObservation {

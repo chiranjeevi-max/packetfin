@@ -2821,7 +2821,6 @@ mod tests {
                 depth: 0,
                 tls_plaintext: false,
                 tls_record_source: None,
-                pdu_bytes: None,
                 observe_only: false,
                 pass: crate::state::PassMode::One,
                 udp_ports: None,
@@ -2834,9 +2833,6 @@ mod tests {
                 objects: None,
                 observer: &mut observer,
                 http_last_uri: None,
-                http_pdu_offset: 0,
-                http_continuation: false,
-                http_fin: false,
                 data_sources: &mut data_sources,
                 data_source_kinds: &mut data_source_kinds,
             };

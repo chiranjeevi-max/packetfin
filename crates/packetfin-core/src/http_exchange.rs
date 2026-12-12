@@ -6,19 +6,20 @@
 //! and the follow tap pair each response with the request it answers. That
 //! request's method frames the response: HEAD and CONNECT change where its
 //! body ends (RFC 9112 section 6.3). [`ConnectionExchange`] is the framer's
-//! view: it queues pipelined requests in the order they were sent, and also
+//! view: it answers pipelined requests in the order they were sent, and also
 //! covers a HEAD answered before its own header section completes.
 
 use std::collections::VecDeque;
 
 use crate::http_syntax::{RequestMethod, StartLine};
 
-/// Most complete requests one direction keeps waiting for their answers.
+/// Most unanswered requests one direction keeps whose method changes how
+/// their answers are framed: HEAD and CONNECT (RFC 9112 section 6.3).
 ///
-/// A request past this many is not recorded: its answer is framed like one
-/// to a request never seen, by its own header fields alone. Only a HEAD or
-/// CONNECT that deep in a pipeline is framed differently.
-pub(crate) const MAX_OUTSTANDING_REQUESTS: usize = 64;
+/// Every other request is only counted. A HEAD or CONNECT past this many is
+/// counted too, and its answer is framed like an answer to a request never
+/// seen, by its own header fields alone.
+pub(crate) const MAX_FRAMING_REQUESTS: usize = 64;
 
 /// Whether a response completes its exchange.
 ///
@@ -163,8 +164,14 @@ pub(crate) struct ConnectionExchange {
 /// One direction's requests.
 #[derive(Clone, Debug, Default)]
 struct Sender {
-    /// Complete requests its peer has not answered yet, oldest first.
-    requests: VecDeque<RequestMethod>,
+    /// How many complete requests it has sent for its peer to answer in
+    /// order (RFC 9112 section 9.2).
+    sent: u64,
+    /// How many of them a final response has answered.
+    answered: u64,
+    /// The unanswered HEAD and CONNECT requests, oldest first, each with its
+    /// position among the requests sent.
+    framing: VecDeque<(u64, RequestMethod)>,
     /// The HEAD start line at its front, if that message is incomplete.
     head: HeadStart,
     /// The method of the request at its front whose body is being skipped.
@@ -198,9 +205,9 @@ impl ConnectionExchange {
     pub(crate) fn heap_bytes(&self) -> usize {
         self.senders
             .iter()
-            .map(|sender| sender.requests.capacity())
+            .map(|sender| sender.framing.capacity())
             .sum::<usize>()
-            .saturating_mul(size_of::<RequestMethod>())
+            .saturating_mul(size_of::<(u64, RequestMethod)>())
     }
 
     fn sender(&self, direction: usize) -> &Sender {
@@ -225,10 +232,16 @@ impl Side<'_> {
     /// The method of the request that this side's next response answers.
     pub(crate) fn answer(&self) -> RequestMethod {
         let peer = self.exchange.sender(self.direction ^ 1);
-        match peer.requests.front() {
-            Some(answer) => *answer,
-            None if peer.head == HeadStart::Waiting => RequestMethod::Head,
-            None => RequestMethod::Other,
+        if peer.answered < peer.sent {
+            return match peer.framing.front() {
+                Some(&(position, answer)) if position == peer.answered => answer,
+                _ => RequestMethod::Other,
+            };
+        }
+        if peer.head == HeadStart::Waiting {
+            RequestMethod::Head
+        } else {
+            RequestMethod::Other
         }
     }
 
@@ -247,20 +260,25 @@ impl Side<'_> {
                 if std::mem::take(&mut sender.head) == HeadStart::Answered {
                     return None;
                 }
-                if sender.requests.len() < MAX_OUTSTANDING_REQUESTS {
-                    sender.requests.push_back(answer);
+                if answer != RequestMethod::Other && sender.framing.len() < MAX_FRAMING_REQUESTS {
+                    sender.framing.push_back((sender.sent, answer));
                 }
+                sender.sent = sender.sent.saturating_add(1);
             }
             HttpExchangeEvent::Response { status, answer } => {
                 // A response that is not final leaves its request outstanding
                 // (RFC 9112 section 9.2); the first final one consumes it.
                 let peer = self.exchange.sender_mut(self.direction ^ 1);
-                if is_final(status)
-                    && peer.requests.pop_front().is_none()
-                    && answer == RequestMethod::Head
-                    && peer.head == HeadStart::Waiting
-                {
-                    peer.head = HeadStart::Answered;
+                if is_final(status) {
+                    if peer.answered < peer.sent {
+                        let answered = peer.answered;
+                        let _ = peer
+                            .framing
+                            .pop_front_if(|(position, _)| *position == answered);
+                        peer.answered = answered.saturating_add(1);
+                    } else if answer == RequestMethod::Head && peer.head == HeadStart::Waiting {
+                        peer.head = HeadStart::Answered;
+                    }
                 }
                 self.exchange.tunnel |= answer.opens_tunnel(status);
             }
@@ -309,8 +327,7 @@ impl Side<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConnectionExchange, HttpExchangeEvent, MAX_OUTSTANDING_REQUESTS, MessageStart,
-        PendingRequest,
+        ConnectionExchange, HttpExchangeEvent, MAX_FRAMING_REQUESTS, MessageStart, PendingRequest,
     };
     use crate::http_syntax::{RequestMethod, parse_start_line};
 
@@ -468,20 +485,57 @@ mod tests {
     }
 
     #[test]
-    fn the_request_queue_is_bounded() {
+    fn the_framing_requests_are_bounded() {
         let mut exchange = ConnectionExchange::default();
-        for _ in 0..=MAX_OUTSTANDING_REQUESTS {
+        for _ in 0..=MAX_FRAMING_REQUESTS {
             let _ = exchange.side(CLIENT).complete(request(RequestMethod::Head));
         }
-        assert!(exchange.heap_bytes() <= MAX_OUTSTANDING_REQUESTS * 2);
-        for _ in 0..MAX_OUTSTANDING_REQUESTS {
+        let entry = size_of::<(u64, RequestMethod)>();
+        assert!(exchange.heap_bytes() <= MAX_FRAMING_REQUESTS * entry * 2);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(200, RequestMethod::Head));
+        // A slot is free again, but the HEAD after the one past the bound
+        // keeps its own position: the answers stay in line.
+        let _ = exchange.side(CLIENT).complete(request(RequestMethod::Head));
+        for _ in 1..MAX_FRAMING_REQUESTS {
             assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
             let _ = exchange
                 .side(SERVER)
                 .complete(response(200, RequestMethod::Head));
         }
-        // The request past the bound was not recorded.
+        // The HEAD past the bound was not kept, so its answer frames by its
+        // own header fields; the next answer is still the later HEAD's.
         assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(200, RequestMethod::Other));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+    }
+
+    #[test]
+    fn other_requests_are_counted_without_storage() {
+        // However deep a pipeline of requests whose method frames nothing,
+        // a HEAD behind it keeps its place and nothing is stored for them.
+        let mut exchange = ConnectionExchange::default();
+        let depth = MAX_FRAMING_REQUESTS * 4;
+        for _ in 0..depth {
+            let _ = exchange
+                .side(CLIENT)
+                .complete(request(RequestMethod::Other));
+        }
+        assert_eq!(exchange.heap_bytes(), 0);
+        exchange.side(CLIENT).start_head();
+        for _ in 0..depth {
+            assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+            let _ = exchange
+                .side(SERVER)
+                .complete(response(200, RequestMethod::Other));
+        }
+        // The HEAD's header section is still arriving; its answer is next.
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+        let _ = exchange.side(CLIENT).complete(request(RequestMethod::Head));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
     }
 
     #[test]

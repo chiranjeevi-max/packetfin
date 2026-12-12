@@ -2082,8 +2082,10 @@ impl StreamBuffer {
         report: &mut ReassemblyReport,
     ) {
         let start = self.start.unwrap_or(sequence);
-        // TCP sequence comparisons cannot order a skip across half the
-        // sequence space.
+        report.skipped(side.skip(event));
+        // Sequence numbers compare only within half their space (RFC 1982
+        // section 3.2), so a longer message cannot be followed to its end and
+        // nothing after it in this direction is framed.
         let Some(length) = u32::try_from(length)
             .ok()
             .filter(|length| *length < 1 << 31)
@@ -2092,7 +2094,6 @@ impl StreamBuffer {
             return;
         };
         self.reset();
-        report.skipped(side.skip(event));
         self.skip_end = Some(start.wrapping_add(length));
     }
 
@@ -4131,6 +4132,35 @@ mod tests {
         assert!(response.actions.is_empty(), "{:?}", response.actions);
         let request = connection.send(0, LATER_REQUEST);
         assert!(request.actions.is_empty(), "{:?}", request.actions);
+    }
+
+    #[test]
+    fn a_body_past_half_the_sequence_space_ends_the_direction() {
+        // Sequence numbers compare only within half their space (RFC 1982
+        // section 3.2), so a body that long cannot be followed past its end;
+        // its answer still settles the request it answers.
+        let mut connection = Connection::new();
+        connection.send(0, LATER_REQUEST);
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 4000000000\r\n\r\n".to_vec();
+        response.extend_from_slice(&[b'b'; 100]);
+        let report = connection.send(1, &response);
+        assert_eq!(report.oversized, Some("64 MiB HTTP"));
+        assert!(
+            matches!(
+                report.actions.as_slice(),
+                [PduAction::HttpSkipped {
+                    event: HttpExchangeEvent::Response {
+                        status: 200,
+                        answer: RequestMethod::Other,
+                    },
+                }]
+            ),
+            "{:?}",
+            report.actions
+        );
+        connection.send(0, b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n");
+        let later = connection.send(1, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+        assert!(later.actions.is_empty(), "{:?}", later.actions);
     }
 
     #[test]

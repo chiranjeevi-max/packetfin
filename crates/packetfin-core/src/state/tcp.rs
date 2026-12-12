@@ -1647,6 +1647,30 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_segment_frames_nothing_and_leaves_no_trace() {
+        // An ICMP error quotes a copy of the segment (RFC 792); the copy
+        // never reaches a stream decoder, so the segment itself still frames.
+        let message = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let segment = TcpObservation {
+            ulp: Some(Ulp::Http),
+            payload: message.to_vec(),
+            ..observation(0, 7_777, u32::try_from(message.len()).unwrap_or(0))
+        };
+        let mut state = TcpAnalysisState::default();
+        let quoted = state.observe(segment.clone(), options(), 0, 1, true);
+        assert!(quoted.reassembly.actions.is_empty());
+        let original = state.observe(segment, options(), 0, 2, false);
+        assert!(
+            matches!(
+                original.reassembly.actions.as_slice(),
+                [super::super::stream::PduAction::Standalone { .. }]
+            ),
+            "{:?}",
+            original.reassembly.actions
+        );
+    }
+
+    #[test]
     fn a_retransmission_is_flagged_and_times_the_original() {
         let mut state = TcpAnalysisState::default();
         let options = options();

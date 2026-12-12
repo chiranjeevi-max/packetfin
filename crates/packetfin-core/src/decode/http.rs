@@ -240,8 +240,6 @@ fn decode_framed(
     if inside_raw_tunnel(context, conversation) {
         return;
     }
-    // A quoted message is a copy and never joins the exchange.
-    let exchange = conversation.filter(|_| !context.quoted);
     let parsed = parse_message(
         pdu.data(),
         base,
@@ -254,7 +252,7 @@ fn decode_framed(
         },
     );
     let request = parsed.as_ref().and_then(Parsed::request);
-    let matched = exchange
+    let matched = conversation
         .zip(frame.exchange)
         .and_then(|(key, event)| record_exchange(context, key, event, request));
     let Some(Parsed::Message(message)) = parsed else {
@@ -273,7 +271,7 @@ fn decode_continuation(
     pdu: StreamPdu<'_>,
     base: usize,
 ) {
-    if context.quoted || inside_raw_tunnel(context, conversation(context)) {
+    if inside_raw_tunnel(context, conversation(context)) {
         return;
     }
     let Some(continuation) = continuation_at(pdu.data()) else {
@@ -1365,9 +1363,7 @@ fn conversation(context: &DecodeContext<'_>) -> Option<ConversationKey> {
 
 /// Apply a message the framer delimited but the decoder never reads.
 pub(crate) fn observe_skipped(context: &mut DecodeContext<'_>, event: HttpExchangeEvent) {
-    if !context.quoted
-        && let Some(key) = conversation(context)
-    {
+    if let Some(key) = conversation(context) {
         let _ = record_exchange(context, key, event, None);
     }
 }

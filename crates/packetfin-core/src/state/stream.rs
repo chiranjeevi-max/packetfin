@@ -2672,6 +2672,38 @@ mod tests {
     }
 
     #[test]
+    fn a_suspended_close_leaves_a_plaintext_message_pending() {
+        // A close_notify quoted in an ICMP error decodes with the state
+        // suspended; only the connection's own close ends a message bounded
+        // by it (RFC 9112 section 6.3).
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 443);
+        let message = b"HTTP/1.1 200 OK\r\n\r\nclose-body";
+        let (open, _) =
+            session.insert_tls_plaintext(key, 1, 1, message, false, PlaintextAlpn::Other);
+        assert!(
+            matches!(open.actions.as_slice(), [PduAction::Partial { .. }]),
+            "{:?}",
+            open.actions
+        );
+        let _ = session.set_suspended(true);
+        let quoted = session.finish_tls_plaintext(key, 1, 2);
+        assert!(quoted.actions.is_empty(), "{:?}", quoted.actions);
+        let _ = session.set_suspended(false);
+        let closed = session.finish_tls_plaintext(key, 1, 3);
+        let completed: Vec<&[u8]> = closed
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                PduAction::Standalone { data, .. } => Some(data.as_ref()),
+                PduAction::Reassembled { pdu, .. } => Some(pdu.data.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completed, [message.as_slice()]);
+    }
+
+    #[test]
     fn tls_version_round_trips_through_the_store() {
         let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
         let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 443);

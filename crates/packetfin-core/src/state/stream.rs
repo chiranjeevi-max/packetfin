@@ -141,8 +141,8 @@ pub(crate) enum DnsResponseOutcome {
 ///
 /// The decoder pairs a response with the conversation's outstanding
 /// request, whichever peer sent it, as the expected output does. The stream
-/// framer and the follow tap frame a response by the request its peer sent
-/// (RFC 9112 section 6.3).
+/// framer and the follow tap frame a response by the oldest request its peer
+/// sent that is still unanswered (RFC 9112 section 9.2).
 #[derive(Debug, Default)]
 pub(crate) struct HttpConversation {
     pending: PendingRequest<HttpRequestInfo>,
@@ -2550,7 +2550,11 @@ impl ConversationStreams {
 
     /// Bytes retained by both directions, including allocation capacity.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.directions.iter().map(StreamBuffer::heap_bytes).sum()
+        self.directions
+            .iter()
+            .map(StreamBuffer::heap_bytes)
+            .sum::<usize>()
+            .saturating_add(self.exchange.heap_bytes())
     }
 
     /// Payload bytes waiting in both direction buffers.
@@ -4276,6 +4280,58 @@ mod tests {
         connection.send(0, b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n");
         let later = connection.send(1, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
         assert!(later.actions.is_empty(), "{:?}", later.actions);
+    }
+
+    #[test]
+    fn the_state_budget_charges_queued_requests() {
+        let mut streams = ConversationStreams::default();
+        let before = streams.heap_bytes();
+        let _ = streams
+            .exchange
+            .side(0)
+            .complete(HttpExchangeEvent::Request(RequestMethod::Head));
+        assert!(streams.heap_bytes() > before);
+    }
+
+    #[test]
+    fn a_skipped_request_behind_a_head_leaves_the_head_answered_first() {
+        // Responses answer requests in order (RFC 9112 section 9.3.2): a POST
+        // pipelined behind a HEAD and skipped for its header does not take
+        // the HEAD's place, so the next response has no body (RFC 9110
+        // section 9.3.2) and the one after it answers the POST.
+        let mut connection = Connection::new();
+        connection.send(0, b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n");
+        let mut post = b"POST /up HTTP/1.1\r\nHost: h\r\nX-Big: ".to_vec();
+        post.extend(std::iter::repeat_n(b'a', MAX_HEADER_BYTES));
+        post.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        let skipped = connection.send(0, &post);
+        assert!(
+            matches!(
+                skipped.actions.as_slice(),
+                [PduAction::HttpSkipped {
+                    event: HttpExchangeEvent::Request(RequestMethod::Other),
+                }]
+            ),
+            "{:?}",
+            skipped.actions
+        );
+        for answer in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".as_slice(),
+            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            let report = connection.send(1, answer);
+            assert!(
+                matches!(
+                    report.actions.as_slice(),
+                    [PduAction::Standalone {
+                        http_message: Some(_),
+                        ..
+                    }]
+                ),
+                "{:?}",
+                report.actions
+            );
+        }
     }
 
     #[test]

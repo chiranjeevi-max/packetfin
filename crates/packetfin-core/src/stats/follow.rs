@@ -1469,27 +1469,26 @@ DDDD"
         assert_eq!(dechunk(b"1\r\na\r\nzz\r\n"), b"a");
     }
 
+    /// The answer to HEAD these tests expect to end at its header section.
+    const HEAD_ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\njunkMORE";
+
     /// Follow one no-desegmentation exchange: the client segments in order,
     /// then a HEAD-shaped answer whose declared length is followed by more
     /// bytes in the same segment.
     fn follow_head_exchange(request: &[&[u8]]) -> String {
-        let mut state = follow("follow,http,ascii,0");
-        state.set_http_desegment(false);
-        let mut sequence = 1_u32;
-        for segment in request {
-            state.tcp_event(key(0, 1, 2), 0, sequence, 1, segment);
-            let length = u32::try_from(segment.len()).unwrap_or(u32::MAX);
-            sequence = sequence.wrapping_add(length);
-        }
-        state.tcp_event(
-            reverse_key(0, 2, 1),
-            1,
-            1,
-            sequence,
-            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\njunkMORE",
-        );
+        follow_exchange(request, &[HEAD_ANSWER])
+    }
+
+    /// Follow the client's segments, then the server's, without
+    /// desegmentation.
+    fn follow_exchange(request: &[&[u8]], response: &[&[u8]]) -> String {
+        let segments: Vec<(u8, &[u8])> = request
+            .iter()
+            .map(|segment| (0, *segment))
+            .chain(response.iter().map(|segment| (1, *segment)))
+            .collect();
         let mut output = String::new();
-        state.finish(&mut output).unwrap_or(());
+        unsegmented(&segments).finish(&mut output).unwrap_or(());
         output
     }
 
@@ -1525,8 +1524,8 @@ DDDD"
     }
 
     /// Follow segments without desegmentation, each sent by direction 0 or
-    /// 1, and list the tap's records as direction and length.
-    fn unsegmented_records(segments: &[(u8, &[u8])]) -> Vec<(u8, usize)> {
+    /// 1.
+    fn unsegmented(segments: &[(u8, &[u8])]) -> State {
         let mut state = follow("follow,http,ascii,0");
         state.set_http_desegment(false);
         let mut sequences = [1_u32; 2];
@@ -1545,6 +1544,11 @@ DDDD"
             }
         }
         state
+    }
+
+    /// The records of [`unsegmented`], as direction and length.
+    fn unsegmented_records(segments: &[(u8, &[u8])]) -> Vec<(u8, usize)> {
+        unsegmented(segments)
             .records
             .iter()
             .map(|record| (record.direction, record.data.len()))
@@ -1805,13 +1809,20 @@ DDDD"
     fn a_body_without_lf_does_not_rename_the_next_request() {
         // `H` is the one-byte body, yet it could open a status line. Joined
         // with the next segment it would form the request method `HHEAD`, so
-        // that segment's own line names the request and the answer to HEAD
-        // still ends at its header section (RFC 9112 section 6.3 case 1).
-        let output = follow_head_exchange(&[
-            b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\n",
-            b"H",
-            b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n",
-        ]);
+        // that segment's own line names the request. Answers follow request
+        // order (RFC 9112 section 9.3.2): after the POST's, the answer to
+        // HEAD still ends at its header section (RFC 9112 section 6.3 case 1).
+        let output = follow_exchange(
+            &[
+                b"POST / HTTP/1.1\r\nContent-Length: 1\r\n\r\n",
+                b"H",
+                b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n",
+            ],
+            &[
+                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n",
+                HEAD_ANSWER,
+            ],
+        );
         assert!(
             output.contains("\t8\njunkMORE\n"),
             "the answer to HEAD must carry no body: {output}"

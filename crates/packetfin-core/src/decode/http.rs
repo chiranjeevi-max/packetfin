@@ -9,7 +9,9 @@
 //! pairs its first response with its last request, where RFC 9112 section
 //! 9.3.2 pairs them in order. That pairing drives `http.request_in` and
 //! `http.time`. `http.response_in` points forward, so the recording pass
-//! stores it as an annotation for the output pass.
+//! stores it as an annotation for the output pass. Framing follows request
+//! order instead: the stream framer and the follow tap frame each response
+//! by the oldest unanswered request (`crate::http_exchange`).
 //!
 //! TCP reassembly hands over complete messages, so bodies may span segments.
 //! A response without a length delimiter arrives only when the direction's

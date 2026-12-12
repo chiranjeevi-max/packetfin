@@ -6,10 +6,19 @@
 //! and the follow tap pair each response with the request it answers. That
 //! request's method frames the response: HEAD and CONNECT change where its
 //! body ends (RFC 9112 section 6.3). [`ConnectionExchange`] is the framer's
-//! view, which also covers a HEAD answered before its own header section
-//! completes.
+//! view: it queues pipelined requests in the order they were sent, and also
+//! covers a HEAD answered before its own header section completes.
+
+use std::collections::VecDeque;
 
 use crate::http_syntax::{RequestMethod, StartLine};
+
+/// Most complete requests one direction keeps waiting for their answers.
+///
+/// A request past this many is not recorded: its answer is framed like one
+/// to a request never seen, by its own header fields alone. Only a HEAD or
+/// CONNECT that deep in a pipeline is framed differently.
+pub(crate) const MAX_OUTSTANDING_REQUESTS: usize = 64;
 
 /// Whether a response completes its exchange.
 ///
@@ -68,7 +77,8 @@ impl HttpExchangeEvent {
     }
 }
 
-/// The request one response direction answers next.
+/// The one outstanding request the decoder links a conversation's next
+/// response to: a later request replaces it.
 ///
 /// The caller supplies any metadata needed to link the request and owns
 /// the transport's byte state.
@@ -140,11 +150,12 @@ impl<T> PendingRequest<T> {
 
 /// The HTTP/1.x exchange of one connection, as its stream framer sees it.
 ///
-/// A response one direction sends answers the request its peer sent (RFC
-/// 9112 section 9.2), and that request's method frames the response. A HEAD
-/// can be answered before its own header section has arrived, so a HEAD
-/// start line already frames an answer that arrives first; the request it
-/// opens is then no longer outstanding when it completes.
+/// A response one direction sends answers the oldest request its peer sent
+/// that no final response has answered yet (RFC 9112 sections 9.2 and
+/// 9.3.2), and that request's method frames the response. A HEAD can be
+/// answered before its own header section has arrived, so a HEAD start line
+/// already frames an answer that arrives first; the request it opens is then
+/// no longer outstanding when it completes.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ConnectionExchange {
     /// What each direction sent, indexed by that direction.
@@ -157,8 +168,8 @@ pub(crate) struct ConnectionExchange {
 /// One direction's requests.
 #[derive(Clone, Debug, Default)]
 struct Sender {
-    /// The complete request its peer answers next.
-    request: PendingRequest<()>,
+    /// Complete requests its peer has not answered yet, oldest first.
+    requests: VecDeque<RequestMethod>,
     /// The HEAD start line at its front, if that message is incomplete.
     head: HeadStart,
     /// The method of the request at its front whose body is being skipped.
@@ -188,6 +199,15 @@ impl ConnectionExchange {
         self.tunnel
     }
 
+    /// Heap the request queues hold, for the state budget.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.senders
+            .iter()
+            .map(|sender| sender.requests.capacity())
+            .sum::<usize>()
+            .saturating_mul(size_of::<RequestMethod>())
+    }
+
     fn sender(&self, direction: usize) -> &Sender {
         let [first, second] = &self.senders;
         if direction == 0 { first } else { second }
@@ -210,10 +230,11 @@ impl Side<'_> {
     /// The method of the request that this side's next response answers.
     pub(crate) fn answer(&self) -> RequestMethod {
         let peer = self.exchange.sender(self.direction ^ 1);
-        if !peer.request.is_outstanding() && peer.head == HeadStart::Waiting {
-            return RequestMethod::Head;
+        match peer.requests.front() {
+            Some(answer) => *answer,
+            None if peer.head == HeadStart::Waiting => RequestMethod::Head,
+            None => RequestMethod::Other,
         }
-        peer.request.answer()
     }
 
     /// This side's front message opens with a HEAD start line. The framer
@@ -231,13 +252,17 @@ impl Side<'_> {
                 if std::mem::take(&mut sender.head) == HeadStart::Answered {
                     return None;
                 }
-                sender.request.record(answer, ());
+                if sender.requests.len() < MAX_OUTSTANDING_REQUESTS {
+                    sender.requests.push_back(answer);
+                }
             }
             HttpExchangeEvent::Response { status, answer } => {
+                // A response that is not final leaves its request outstanding
+                // (RFC 9112 section 9.2); the first final one consumes it.
                 let peer = self.exchange.sender_mut(self.direction ^ 1);
-                if peer.request.respond(status).is_none()
+                if is_final(status)
+                    && peer.requests.pop_front().is_none()
                     && answer == RequestMethod::Head
-                    && is_final(status)
                     && peer.head == HeadStart::Waiting
                 {
                     peer.head = HeadStart::Answered;
@@ -288,7 +313,10 @@ impl Side<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionExchange, HttpExchangeEvent, MessageStart, PendingRequest};
+    use super::{
+        ConnectionExchange, HttpExchangeEvent, MAX_OUTSTANDING_REQUESTS, MessageStart,
+        PendingRequest,
+    };
     use crate::http_syntax::{RequestMethod, parse_start_line};
 
     const CLIENT: usize = 0;
@@ -399,6 +427,63 @@ mod tests {
         let _ = exchange
             .side(SERVER)
             .complete(response(200, RequestMethod::Head));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+    }
+
+    #[test]
+    fn pipelined_requests_are_answered_in_order() {
+        // RFC 9112 section 9.3.2: responses arrive in the order their
+        // requests were sent, so each frames by the oldest unanswered one.
+        let mut exchange = ConnectionExchange::default();
+        let _ = exchange.side(CLIENT).complete(request(RequestMethod::Head));
+        let _ = exchange
+            .side(CLIENT)
+            .complete(request(RequestMethod::Other));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(100, RequestMethod::Head));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(200, RequestMethod::Head));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(413, RequestMethod::Other));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+    }
+
+    #[test]
+    fn a_request_sent_during_an_answer_waits_for_the_next_one() {
+        // The GET's answer began before the HEAD arrived; it still answers
+        // the GET, and the HEAD frames the response after it.
+        let mut exchange = ConnectionExchange::default();
+        let _ = exchange
+            .side(CLIENT)
+            .complete(request(RequestMethod::Other));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
+        let _ = exchange.side(CLIENT).complete(request(RequestMethod::Head));
+        let _ = exchange
+            .side(SERVER)
+            .complete(response(200, RequestMethod::Other));
+        assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+    }
+
+    #[test]
+    fn the_request_queue_is_bounded() {
+        let mut exchange = ConnectionExchange::default();
+        for _ in 0..=MAX_OUTSTANDING_REQUESTS {
+            let _ = exchange.side(CLIENT).complete(request(RequestMethod::Head));
+        }
+        assert!(exchange.heap_bytes() <= MAX_OUTSTANDING_REQUESTS * 2);
+        for _ in 0..MAX_OUTSTANDING_REQUESTS {
+            assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Head);
+            let _ = exchange
+                .side(SERVER)
+                .complete(response(200, RequestMethod::Head));
+        }
+        // The request past the bound was not recorded.
         assert_eq!(exchange.side(SERVER).answer(), RequestMethod::Other);
     }
 

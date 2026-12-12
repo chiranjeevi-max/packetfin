@@ -632,9 +632,11 @@ impl State {
 
     /// Feed one HTTP PDU using the framing already chosen by reassembly.
     pub(crate) fn http_pdu_event(&mut self, key: StreamKey, pdu: &HttpPdu<'_>) {
-        let Some(direction) = self.reassembled_http_direction(key) else {
+        if self.spec.proto != FollowProto::Http || !self.http_desegment || !self.selects(key) {
             return;
-        };
+        }
+        self.establish(key);
+        let direction = self.direction_of(key);
         let Some(framing) = pdu.framing else {
             self.push(direction, pdu.data.to_vec());
             return;
@@ -653,14 +655,6 @@ impl State {
             };
             self.push(direction, record);
         }
-    }
-
-    fn reassembled_http_direction(&mut self, key: StreamKey) -> Option<u8> {
-        if self.spec.proto != FollowProto::Http || !self.http_desegment || !self.selects(key) {
-            return None;
-        }
-        self.establish(key);
-        Some(self.direction_of(key))
     }
 
     /// Whether HTTP messages were reassembled by the TCP dissector.
@@ -989,8 +983,9 @@ fn starts_with_http_start_line(bytes: &[u8]) -> bool {
     parse_start_line(line).is_some()
 }
 
-/// Whether `bytes` opens a message head: past the one leading CRLF that is
-/// ignored (RFC 9112 section 2.2), a complete start line, or a field line
+/// Whether `bytes` opens a message head: past one leading CRLF, ignored as
+/// RFC 9112 section 2.2 has a server ignore one before a request line, a
+/// complete start line, or a field line
 /// whose name is a token (RFC 9110 sections 5.1 and 5.6.2) continuing a
 /// header section from an earlier segment.
 fn opens_message_head(bytes: &[u8]) -> bool {
@@ -1039,10 +1034,7 @@ fn split_http_segments(
     while offset < message.len() {
         let rest = message.get(offset..).unwrap_or_default();
         let starts_message = offset > 0 || !continued;
-        // Only a message head has a header section to end: a start line, the
-        // rest of one the probe joined, or field lines continuing a section
-        // from an earlier segment. Other bytes are file data, empty lines
-        // included.
+        // The tail of a start line the probe joined is a head too.
         let head = !starts_message || opens_message_head(rest);
         let Some(header_length) = head.then(|| header_section_end(rest)).flatten() else {
             // A complete start line already settles the HEAD and CONNECT
@@ -1672,20 +1664,21 @@ DDDD"
 
     #[test]
     fn one_leading_crlf_before_a_status_line_is_ignored() {
-        // RFC 9112 section 2.2: one empty line before a start line is
-        // ignored, so the answer's header section ends at its own empty
-        // line. A second empty line, or a bare LF, leaves file data.
+        // One empty line before a start line is ignored, as RFC 9112
+        // section 2.2 has a server do before a request line, so the answer's
+        // header section ends at its own empty line. A second empty line, or
+        // a bare LF, leaves file data.
         let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
         let answers = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok\
                         HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nz";
-        let answer = |lead: &[u8]| [lead, answers].concat();
-        let records = unsegmented_records(&[(0, request), (1, &answer(b"\r\n"))]);
+        let with_lead = |lead: &[u8]| [lead, answers].concat();
+        let records = unsegmented_records(&[(0, request), (1, &with_lead(b"\r\n"))]);
         assert_eq!(
             records,
             [(0, request.len()), (1, 40), (1, 2), (1, 38), (1, 1)]
         );
         for lead in [&b"\r\n\r\n"[..], b"\n"] {
-            let answer = answer(lead);
+            let answer = with_lead(lead);
             let records = unsegmented_records(&[(0, request), (1, &answer)]);
             assert_eq!(records, [(0, request.len()), (1, answer.len())], "{lead:?}");
         }

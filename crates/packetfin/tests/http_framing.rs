@@ -55,6 +55,15 @@ fn field_rows(columns: &[&str]) -> Result<Vec<Vec<String>>, String> {
 
 /// Run `-T fields` with extra decode options before the column list.
 fn field_rows_where(options: &[&str], columns: &[&str]) -> Result<Vec<Vec<String>>, String> {
+    field_rows_on(&fixture(), options, columns)
+}
+
+/// Run `-T fields` on `capture` with extra options before the column list.
+fn field_rows_on(
+    capture: &Path,
+    options: &[&str],
+    columns: &[&str],
+) -> Result<Vec<Vec<String>>, String> {
     let mut args = vec!["-n"];
     args.extend_from_slice(options);
     args.push("-T");
@@ -63,7 +72,7 @@ fn field_rows_where(options: &[&str], columns: &[&str]) -> Result<Vec<Vec<String
         args.push("-e");
         args.push(column);
     }
-    let output = run(&args)?;
+    let output = run_on(capture, &args)?;
     Ok(output
         .lines()
         .map(|line| line.split('\t').map(str::to_string).collect())
@@ -144,16 +153,12 @@ fn a_status_below_100_completes_no_request() -> Result<(), String> {
     // gives no class; the 413 in frame 19 still answers that request.
     let capture = golden::fixtures_dir().join("http-tree.pcap");
     for passes in [&[][..], &["-2"]] {
-        let mut args = vec!["-n"];
-        args.extend_from_slice(passes);
-        args.extend_from_slice(&["-Y", "frame.number >= 17 && frame.number <= 19"]);
-        args.extend_from_slice(&["-T", "fields", "-e", "frame.number"]);
-        args.extend_from_slice(&["-e", "http.request_in", "-e", "http.response_in"]);
-        let output = run_on(&capture, &args)?;
-        let rows: Vec<Vec<&str>> = output
-            .lines()
-            .map(|line| line.split('\t').collect())
-            .collect();
+        let options = [passes, &["-Y", "frame.number >= 17 && frame.number <= 19"]].concat();
+        let rows = field_rows_on(
+            &capture,
+            &options,
+            &["frame.number", "http.request_in", "http.response_in"],
+        )?;
         let answer = if passes.is_empty() { "" } else { "19" };
         assert_eq!(
             rows,
@@ -665,16 +670,16 @@ fn a_partial_pipelined_request_leaves_head_outstanding() -> Result<(), String> {
                 "http.file_data",
             ],
         )?;
-        let head = row(&rows, "66")?;
-        assert_eq!(column(head, 1)?, "200", "{options:?}");
-        assert_eq!(column(head, 2)?, "65", "{options:?}");
-        assert_eq!(column(head, 3)?, "/pipelined-head", "{options:?}");
-        assert_eq!(column(head, 4)?, "", "{options:?}");
-        let get = row(&rows, "68")?;
-        assert_eq!(column(get, 1)?, "200", "{options:?}");
-        assert_eq!(column(get, 2)?, "67", "{options:?}");
-        assert_eq!(column(get, 3)?, "/pipelined-get", "{options:?}");
-        assert_eq!(column(get, 4)?, "7365636f6e642d626f6479", "{options:?}");
+        for (frame, request, uri, body) in [
+            ("66", "65", "/pipelined-head", ""),
+            ("68", "67", "/pipelined-get", "7365636f6e642d626f6479"),
+        ] {
+            let response = row(&rows, frame)?;
+            assert_eq!(column(response, 1)?, "200", "{options:?} frame {frame}");
+            assert_eq!(column(response, 2)?, request, "{options:?} frame {frame}");
+            assert_eq!(column(response, 3)?, uri, "{options:?} frame {frame}");
+            assert_eq!(column(response, 4)?, body, "{options:?} frame {frame}");
+        }
     }
     let follow = run(&["-n", "-q", "-z", "follow,http,ascii,21"])?;
     assert_eq!(follow.matches("HTTP/1.1 200 OK\r\n").count(), 2, "{follow}");
@@ -711,7 +716,7 @@ fn a_captured_head_start_line_frames_only_its_own_response() -> Result<(), Strin
 }
 
 #[test]
-fn a_framed_request_the_decoder_cannot_read_still_pairs_its_answer() -> Result<(), String> {
+fn a_bare_lf_head_request_still_pairs_its_answer() -> Result<(), String> {
     for options in [&[][..], &["-2"]] {
         let rows = field_rows_where(
             options,

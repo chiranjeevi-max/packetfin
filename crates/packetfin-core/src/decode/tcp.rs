@@ -769,15 +769,18 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
     context.depth = context.depth.saturating_sub(1);
 }
 
+/// Forward one framed HTTP message to the follow observer.
 fn notify_http_pdu(context: &mut DecodeContext<'_>, pdu: HttpPdu<'_>) {
     if let Some(index) = context.tcp_stream.map(|assignment| assignment.index)
-        && let Some((key, direction)) = http_stream_key(context, index)
+        && let Some((key, direction)) = stream_key_and_direction(context, index)
     {
         context.observer.http_pdu(key, direction, pdu);
     }
 }
 
-fn http_stream_key(context: &DecodeContext<'_>, index: u32) -> Option<(StreamKey, u8)> {
+/// The follow-visible key for a transport segment and the direction it
+/// travels in.
+fn stream_key_and_direction(context: &DecodeContext<'_>, index: u32) -> Option<(StreamKey, u8)> {
     let (source_port, destination_port) = context.transport_ports?;
     let key = stream_key(context, index, source_port, destination_port)?;
     let (_, direction) = conversation_key(context, source_port, destination_port)?;

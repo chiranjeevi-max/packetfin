@@ -301,6 +301,8 @@ pub(crate) enum RequestMethod {
 }
 
 impl RequestMethod {
+    /// The method a request-line token names, as far as framing its answer
+    /// depends on it.
     pub(crate) fn of(method: &str) -> Self {
         // HTTP method tokens are case-sensitive (RFC 9110 section 9.1).
         match method {
@@ -314,11 +316,6 @@ impl RequestMethod {
     pub(crate) fn opens_tunnel(self, status: u32) -> bool {
         self == Self::Connect && (200..300).contains(&status)
     }
-}
-
-/// Whether a status code is informational, 1xx (RFC 9110 section 15.2).
-pub(crate) fn is_informational(status: u32) -> bool {
-    (100..200).contains(&status)
 }
 
 /// The body-length facts of one HTTP/1.x header block (RFC 9112 section 6.3).
@@ -417,7 +414,7 @@ impl Framing {
         self.response
             && self
                 .code
-                .is_some_and(|code| is_informational(code.into()) || code == 204 || code == 304)
+                .is_some_and(|code| (100..200).contains(&code) || code == 204 || code == 304)
     }
 
     /// Whether this is the response to a HEAD request (RFC 9112 section 6.3,
@@ -488,7 +485,10 @@ impl Framing {
 /// The header extent and body plan of one framed HTTP/1.x message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HttpFraming {
+    /// Octets from the start line through the empty line that ends the
+    /// header section.
     pub(crate) header_len: usize,
+    /// How the bytes after the header section are delimited.
     pub(crate) body: BodyPlan,
 }
 
@@ -1152,13 +1152,6 @@ mod tests {
                 BodyPlan::InvalidLength,
                 "{block:?}"
             );
-        }
-    }
-
-    #[test]
-    fn only_a_1xx_status_is_informational() {
-        for (status, informational) in [(99, false), (100, true), (199, true), (200, false)] {
-            assert_eq!(is_informational(status), informational, "{status}");
         }
     }
 

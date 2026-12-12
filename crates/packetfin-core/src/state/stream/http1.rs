@@ -78,7 +78,7 @@ enum MessageEnd {
     /// Unknowable: the chunked body broke its grammar (section 7.1).
     BrokenChunks,
     /// Unknowable: a request with an unusable length is never
-    /// close-delimited (case 6).
+    /// close-delimited (cases 3 and 5).
     Unframed,
 }
 
@@ -175,11 +175,10 @@ impl Http1Framer {
         }
     }
 
-    /// The message at the front of `window`, which ends at the stream's FIN,
-    /// that a FIN arriving without data ends: one whose framing ends it at the
-    /// close, which only a response's can (RFC 9112 section 6.3 cases 5 and
-    /// 8). Any other message keeps waiting for bytes, as in the expected
-    /// output.
+    /// Frame the message at the front of `window` when a FIN without data
+    /// ends the stream. Only a response delimited by the close ends there
+    /// (RFC 9112 section 6.3 cases 5 and 8); any other message keeps waiting
+    /// for bytes, as in the expected output.
     pub(super) fn frame_at_close(
         &mut self,
         window: &[u8],
@@ -250,19 +249,17 @@ impl Http1Framer {
         }
         // The verdict depends only on the bytes up to that line's LF, which
         // never change for this message, so the line is parsed once.
-        if self.continuation.is_none() {
-            let start = self.continuation_scan.max(probe_start(window));
-            if start < end {
-                match find_newline(window, start) {
-                    Some(newline) => {
-                        #[cfg(test)]
-                        {
-                            self.continuation_probes = self.continuation_probes.saturating_add(1);
-                        }
-                        self.continuation = Some(continuation(window, Some(newline)).is_some());
+        let start = self.continuation_scan.max(probe_start(window));
+        if self.continuation.is_none() && start < end {
+            match find_newline(window, start) {
+                Some(newline) => {
+                    #[cfg(test)]
+                    {
+                        self.continuation_probes = self.continuation_probes.saturating_add(1);
                     }
-                    None => self.continuation_scan = end,
+                    self.continuation = Some(continuation(window, Some(newline)).is_some());
                 }
+                None => self.continuation_scan = end,
             }
         }
         if self.header.is_none() && self.header_scan < end {

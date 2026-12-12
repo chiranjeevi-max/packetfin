@@ -1663,7 +1663,7 @@ mod tests {
         assert!(
             matches!(
                 original.reassembly.actions.as_slice(),
-                [super::super::stream::PduAction::Standalone { .. }]
+                [crate::state::PduAction::Standalone { .. }]
             ),
             "{:?}",
             original.reassembly.actions

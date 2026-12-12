@@ -31468,6 +31468,13 @@ impl<'a> ObjectConnection<'a> {
         Ok(())
     }
 
+    /// Advance the client sequence over bytes the capture missed.
+    fn client_missed(&mut self, payload: &[u8]) {
+        self.client_sequence = self
+            .client_sequence
+            .saturating_add(u32::try_from(payload.len()).unwrap_or(u32::MAX));
+    }
+
     /// Repeat bytes at an already-used client sequence (a retransmission).
     fn client_at(&mut self, sequence: u32, payload: &[u8]) -> Result<(), String> {
         self.frames.push(tcp_payload_between(
@@ -37328,8 +37335,7 @@ fn build_http_framing_rfc() -> Result<Vec<u8>, String> {
             b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload; as=style\r\n\r\n",
         )?;
         connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n")?;
-        connection.client(b"GET /missed HTTP/1.1\r\nHost: h\r\n\r\n")?;
-        let _ = connection.frames.pop();
+        connection.client_missed(b"GET /missed HTTP/1.1\r\nHost: h\r\n\r\n");
         connection.server(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\ncaptured!",
         )?;
@@ -37362,11 +37368,9 @@ fn build_http_framing_rfc() -> Result<Vec<u8>, String> {
     {
         let mut connection = ObjectConnection::new(&mut frames, 40_622);
         connection.client(b"HEAD /gap-head HTTP/1.1\r\nHost:")?;
-        connection.client(b" h\r\n\r\n")?;
-        let _ = connection.frames.pop();
+        connection.client_missed(b" h\r\n\r\n");
         connection.server(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n")?;
-        connection.client(b"GET /gap-get HTTP/1.1\r\nHost: h\r\n\r\n")?;
-        let _ = connection.frames.pop();
+        connection.client_missed(b"GET /gap-get HTTP/1.1\r\nHost: h\r\n\r\n");
         connection.server(b"HTTP/1.1 202 Accepted\r\nContent-Length: 9\r\n\r\nafter-gap")?;
     }
 

@@ -203,6 +203,7 @@ impl<'a> StreamPdu<'a> {
 /// How the stream framer delimited one complete HTTP/1.x message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HttpMessageFrame {
+    /// Where its header section ends and how its body is delimited.
     pub(crate) framing: crate::http_syntax::HttpFraming,
     /// What the message did to its exchange. None when its first line is
     /// not a start line, or for a request the peer answered before it

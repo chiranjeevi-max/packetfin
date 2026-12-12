@@ -5,9 +5,9 @@
 //!
 //! A conversation keeps one outstanding request: a later request replaces it,
 //! an informational response leaves it outstanding and the first final
-//! response consumes it (RFC 9112 section 9.2). A pipelined capture therefore
-//! pairs its first response with its last request, where RFC 9112 section
-//! 9.3.2 pairs them in order. That pairing drives `http.request_in` and
+//! response consumes it. A pipelined capture therefore pairs its first
+//! response with its last request, where RFC 9112 section 9.2 pairs each
+//! final response with the oldest outstanding request. That pairing drives `http.request_in` and
 //! `http.time`. `http.response_in` points forward, so the recording pass
 //! stores it as an annotation for the output pass. Framing follows request
 //! order instead: the stream framer and the follow tap frame each response
@@ -290,12 +290,14 @@ fn decode_continuation(
     leave_layer(context, "Continuation".to_string());
 }
 
+/// Whether the packet's own bytes are raw tunnel data: CONNECT opened a
+/// tunnel on its conversation (RFC 9112 section 6.3). Plaintext of TLS
+/// inside that tunnel may carry a new HTTP exchange, and bytes an error
+/// message quotes are not the conversation's.
 fn inside_raw_tunnel(
     context: &mut DecodeContext<'_>,
     conversation: Option<ConversationKey>,
 ) -> bool {
-    // CONNECT switches the transport to a tunnel (RFC 9112 section 6.3).
-    // TLS inside that tunnel may carry a new HTTP exchange.
     !context.quoted
         && !context.tls_plaintext
         && conversation.is_some_and(|key| context.state.http_tunnel(key))
@@ -663,7 +665,7 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
                 Range::new(base, start_end),
                 Value::String(start_shown.clone()),
             );
-            line_field.showname = Some(start_shown.clone());
+            line_field.showname = Some(start_shown);
             let child = node.fields.last_mut();
             if let Some(child) = child {
                 child.add_field(
@@ -717,7 +719,7 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
                 Range::new(base, start_end),
                 Value::String(start_shown.clone()),
             );
-            line_field.showname = Some(start_shown.clone());
+            line_field.showname = Some(start_shown);
             let code_offset = version.len().saturating_add(1);
             if let Some(child) = node.fields.last_mut() {
                 child.add_field(
@@ -765,13 +767,13 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             break;
         }
         if !header.valid {
-            let line_showname = line_text(header);
+            let line = line_text(header);
             let field = node.add_field(
                 &UNNAMED_FIELD,
                 Range::new(header_base, header.wire_len()),
-                Value::String(line_showname.clone()),
+                Value::String(line.clone()),
             );
-            field.showname = Some(line_showname);
+            field.showname = Some(line.clone());
             field.add_expert(ExpertInfo {
                 severity: Severity::Warning,
                 group: Group::Protocol,
@@ -784,7 +786,7 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
                     &fields::HTTP_RESPONSE_LINE
                 },
                 Range::new(header_base, header.wire_len()),
-                Value::String(line_text(header)),
+                Value::String(line),
             );
             continue;
         }
@@ -857,6 +859,8 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             Value::None,
         );
         let body_bytes = data.get(header.offset..).unwrap_or(&[]);
+        let bodyless = method == Some("HEAD")
+            || (framing.response && matches!(plan, BodyPlan::Empty | BodyPlan::Tunnel));
         let mut message = HttpMessage {
             node,
             info,
@@ -873,8 +877,7 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
                 chunked: false,
                 // Export the malformed-header continuation as file data,
                 // named from the request URI.
-                exportable: method != Some("HEAD")
-                    && !(framing.response && matches!(plan, BodyPlan::Empty | BodyPlan::Tunnel)),
+                exportable: !bodyless,
                 chunks: Vec::new(),
                 trailer_end: None,
                 trailers: Vec::new(),
@@ -1374,6 +1377,7 @@ fn add_body_fields(message: &mut HttpMessage) {
     file_data.showname = Some(format!("File Data: {length} bytes"));
 }
 
+/// The conversation the packet's transport ports belong to.
 fn conversation(context: &DecodeContext<'_>) -> Option<ConversationKey> {
     let (source, destination) = context.transport_ports?;
     context
@@ -1750,12 +1754,18 @@ mod tests {
     use crate::http_syntax::{MAX_HEADER_BYTES, MAX_HEADER_LINES};
 
     fn parse(message: &[u8], fin: bool) -> Option<Parsed> {
+        parse_answering(message, RequestMethod::Other, fin)
+    }
+
+    /// Parse `message` framed as an answer to a request with `answer`'s
+    /// method.
+    fn parse_answering(message: &[u8], answer: RequestMethod, fin: bool) -> Option<Parsed> {
         parse_message(
             message,
             0,
             &MessageOptions {
                 tls_plaintext: false,
-                body: BodyFraming::Answering(RequestMethod::Other),
+                body: BodyFraming::Answering(answer),
                 export: false,
                 fin,
                 source: None,
@@ -1772,17 +1782,7 @@ mod tests {
 
     /// Parse an answer to CONNECT.
     fn parse_connect_answer(message: &[u8]) -> Option<HttpMessage> {
-        match parse_message(
-            message,
-            0,
-            &MessageOptions {
-                tls_plaintext: false,
-                body: BodyFraming::Answering(RequestMethod::Connect),
-                export: false,
-                fin: false,
-                source: None,
-            },
-        )? {
+        match parse_answering(message, RequestMethod::Connect, false)? {
             Parsed::Message(message) => Some(*message),
             Parsed::Refused { .. } => None,
         }

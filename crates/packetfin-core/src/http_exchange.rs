@@ -80,8 +80,7 @@ impl HttpExchangeEvent {
 /// The one outstanding request the decoder links a conversation's next
 /// response to: a later request replaces it.
 ///
-/// The caller supplies any metadata needed to link the request and owns
-/// the transport's byte state.
+/// The caller supplies the metadata that links a response to its request.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingRequest<T> {
     pending: Option<(RequestMethod, T)>,
@@ -94,10 +93,6 @@ impl<T> Default for PendingRequest<T> {
 }
 
 impl<T> PendingRequest<T> {
-    fn record(&mut self, answer: RequestMethod, metadata: T) {
-        self.pending = Some((answer, metadata));
-    }
-
     pub(crate) fn answer(&self) -> RequestMethod {
         self.pending
             .as_ref()
@@ -140,7 +135,7 @@ impl<T> PendingRequest<T> {
     {
         match event {
             HttpExchangeEvent::Request(answer) => {
-                self.record(answer, request());
+                self.pending = Some((answer, request()));
                 None
             }
             HttpExchangeEvent::Response { status, .. } => self.respond(status),
@@ -371,23 +366,25 @@ mod tests {
 
     #[test]
     fn informational_answers_leave_the_request_outstanding() {
-        let response = |status| MessageStart::Response(status).event(RequestMethod::Other);
         let mut slot = PendingRequest::default();
-        assert_eq!(slot.apply(response(200), || 0), None);
+        assert_eq!(slot.apply(response(200, RequestMethod::Other), || 0), None);
         assert!(!slot.is_outstanding());
+        assert_eq!(slot.apply(request(RequestMethod::Head), || 7), None);
+        assert!(slot.is_outstanding());
+        assert_eq!(slot.answer(), RequestMethod::Head);
         assert_eq!(
-            slot.apply(HttpExchangeEvent::Request(RequestMethod::Head), || 7),
-            None
+            slot.apply(response(103, RequestMethod::Head), || 0),
+            Some(7)
         );
         assert!(slot.is_outstanding());
         assert_eq!(slot.answer(), RequestMethod::Head);
-        assert_eq!(slot.apply(response(103), || 0), Some(7));
-        assert!(slot.is_outstanding());
-        assert_eq!(slot.answer(), RequestMethod::Head);
-        assert_eq!(slot.apply(response(200), || 0), Some(7));
+        assert_eq!(
+            slot.apply(response(200, RequestMethod::Head), || 0),
+            Some(7)
+        );
         assert!(!slot.is_outstanding());
         assert_eq!(slot.answer(), RequestMethod::Other);
-        assert_eq!(slot.apply(response(200), || 0), None);
+        assert_eq!(slot.apply(response(200, RequestMethod::Other), || 0), None);
     }
 
     #[test]

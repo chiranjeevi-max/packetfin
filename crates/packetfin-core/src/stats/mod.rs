@@ -960,8 +960,7 @@ mod tests {
     #[test]
     fn a_quoted_http_request_stays_out_of_the_http_follow() {
         // A destination-unreachable error quotes a datagram that never
-        // reached its destination (RFC 792), as much of it as fits in 576
-        // octets (RFC 1812 section 4.3.2.3), so its HTTP bytes are not part
+        // reached its destination (RFC 792), so its HTTP bytes are not part
         // of the conversation.
         const CLIENT: [u8; 4] = [192, 0, 2, 1];
         const SERVER: [u8; 4] = [198, 51, 100, 2];

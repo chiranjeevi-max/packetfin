@@ -919,7 +919,7 @@ impl SessionState {
         answered
     }
 
-    /// Request context for the next HTTP response.
+    /// The method of the request the conversation's next response answers.
     pub(crate) fn http_pending_answer(&mut self, key: ConversationKey) -> RequestMethod {
         self.http
             .get_with(&mut self.budget, &key)
@@ -1265,7 +1265,10 @@ pub(crate) enum PduAction {
         fin: bool,
     },
     /// A delimited HTTP message whose bytes exceeded the decoder's limits.
-    HttpSkipped { event: HttpExchangeEvent },
+    HttpSkipped {
+        /// What the skipped message did to its exchange.
+        event: HttpExchangeEvent,
+    },
     /// This segment repeats stream bytes already consumed; it only carries
     /// `tcp.segment_data` and never decodes again.
     SegmentData {
@@ -1339,8 +1342,7 @@ impl ReassemblyReport {
     }
 }
 
-/// Skip a message whose end the window already holds: it begins and ends
-/// at once.
+/// Skip a whole message in one step: it begins and ends at once.
 fn skip_whole(
     event: Option<HttpExchangeEvent>,
     side: &mut Side<'_>,
@@ -2625,7 +2627,8 @@ mod tests {
         // Beneath TLS inside a CONNECT tunnel, the 0-RTT request goes but the
         // tunnel the plaintext exchange opened stays.
         let _ = session.http_exchange(key, request(RequestMethod::Connect), || info(2));
-        let _ = session.http_exchange(key, response(200, RequestMethod::Connect), || info(0));
+        let unused = || unreachable!("a response builds no request");
+        let _ = session.http_exchange(key, response(200, RequestMethod::Connect), unused);
         let _ = session.http_exchange(key, request(RequestMethod::Head), || info(4));
         session.discard_early_application(key);
         assert_eq!(session.http_pending_answer(key), RequestMethod::Other);
@@ -2686,9 +2689,10 @@ mod tests {
         let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 3128);
         // A 2xx CONNECT answer opens the tunnel even when its request was
         // not captured (RFC 9110 section 9.3.6).
+        let unused = || unreachable!("a response builds no request");
         assert!(
             session
-                .http_exchange(key, response(200, RequestMethod::Connect), || info(0))
+                .http_exchange(key, response(200, RequestMethod::Connect), unused)
                 .is_none()
         );
         assert!(session.http_tunnel(key));
@@ -3998,7 +4002,7 @@ mod tests {
     const GET_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
 
     #[test]
-    fn a_status_below_100_keeps_the_head_hint() {
+    fn a_status_below_100_keeps_the_head_start() {
         let mut connection = Connection::new();
         connection.send(0, HEAD_START);
         let _ = connection.send(1, b"HTTP/1.1 099 Odd\r\n\r\n");
@@ -4023,7 +4027,7 @@ mod tests {
     }
 
     #[test]
-    fn a_final_response_uses_the_head_hint_once() {
+    fn a_final_response_uses_the_head_start_once() {
         let mut connection = Connection::new();
         connection.send(0, HEAD_START);
         let early = connection.send(1, b"HTTP/1.1 103 Early Hints\r\n\r\n");
@@ -4116,7 +4120,7 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_get_takes_precedence_over_the_head_hint() {
+    fn a_complete_get_takes_precedence_over_the_head_start() {
         let mut connection = Connection::new();
         connection.send(0, &[LATER_REQUEST, HEAD_START].concat());
         let report = connection.send(1, &[GET_RESPONSE, HEAD_RESPONSE].concat());

@@ -130,11 +130,17 @@ pub(crate) fn parse_start_line(line: &[u8]) -> Option<StartLine<'_>> {
 pub(crate) fn next_line(data: &[u8], offset: usize) -> Option<(&[u8], usize)> {
     let rest = data.get(offset..)?;
     let index = rest.iter().position(|byte| *byte == b'\n')?;
-    let mut line = rest.get(..index)?;
-    if let Some(stripped) = line.strip_suffix(b"\r") {
-        line = stripped;
-    }
+    let (line, _) = split_terminator(rest.get(..=index)?);
     Some((line, index.saturating_add(1)))
+}
+
+/// Split a line from the CRLF or bare LF that ends it, as [`next_line`]
+/// reads lines. A line without an LF keeps every byte.
+fn split_terminator(line: &[u8]) -> (&[u8], &[u8]) {
+    let text = line
+        .strip_suffix(b"\n")
+        .map_or(line, |text| text.strip_suffix(b"\r").unwrap_or(text));
+    line.split_at_checked(text.len()).unwrap_or((line, &[]))
 }
 
 /// The offset just past the empty line that ends a header section.
@@ -177,6 +183,9 @@ pub(crate) struct HeaderLine<'a> {
     pub(crate) value_bytes: &'a [u8],
     /// The line without its terminator.
     pub(crate) raw: &'a [u8],
+    /// The CRLF or bare LF that ended the line (RFC 9112 section 2.2), empty
+    /// for a line given without one.
+    pub(crate) terminator: &'a [u8],
     /// Offset of the line within the message, after the start line.
     pub(crate) offset: usize,
     /// Whether a colon separates a name from a value.
@@ -185,14 +194,25 @@ pub(crate) struct HeaderLine<'a> {
     pub(crate) valid: bool,
 }
 
+impl HeaderLine<'_> {
+    /// The octets the line occupies, terminator included.
+    pub(crate) fn wire_len(&self) -> usize {
+        self.raw.len().saturating_add(self.terminator.len())
+    }
+}
+
 /// Split one header line at its colon and validate the field name.
+///
+/// The line may still end with the terminator [`next_line`] found.
 pub(crate) fn parse_header_line(line: &[u8], offset: usize) -> HeaderLine<'_> {
+    let (line, terminator) = split_terminator(line);
     let Some(colon) = line.iter().position(|byte| *byte == b':') else {
         return HeaderLine {
             name: "",
             value: "",
             value_bytes: &[],
             raw: line,
+            terminator,
             offset,
             colon: false,
             valid: false,
@@ -209,6 +229,7 @@ pub(crate) fn parse_header_line(line: &[u8], offset: usize) -> HeaderLine<'_> {
         value: std::str::from_utf8(value).map(str::trim).unwrap_or(""),
         value_bytes: trim_optional_whitespace(value),
         raw: line,
+        terminator,
         offset,
         colon: true,
         valid,
@@ -621,7 +642,10 @@ impl<'a> Iterator for HeaderLines<'a> {
             self.done = true;
             return None;
         }
-        Some(parse_header_line(line, offset))
+        Some(parse_header_line(
+            self.data.get(offset..self.offset).unwrap_or(line),
+            offset,
+        ))
     }
 }
 

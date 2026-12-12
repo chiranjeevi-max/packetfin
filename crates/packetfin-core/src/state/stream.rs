@@ -418,6 +418,21 @@ impl TlsPlaintext {
         self.flush_retained(direction, report);
         self.insert_direction(direction, frame, bytes, fin, report);
     }
+
+    /// Drop continuation data from a connection that has carried no HTTP/1.x.
+    ///
+    /// The ALPN and end-of-stream fallbacks pick the HTTP/1.x framer, not the
+    /// protocol: bytes that begin no message are continuation data only once
+    /// either direction has carried a start line (RFC 9112 section 3). Until
+    /// then they stay application data, as on cleartext TCP.
+    fn withhold_unproven_continuations(&self, report: &mut ReassemblyReport) {
+        if self.http.contains(&true) || emits_http_message(&report.actions) {
+            return;
+        }
+        report
+            .actions
+            .retain(|action| !action.is_http_continuation());
+    }
 }
 
 /// The protocol the leading undecided bytes identify, if any.
@@ -663,6 +678,7 @@ impl SessionState {
         if let Some(slot) = plaintext.http.get_mut(direction) {
             *slot = http;
         }
+        plaintext.withhold_unproven_continuations(&mut report);
         self.tls_plaintext
             .put_with(&mut self.budget, key, plaintext);
         (report, http)
@@ -719,6 +735,7 @@ impl SessionState {
         // close-delimited message completes at the FIN; `set_ulp` keeps a
         // protocol the direction already selected.
         plaintext.decide(direction, Ulp::Http, frame, &[], true, &mut report);
+        plaintext.withhold_unproven_continuations(&mut report);
         self.tls_plaintext
             .put_with(&mut self.budget, key, plaintext);
         report
@@ -1279,6 +1296,19 @@ impl PduAction {
             Self::Reassembled { pdu, .. } => Some(pdu.ulp),
             Self::HttpSkipped { .. } => Some(Ulp::Http),
             Self::SegmentData { .. } => None,
+        }
+    }
+
+    /// Whether the action delivers HTTP/1.x bytes that begin no message.
+    fn is_http_continuation(&self) -> bool {
+        match self {
+            Self::Standalone {
+                ulp, http_message, ..
+            } => *ulp == Ulp::Http && http_message.is_none(),
+            Self::Reassembled {
+                pdu, http_message, ..
+            } => pdu.ulp == Ulp::Http && http_message.is_none(),
+            Self::HttpSkipped { .. } | Self::SegmentData { .. } | Self::Partial { .. } => false,
         }
     }
 }
@@ -2082,17 +2112,18 @@ impl StreamBuffer {
         report: &mut ReassemblyReport,
     ) {
         let start = self.start.unwrap_or(sequence);
-        report.skipped(side.skip(event));
         // Sequence numbers compare only within half their space (RFC 1982
-        // section 3.2), so a longer message cannot be followed to its end and
-        // nothing after it in this direction is framed.
+        // section 3.2), so a longer message cannot be followed to its end: it
+        // settles now, and nothing after it in this direction is framed.
         let Some(length) = u32::try_from(length)
             .ok()
             .filter(|length| *length < 1 << 31)
         else {
+            skip_whole(event, side, report);
             self.refuse(side);
             return;
         };
+        report.skipped(side.skip(event));
         self.reset();
         self.skip_end = Some(start.wrapping_add(length));
     }
@@ -2989,6 +3020,58 @@ mod tests {
             );
             assert!(http, "{alpn:?}: the completed request is HTTP");
         }
+    }
+
+    #[test]
+    fn plaintext_beginning_no_message_is_http_only_after_one() {
+        // An ALPN protocol other than `h2`, or the end of the stream, picks
+        // the HTTP/1.x framer without evidence. Bytes that begin no message
+        // are continuation data only once the connection has carried a start
+        // line (RFC 9112 section 3), as on cleartext TCP.
+        fn continuations(report: &ReassemblyReport) -> Vec<&[u8]> {
+            report
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    PduAction::Standalone {
+                        ulp: Ulp::Http,
+                        data,
+                        http_message: None,
+                        ..
+                    } => Some(data.as_ref()),
+                    PduAction::Reassembled {
+                        pdu,
+                        http_message: None,
+                        ..
+                    } if pdu.ulp == Ulp::Http => Some(pdu.data.as_ref()),
+                    _ => None,
+                })
+                .collect()
+        }
+        let greeting = b"220 mail.example ESMTP\r\n";
+        let (key, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 443);
+
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let (report, http) =
+            session.insert_tls_plaintext(key, 1, 1, greeting, false, PlaintextAlpn::Other);
+        assert!(!http);
+        assert!(continuations(&report).is_empty(), "{:?}", report.actions);
+
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let (report, _) =
+            session.insert_tls_plaintext(key, 1, 1, greeting, false, PlaintextAlpn::Unknown);
+        assert!(report.actions.is_empty(), "{:?}", report.actions);
+        let closed = session.finish_tls_plaintext(key, 1, 2);
+        assert!(continuations(&closed).is_empty(), "{:?}", closed.actions);
+
+        let mut session = SessionState::new(DEFAULT_STATE_BUDGET);
+        let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let (_, http) =
+            session.insert_tls_plaintext(key, 0, 1, request, false, PlaintextAlpn::Other);
+        assert!(http);
+        let (report, _) =
+            session.insert_tls_plaintext(key, 1, 2, greeting, false, PlaintextAlpn::Other);
+        assert_eq!(continuations(&report), [greeting.as_slice()]);
     }
 
     #[test]
@@ -4193,6 +4276,39 @@ mod tests {
         connection.send(0, b"HEAD / HTTP/1.1\r\nHost: h\r\n\r\n");
         let later = connection.send(1, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
         assert!(later.actions.is_empty(), "{:?}", later.actions);
+    }
+
+    #[test]
+    fn a_request_too_long_to_follow_still_awaits_its_answer() {
+        // Nothing after the request ends it, so it settles as it is skipped;
+        // its answer is still a response to HEAD (RFC 9110 section 9.3.2).
+        let mut connection = Connection::new();
+        let mut request =
+            b"HEAD / HTTP/1.1\r\nHost: h\r\nContent-Length: 4000000000\r\n\r\n".to_vec();
+        request.extend_from_slice(&[b'b'; 100]);
+        let report = connection.send(0, &request);
+        assert!(
+            matches!(
+                report.actions.as_slice(),
+                [PduAction::HttpSkipped {
+                    event: HttpExchangeEvent::Request(RequestMethod::Head),
+                }]
+            ),
+            "{:?}",
+            report.actions
+        );
+        let answer = connection.send(1, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+        assert!(
+            matches!(
+                answer.actions.as_slice(),
+                [PduAction::Standalone {
+                    http_message: Some(_),
+                    ..
+                }]
+            ),
+            "{:?}",
+            answer.actions
+        );
     }
 
     #[test]

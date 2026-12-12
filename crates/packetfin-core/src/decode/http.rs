@@ -485,19 +485,22 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
     // refused message keeps its framed length.
     let mut refused = !budget.take(start_end, false);
     let mut offset = start_end;
-    loop {
+    let blank_line = loop {
         let (line, consumed) = next_line(data, offset)?;
         let line_offset = offset;
         let field = !line.is_empty();
         refused = refused || !budget.take(consumed, field);
         offset = offset.saturating_add(consumed);
         if !field {
-            break;
+            break consumed;
         }
         if !refused {
-            headers.push(parse_header_line(line, line_offset));
+            headers.push(parse_header_line(
+                data.get(line_offset..offset).unwrap_or(line),
+                line_offset,
+            ));
         }
-    }
+    };
 
     let method = match &start_line {
         StartLine::Request { method, .. } => Some(*method),
@@ -643,6 +646,10 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
     let mut info = String::new();
     let mut request = None;
     let mut response_code = None;
+    let start_shown = shown_line(
+        first_line,
+        data.get(first_line.len()..start_end).unwrap_or_default(),
+    );
     match start_line {
         StartLine::Request {
             method,
@@ -652,9 +659,9 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             let line_field = node.add_field(
                 &UNNAMED_FIELD,
                 Range::new(base, start_end),
-                Value::String(format!("{start_text}\\r\\n")),
+                Value::String(start_shown.clone()),
             );
-            line_field.showname = Some(format!("{start_text}\\r\\n"));
+            line_field.showname = Some(start_shown.clone());
             let child = node.fields.last_mut();
             if let Some(child) = child {
                 child.add_field(
@@ -706,9 +713,9 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             let line_field = node.add_field(
                 &UNNAMED_FIELD,
                 Range::new(base, start_end),
-                Value::String(format!("{start_text}\\r\\n")),
+                Value::String(start_shown.clone()),
             );
-            line_field.showname = Some(format!("{start_text}\\r\\n"));
+            line_field.showname = Some(start_shown.clone());
             let code_offset = version.len().saturating_add(1);
             if let Some(child) = node.fields.last_mut() {
                 child.add_field(
@@ -756,10 +763,10 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
             break;
         }
         if !header.valid {
-            let line_showname = format!("{}\r\n", String::from_utf8_lossy(header.raw));
+            let line_showname = line_text(header);
             let field = node.add_field(
                 &UNNAMED_FIELD,
-                Range::new(header_base, header.raw.len().saturating_add(2)),
+                Range::new(header_base, header.wire_len()),
                 Value::String(line_showname.clone()),
             );
             field.showname = Some(line_showname);
@@ -768,16 +775,14 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
                 group: Group::Protocol,
                 message: "Illegal characters found in header name".to_string(),
             });
-            let mut line = String::from_utf8_lossy(header.raw).into_owned();
-            line.push_str("\r\n");
             node.add_field(
                 if is_request {
                     &fields::HTTP_REQUEST_LINE
                 } else {
                     &fields::HTTP_RESPONSE_LINE
                 },
-                Range::new(header_base, header.raw.len().saturating_add(2)),
-                Value::String(line),
+                Range::new(header_base, header.wire_len()),
+                Value::String(line_text(header)),
             );
             continue;
         }
@@ -831,13 +836,10 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
     if let Some(header) = malformed_header {
         // Stop at the first unusable header line and present the rest of the
         // segment as file data with a `Continuation` summary.
-        let line_showname = format!("{}\\r\\n", String::from_utf8_lossy(header.raw));
+        let line_showname = shown_line(header.raw, header.terminator);
         let field = node.add_field(
             &UNNAMED_FIELD,
-            Range::new(
-                base.saturating_add(header.offset),
-                header.raw.len().saturating_add(2),
-            ),
+            Range::new(base.saturating_add(header.offset), header.wire_len()),
             Value::String(line_showname.clone()),
         );
         field.showname = Some(line_showname);
@@ -903,12 +905,14 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
         return Some(Parsed::Message(Box::new(message)));
     }
 
+    let blank_start = offset.saturating_sub(blank_line);
+    let blank_shown = shown_line(&[], data.get(blank_start..offset).unwrap_or_default());
     let terminator = node.add_field(
         &UNNAMED_FIELD,
-        Range::new(base.saturating_add(offset).saturating_sub(2), 2),
-        Value::String("\\r\\n".to_string()),
+        Range::new(base.saturating_add(blank_start), blank_line),
+        Value::String(blank_shown.clone()),
     );
-    terminator.showname = Some("\\r\\n".to_string());
+    terminator.showname = Some(blank_shown);
 
     if let Some(request) = &request {
         node.add_field(
@@ -951,10 +955,26 @@ fn parse_message(data: &[u8], base: usize, options: &MessageOptions<'_>) -> Opti
     })))
 }
 
+/// A line as the tree names it: its text, then its terminator escaped.
+fn shown_line(text: &[u8], terminator: &[u8]) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(text),
+        terminator.escape_ascii()
+    )
+}
+
+/// A header line's text with the terminator that ended it.
+fn line_text(header: &HeaderLine<'_>) -> String {
+    let mut line = String::from_utf8_lossy(header.raw).into_owned();
+    line.push_str(&String::from_utf8_lossy(header.terminator));
+    line
+}
+
 /// Add the named header field and the hidden raw-line field.
 fn add_header_fields(node: &mut Node, header: &HeaderLine<'_>, base: usize, is_request: bool) {
-    let showname = format!("{}\\r\\n", String::from_utf8_lossy(header.raw));
-    let full_range = Range::new(base, header.raw.len().saturating_add(2));
+    let showname = shown_line(header.raw, header.terminator);
+    let full_range = Range::new(base, header.wire_len());
     let def = curated_header(header.name);
     if let Some(def) = def {
         let field = node.add_field(def, full_range, Value::String(header.value.to_string()));
@@ -972,8 +992,6 @@ fn add_header_fields(node: &mut Node, header: &HeaderLine<'_>, base: usize, is_r
             child.showname = Some(format!("Content length: {length}"));
         }
     }
-    let mut line = String::from_utf8_lossy(header.raw).into_owned();
-    line.push_str("\r\n");
     node.add_field(
         if is_request {
             &fields::HTTP_REQUEST_LINE
@@ -981,7 +999,7 @@ fn add_header_fields(node: &mut Node, header: &HeaderLine<'_>, base: usize, is_r
             &fields::HTTP_RESPONSE_LINE
         },
         full_range,
-        Value::String(line),
+        Value::String(line_text(header)),
     );
 }
 
@@ -1894,6 +1912,63 @@ mod tests {
         message.extend_from_slice(b" HTTP/1.1\r\n\r\n");
         assert_eq!(refused_length(&message), Some(message.len()));
         assert!(parse_response(b"GET / HTTP/1.1\r\n\r\n", false).is_some());
+    }
+
+    #[test]
+    fn each_line_spans_the_terminator_that_ended_it() {
+        // A bare LF ends a line as well as CRLF does (RFC 9112 section 2.2),
+        // so no line's range reaches into the next one.
+        let message = b"GET / HTTP/1.1\nHost: h\r\nAccept: */*\n\n";
+        let Some(parsed) = parse_response(message, false) else {
+            unreachable!("a complete request decodes");
+        };
+        let shown: Vec<(usize, usize, &str)> = parsed
+            .node
+            .fields
+            .iter()
+            .filter_map(|field| {
+                let showname = field.showname.as_deref()?;
+                Some((field.range.offset, field.range.length, showname))
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (0, 15, "GET / HTTP/1.1\\n"),
+                (15, 9, "Host: h\\r\\n"),
+                (24, 12, "Accept: */*\\n"),
+                (36, 1, "\\n"),
+            ]
+        );
+        let lines: Vec<(usize, usize, &Value)> = parsed
+            .node
+            .fields
+            .iter()
+            .filter(|field| std::ptr::eq(field.def, &fields::HTTP_REQUEST_LINE))
+            .map(|field| (field.range.offset, field.range.length, &field.value))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (15, 9, &Value::String("Host: h\r\n".to_string())),
+                (24, 12, &Value::String("Accept: */*\n".to_string())),
+            ]
+        );
+        // So do lines the tree cannot name: an illegal field name, and a line
+        // without a colon that ends the header section early.
+        for (message, length) in [
+            (b"GET / HTTP/1.1\nBad Name: x\n\n".as_slice(), 12),
+            (b"GET / HTTP/1.1\nno colon\n\n".as_slice(), 9),
+        ] {
+            let Some(parsed) = parse_response(message, false) else {
+                unreachable!("a complete request decodes");
+            };
+            let line =
+                parsed.node.fields.iter().find(|field| {
+                    std::ptr::eq(field.def, &UNNAMED_FIELD) && field.range.offset == 15
+                });
+            assert_eq!(line.map(|field| field.range.length), Some(length));
+        }
     }
 
     #[test]

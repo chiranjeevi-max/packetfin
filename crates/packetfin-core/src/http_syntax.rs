@@ -1,8 +1,8 @@
-//! HTTP/1.x message framing shared by the reassembler, the decoder and the
-//! follow tap.
+//! HTTP/1.x message framing rules shared by the stream framer, the decoder
+//! and the follow tap.
 //!
 //! Three consumers need the same answer to "where does this message end": the
-//! reassembler (`state/stream.rs`) picks the PDU boundary, the decoder
+//! stream framer (`state/stream/http1.rs`) picks the PDU boundary, the decoder
 //! (`decode/http.rs`) builds the body and chunk fields, and the follow tap
 //! (`stats/follow.rs`) splits records. This module owns the rules once, so a
 //! message cannot be delimited one way to decide its boundary and shown
@@ -12,7 +12,7 @@
 //! the order its cases are written, and section 7.1 for the chunked transfer
 //! coding: size line with optional extensions, chunk data followed by CRLF,
 //! last-chunk and trailer section. The start-line grammar lives here as well
-//! because the reassembler must recognise a message before the decoder has
+//! because the stream framer must recognise a message before the decoder has
 //! validated it.
 //!
 //! Repeated Content-Length fields must agree (RFC 9112 section 6.3), only a

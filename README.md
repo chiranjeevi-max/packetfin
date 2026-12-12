@@ -147,11 +147,16 @@ Run `packetfin --help` to see every option.
 ## Notable techniques
 
 - **One memory budget for all cross-packet state.** Conversations, IP fragments, TCP reassembly buffers and NetFlow/IPFIX templates share one store with a byte limit and a single least-recently-used clock ([`budget.rs`](crates/packetfin-core/src/state/budget.rs)). Each stored value reports the heap memory it owns, so the limit counts real bytes. When the store is full, Packetfin evicts the oldest entries and records an expert note instead of failing.
-- **One HTTP framer for three consumers.** The stream reassembler, the HTTP decoder and the
-  stream-follow tap all frame messages through [`http_syntax`](crates/packetfin-core/src/http_syntax.rs):
-  one start-line grammar, one header parser, one body-length precedence and one resumable
-  chunk scanner, so the layers cannot disagree about the same bytes. HTTP/2 uses the same
-  reassembly path with its own binary framing.
+- **One HTTP/1.x framer and one exchange per connection.** The stream framer
+  ([`http1.rs`](crates/packetfin-core/src/state/stream/http1.rs)) finds where each message in a
+  reassembled TCP or decrypted TLS stream ends, once, and hands that framing to the HTTP decoder
+  and the stream-follow tap. Which request a response answers, and so where an answer to HEAD or
+  CONNECT ends, comes from one exchange per connection
+  ([`http_exchange.rs`](crates/packetfin-core/src/http_exchange.rs)), in the order the requests
+  were sent. All of them parse through [`http_syntax`](crates/packetfin-core/src/http_syntax.rs):
+  one start-line grammar, one header parser, one body-length precedence and one resumable chunk
+  scanner, so the layers cannot disagree about the same bytes. HTTP/2 uses the same reassembly
+  path with its own binary framing.
 - **Lints that rule out panics.** Outside the live-capture crate, `unsafe` code is forbidden, and every crate denies slice indexing, `unwrap`, `expect` and `panic!` ([`Cargo.toml`](Cargo.toml)). Each exception must state its reason. Integer overflow checks stay on in release builds. Parsers read bytes through checked accessors, so a short packet becomes a decode error rather than a crash, and 25 fuzz targets in [`fuzz/fuzz_targets`](fuzz/fuzz_targets) exercise them.
 - **Test captures generated from code.** No recorded traffic is checked in. Every test capture is built by a function in [`fixtures.rs`](crates/packetfin-testkit/src/fixtures.rs), and each protocol family comes with normal, truncated, malformed and padded variants. The TLS captures are encrypted with real cipher suites and generated keys, and ship with their key log files.
 

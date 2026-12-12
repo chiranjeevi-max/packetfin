@@ -919,8 +919,23 @@ fn resolve_operand(operand: &mut Operand, expected: Option<Type>) -> Result<Type
         OperandKind::Protocol { .. } => Ok(Type::Protocol),
         OperandKind::Slice { inner, .. } => {
             let inner_type = resolve_operand(inner, None)?;
+            // Only a field, a protocol or a function result has bytes to
+            // slice. A word that names neither stays a literal beside an
+            // arithmetic operator, and no expected type ever reaches it here:
+            // one that cannot be a value was meant as a field.
             if inner_type == Type::Untyped {
-                return Ok(Type::Untyped);
+                return Err(match &inner.kind {
+                    OperandKind::TokenLiteral(TokenLiteral::Word(name))
+                        if !is_literal_word(name) =>
+                    {
+                        FilterError::at_span(
+                            inner.start,
+                            inner.end,
+                            format!("\"{name}\" is not a registered protocol or field"),
+                        )
+                    }
+                    _ => constant_error(inner.start, inner.end),
+                });
             }
             // A protocol slice would read the protocol's own frame bytes, and
             // the evaluator keeps no byte source for a protocol node. Reject
@@ -5508,5 +5523,42 @@ mod tests {
         assert!(matches("tcp.seq", &tree));
         assert!(matches("tcp.ack", &tree));
         assert!(matches("tcp.ack#1 == 9", &tree));
+    }
+
+    #[test]
+    fn a_literal_cannot_be_sliced() {
+        // Beside an arithmetic operator a word that names no field stays a
+        // literal, and a literal has no bytes to slice.
+        let error = |text: &str| {
+            Filter::parse(text)
+                .err()
+                .map(|error| (error.offset(), error.message().to_string()))
+        };
+        assert_eq!(
+            error("ip.len + rc[4:]"),
+            Some((
+                9,
+                "\"rc\" is not a registered protocol or field".to_string()
+            ))
+        );
+        assert_eq!(
+            error("ip.len + \"abc\"[0:1]"),
+            Some((9, "constant expression is invalid".to_string()))
+        );
+        assert_eq!(
+            error("eth.src[4:3] <= 04[4:3]"),
+            Some((16, "constant expression is invalid".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_sliced_literal_in_a_long_chain_fails_at_once() {
+        // Every operator above an accepted literal slice resolved its left
+        // side twice, so the work doubled with each term.
+        let mut text = String::from("ip.len");
+        for _ in 0..40 {
+            text.push_str(" + rc[4:] + 1");
+        }
+        assert!(Filter::parse(&text).is_err());
     }
 }

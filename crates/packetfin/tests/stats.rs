@@ -148,6 +148,41 @@ fn help_lists_the_supported_statistics() {
 }
 
 #[test]
+fn a_statistics_filter_counts_the_same_frames_in_every_output_mode() {
+    let path = fixture_path(stats_fixture("routing-bfd"));
+    let table = |output: &[&str]| -> String {
+        let mut args: Vec<OsString> = ["-n", "-q", "-z", "io,phs,udp.time_relative"]
+            .iter()
+            .chain(output)
+            .map(OsString::from)
+            .collect();
+        args.push(OsString::from("-r"));
+        args.push(path.clone().into_os_string());
+        let run = run(&args);
+        assert_eq!(run.status.code(), Some(0), "{output:?}");
+        // Field output still prints its rows under -q; the table follows.
+        let stdout = text(&run.stdout);
+        let start = stdout.find("\n=").unwrap_or(stdout.len());
+        stdout.get(start..).unwrap_or_default().to_string()
+    };
+    let summary = table(&[]);
+    assert!(
+        summary.lines().any(|line| line
+            .split_whitespace()
+            .eq(["udp", "frames:10", "bytes:682"])),
+        "{summary}"
+    );
+    for output in [
+        &["-T", "fields", "-e", "frame.number"][..],
+        &["-T", "psml"],
+        &["-T", "json", "-e", "frame.number"],
+        &["-T", "ek", "-e", "frame.number"],
+    ] {
+        assert_eq!(table(output), summary, "{output:?}");
+    }
+}
+
+#[test]
 fn unknown_statistics_list_the_supported_names() {
     let fixture = stats_fixture("stats-one");
     let run = run(&[

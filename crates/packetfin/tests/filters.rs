@@ -397,3 +397,37 @@ fn relative_time_arithmetic_scales_a_scalar_operand_in_seconds() {
     assert_eq!(doubled.lines().last(), Some("62"), "doubled delta");
     assert_eq!(doubled.lines().count(), 61, "doubled delta");
 }
+
+#[test]
+fn a_read_filter_selects_the_same_frames_whatever_is_printed() {
+    let Some(path) = fixtures::all()
+        .iter()
+        .find(|fixture| fixture.name == "routing-bfd")
+        .map(fixture_path)
+    else {
+        eprintln!("no routing-bfd fixture");
+        std::process::exit(1);
+    };
+    let selected = |output: &[&str]| -> String {
+        let mut args: Vec<OsString> = [
+            "-n",
+            "-2",
+            "-R",
+            "udp.time_relative >= 0 && udp.time_delta >= 0",
+        ]
+        .iter()
+        .chain(output)
+        .map(OsString::from)
+        .collect();
+        args.push(OsString::from("-r"));
+        args.push(path.clone().into_os_string());
+        let run = run(&args);
+        assert_eq!(run.status.code(), Some(0), "{output:?}");
+        String::from_utf8_lossy(&run.stdout).into_owned()
+    };
+    // Every one of the ten datagrams has stream timestamps, whether or not
+    // the output prints them.
+    let numbers: String = (1..=10).map(|number| format!("{number}\n")).collect();
+    assert_eq!(selected(&["-T", "fields", "-e", "frame.number"]), numbers);
+    assert_eq!(selected(&[]).lines().count(), 10);
+}

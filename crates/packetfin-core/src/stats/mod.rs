@@ -238,6 +238,20 @@ impl StatsSpec {
             Self::Follow(_) => Category::Follow,
         }
     }
+
+    /// The display filters this statistic evaluates on every frame.
+    fn filters(&self) -> Vec<&StatsFilter> {
+        match self {
+            Self::IoStat(spec) => spec.columns.iter().map(|column| &column.filter).collect(),
+            Self::IoPhs { filter }
+            | Self::Endpoints { filter, .. }
+            | Self::Conversations { filter, .. }
+            | Self::Expert { filter, .. }
+            | Self::DnsTree { filter }
+            | Self::HttpTree { filter } => vec![filter],
+            Self::Follow(_) => Vec::new(),
+        }
+    }
 }
 
 /// Statistics selected for one run.
@@ -255,6 +269,16 @@ impl Default for StatsOptions {
             specs: Vec::new(),
             budget: DEFAULT_STATS_BUDGET,
         }
+    }
+}
+
+impl StatsOptions {
+    /// Fields the statistics' filters read from every decoded frame.
+    pub fn referenced_fields(&self) -> impl Iterator<Item = &'static FieldDef> + '_ {
+        self.specs
+            .iter()
+            .flat_map(StatsSpec::filters)
+            .flat_map(StatsFilter::referenced_fields)
     }
 }
 

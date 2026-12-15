@@ -597,3 +597,174 @@ fn snmp_pair_links_are_positive() {
         "1\t2\t\t\n2\t\t1\t0.000001000\n3\t\t\t\n4\t6\t\t\n5\t\t\t\n6\t\t4\t0.000002000\n"
     );
 }
+
+/// One frame's relative time and captured-frame delta as an output prints
+/// them.
+type FrameTime = (Option<String>, Option<String>);
+
+/// Read the text between `marker` and `end` in each record.
+fn marked_times(records: &[&str], relative: &str, delta: &str, end: char) -> Vec<FrameTime> {
+    let value = |record: &str, marker: &str| {
+        let start = record.find(marker)? + marker.len();
+        let rest = record.get(start..)?;
+        rest.find(end)
+            .and_then(|length| rest.get(..length))
+            .map(str::to_string)
+    };
+    records
+        .iter()
+        .map(|record| (value(record, relative), value(record, delta)))
+        .collect()
+}
+
+/// Run one output mode and collect each printed frame's times.
+fn output_times(capture: &str, filter: &str, mode: &str) -> Vec<FrameTime> {
+    let mut args = vec!["-n", "-2", "-R", filter, "-r", capture];
+    let extra: &[&str] = match mode {
+        "fields" => &[
+            "-T",
+            "fields",
+            "-e",
+            "frame.time_relative",
+            "-e",
+            "frame.time_delta",
+        ],
+        "json" => &["-T", "json"],
+        "ek" => &["-T", "ek"],
+        "pdml" => &["-T", "pdml"],
+        "detail" => &["-V"],
+        "relative" => &["-t", "r"],
+        "delta" => &["-t", "d"],
+        "hexdump" => &["-t", "d", "--hexdump", "time"],
+        _ => &[],
+    };
+    args.extend_from_slice(extra);
+    let output = run(&args);
+    assert_eq!(output.status.code(), Some(0), "{mode}: {:?}", output.stderr);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let present = |value: &str| (!value.is_empty()).then(|| value.to_string());
+    match mode {
+        "fields" => text
+            .lines()
+            .map(|line| {
+                let (relative, delta) = line.split_once('\t').unwrap_or((line, ""));
+                (present(relative), present(delta))
+            })
+            .collect(),
+        "json" => {
+            let records: Vec<&str> = text.split("\"_index\"").skip(1).collect();
+            marked_times(
+                &records,
+                "\"frame.time_relative\": \"",
+                "\"frame.time_delta\": \"",
+                '"',
+            )
+        }
+        "ek" => {
+            let records: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains("\"layers\""))
+                .collect();
+            marked_times(
+                &records,
+                "\"frame_frame_time_relative\":\"",
+                "\"frame_frame_time_delta\":\"",
+                '"',
+            )
+        }
+        "pdml" => {
+            let records: Vec<&str> = text.split("<packet>").skip(1).collect();
+            marked_times(
+                &records,
+                "showname=\"Time since reference or first frame: ",
+                "showname=\"Time delta from previous captured frame: ",
+                '"',
+            )
+        }
+        "detail" => {
+            let records: Vec<&str> = text.split("\nFrame ").collect();
+            marked_times(
+                &records,
+                "[Time since reference or first frame: ",
+                "[Time delta from previous captured frame: ",
+                ']',
+            )
+        }
+        "relative" => text
+            .lines()
+            .map(|line| (line.split_whitespace().nth(1).and_then(present), None))
+            .collect(),
+        "delta" => text
+            .lines()
+            .map(|line| {
+                let column = line.get(5..16).unwrap_or_default().trim();
+                (None, present(column))
+            })
+            .collect(),
+        "hexdump" => text
+            .split("\n\n")
+            .filter(|block| !block.trim().is_empty())
+            .map(|block| (None, present(block.lines().next().unwrap_or_default())))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn a_read_filter_measures_frame_times_the_same_way_in_every_output() {
+    let capture = fixture_path("dns-pairs.pcap");
+    // The filter skips the first frame and the queries between the printed
+    // responses. Relative time counts from the file's first frame; a delta
+    // counts from the previous printed frame, and the first has none.
+    let filter = "udp.srcport == 53 && dns.id != 0x1001";
+    let some = |text: &str| Some(text.to_string());
+    let machine = vec![
+        (some("1.010000000"), None),
+        (some("2.010000000"), some("1.000000000")),
+    ];
+    let human = vec![
+        (some("1.010000000 seconds"), None),
+        (some("2.010000000 seconds"), some("1 second")),
+    ];
+    for mode in ["fields", "json", "ek"] {
+        assert_eq!(output_times(&capture, filter, mode), machine, "{mode}");
+    }
+    for mode in ["pdml", "detail"] {
+        assert_eq!(output_times(&capture, filter, mode), human, "{mode}");
+    }
+    assert_eq!(
+        output_times(&capture, filter, "relative"),
+        vec![(some("1.010000"), None), (some("2.010000"), None)]
+    );
+    for mode in ["delta", "hexdump"] {
+        assert_eq!(
+            output_times(&capture, filter, mode),
+            vec![(None, None), (None, some("1.000000"))],
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn a_read_filter_keeps_the_delta_of_the_first_printed_frame_empty() {
+    let capture = fixture_path("dns-pairs.pcap");
+    let output = run(&[
+        "-n",
+        "-2",
+        "-R",
+        "udp.srcport == 53",
+        "-T",
+        "fields",
+        "-e",
+        "frame.time_relative",
+        "-e",
+        "frame.time_delta",
+        "-r",
+        &capture,
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "0.000000000\t\n1.010000000\t1.010000000\n2.010000000\t1.000000000\n"
+    );
+}

@@ -82,7 +82,8 @@ pub struct FrameInfo {
     pub timestamp: Option<Timestamp>,
     /// Time since the session's first timestamped frame, in nanoseconds.
     pub time_relative: Option<i64>,
-    /// Time since the previous timestamped frame, in nanoseconds.
+    /// Time since the previous frame decoded for output, in nanoseconds;
+    /// absent for the first such frame and after one without a timestamp.
     pub time_delta: Option<i64>,
 }
 
@@ -780,7 +781,9 @@ impl DecodeSession {
     ///
     /// Used by the two-pass output pass for frames the read filter rejected:
     /// stream reassembly still needs their bytes, but link classification
-    /// must ignore them.
+    /// must ignore them. A rejected frame can be the first frame that
+    /// relative time counts from, but it is never the previous frame of a
+    /// time delta.
     pub fn decode_observation(&mut self, frame: &Frame, file_number: u64) -> Packet {
         self.decode_inner(frame, file_number, &mut NoopObserver, true)
     }
@@ -796,11 +799,14 @@ impl DecodeSession {
             let first = *self.first_timestamp.get_or_insert(timestamp);
             timestamp_delta(first, timestamp)
         });
-        let time_delta = match (self.previous_timestamp, frame.timestamp) {
-            (Some(previous), Some(timestamp)) => Some(timestamp_delta(previous, timestamp)),
-            _ => None,
+        let time_delta = if observe_only {
+            None
+        } else {
+            let previous = std::mem::replace(&mut self.previous_timestamp, frame.timestamp);
+            previous
+                .zip(frame.timestamp)
+                .map(|(previous, timestamp)| timestamp_delta(previous, timestamp))
         };
-        self.previous_timestamp = frame.timestamp;
         let info = FrameInfo {
             number: frame.number,
             file_number,

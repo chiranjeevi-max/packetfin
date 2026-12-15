@@ -13,10 +13,11 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use packetfin_core::Packet;
-use packetfin_core::capture::{Frame, Timestamp};
+use packetfin_core::capture::Frame;
 
 use packetfin_core::tree::{Bytes, Value};
 
+use crate::frame_clock::FrameClock;
 use crate::record_buffer::RecordBuffer;
 use crate::summary::{TimeOptions, hexdump_time_text};
 
@@ -74,9 +75,7 @@ pub struct HexdumpWriter {
     options: HexdumpOptions,
     time: TimeOptions,
     separator: Vec<u8>,
-    first_timestamp: Option<Timestamp>,
-    previous_captured: Option<Timestamp>,
-    previous_displayed: Option<Timestamp>,
+    clock: FrameClock,
     text: RecordBuffer,
 }
 
@@ -87,19 +86,19 @@ impl HexdumpWriter {
             options,
             time,
             separator: separator.to_vec(),
-            first_timestamp: None,
-            previous_captured: None,
-            previous_displayed: None,
+            clock: FrameClock::default(),
             text: RecordBuffer::new(),
         }
     }
 
+    /// Record a frame that the read filter skipped.
+    pub fn observe_skipped(&mut self, frame: &Frame) {
+        self.clock.skip(frame.timestamp);
+    }
+
     /// Record a frame that a display filter hides.
     pub fn observe_hidden(&mut self, frame: &Frame) {
-        if let Some(timestamp) = frame.timestamp {
-            self.first_timestamp.get_or_insert(timestamp);
-            self.previous_captured = Some(timestamp);
-        }
+        let _ = self.clock.advance(frame.timestamp, false);
     }
 
     /// Write one displayed frame's preamble, dump and separator line.
@@ -114,25 +113,13 @@ impl HexdumpWriter {
         packet: &Packet,
     ) -> io::Result<()> {
         self.text.clear();
+        let times = self.clock.advance(frame.timestamp, true);
         if self.options.time {
-            match frame.timestamp {
-                Some(timestamp) => {
-                    let first = *self.first_timestamp.get_or_insert(timestamp);
-                    let preamble = hexdump_time_text(
-                        self.time,
-                        timestamp,
-                        first,
-                        self.previous_captured,
-                        self.previous_displayed,
-                        frame.timestamp_precision,
-                    );
-                    self.text.push_str(&preamble);
-                    self.text.push('\n');
-                    self.previous_captured = Some(timestamp);
-                    self.previous_displayed = Some(timestamp);
-                }
-                None => self.text.push('\n'),
+            if let Some(times) = times {
+                let preamble = hexdump_time_text(self.time, times, frame.timestamp_precision);
+                self.text.push_str(&preamble);
             }
+            self.text.push('\n');
         }
         let fragments = reassembled_dumps(packet);
         let pdus = reassembled_pdus(packet);

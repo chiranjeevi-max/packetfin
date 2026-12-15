@@ -6,6 +6,7 @@ mod detail;
 mod ek;
 mod export;
 mod fields;
+mod frame_clock;
 mod hexdump;
 mod json;
 mod live;
@@ -362,6 +363,10 @@ struct JsonSink<'a> {
 }
 
 impl PacketSink for JsonSink<'_> {
+    fn observe_skipped(&mut self, frame: &Frame) {
+        self.formatter.observe_skipped(frame);
+    }
+
     fn packet(
         &mut self,
         writer: &mut impl Write,
@@ -436,6 +441,10 @@ struct PdmlSink<'a> {
 impl PacketSink for PdmlSink<'_> {
     fn start(&mut self, writer: &mut impl Write) -> io::Result<()> {
         self.formatter.write_header(writer, self.capture_file)
+    }
+
+    fn observe_skipped(&mut self, frame: &Frame) {
+        self.formatter.observe_skipped(frame);
     }
 
     fn packet(
@@ -550,6 +559,10 @@ struct EkSink<'a> {
 impl PacketSink for EkSink<'_> {
     fn reset(&mut self) {
         self.formatter.reset_session();
+    }
+
+    fn observe_skipped(&mut self, frame: &Frame) {
+        self.formatter.observe_skipped(frame);
     }
 
     fn packet(
@@ -679,6 +692,12 @@ impl PacketSink for SummarySink {
     fn observe_skipped(&mut self, frame: &Frame) {
         if let Some(summary) = &mut self.summary {
             summary.observe_capture_time(frame);
+        }
+        if let Some(detail) = &mut self.detail {
+            detail.observe_skipped(frame);
+        }
+        if let Some(hexdump) = &mut self.hexdump {
+            hexdump.observe_skipped(frame);
         }
     }
 

@@ -24,6 +24,7 @@ use packetfin_core::{
 };
 
 use crate::detail::{self, Scope, child_scope};
+use crate::frame_clock::{FrameClock, FrameTimes};
 use crate::pdml;
 use crate::render_context::RenderContext;
 use crate::summary::{capture_limited, civil_time};
@@ -202,11 +203,11 @@ fn finish_layers<'n>(stack: &mut Vec<Layer<'n>>, top: &mut Vec<Layer<'n>>, level
     }
 }
 
-/// Frame timing values that depend on the frames read and displayed so far.
-struct FrameTimes {
-    relative: String,
-    delta: Option<String>,
-    delta_displayed: Option<String>,
+/// One frame's relative and delta times as JSON text.
+pub(crate) struct TimeText {
+    pub(crate) relative: String,
+    pub(crate) delta: Option<String>,
+    pub(crate) delta_displayed: Option<String>,
 }
 
 /// Streaming `-T json`/`-T jsonraw` writer for one invocation.
@@ -219,9 +220,7 @@ pub struct JsonWriter<'a> {
     /// `-x`/`--hexdump`: plain JSON also emits each field's raw array.
     print_hex: bool,
     started: bool,
-    first_timestamp: Option<Timestamp>,
-    previous_captured: Option<Timestamp>,
-    previous_displayed: Option<Timestamp>,
+    clock: FrameClock,
 }
 
 /// Filter state plus the data-source kinds needed by raw JSON values.
@@ -250,10 +249,13 @@ impl<'a> JsonWriter<'a> {
             fields,
             print_hex,
             started: false,
-            first_timestamp: None,
-            previous_captured: None,
-            previous_displayed: None,
+            clock: FrameClock::default(),
         }
+    }
+
+    /// Record a frame that the read filter skipped.
+    pub fn observe_skipped(&mut self, frame: &Frame) {
+        self.clock.skip(frame.timestamp);
     }
 
     /// Record a frame that the display filter hides.
@@ -261,7 +263,7 @@ impl<'a> JsonWriter<'a> {
     /// Hidden frames still advance the captured-frame delta used by later
     /// frames, but not the displayed-frame delta.
     pub fn observe_hidden(&mut self, frame: &Frame) {
-        self.advance(frame.timestamp, false);
+        let _ = self.clock.advance(frame.timestamp, false);
     }
 
     /// Write one displayed packet.
@@ -271,7 +273,7 @@ impl<'a> JsonWriter<'a> {
         frame: &Frame,
         packet: &Packet,
     ) -> io::Result<()> {
-        let times = self.advance(frame.timestamp, true);
+        let times = self.clock.advance(frame.timestamp, true).map(time_text);
         if self.started {
             writer.write_all(b",")?;
         } else {
@@ -309,42 +311,7 @@ impl<'a> JsonWriter<'a> {
         self.mode == JsonMode::JsonRaw || (self.print_hex && field_raw_has_data(field))
     }
 
-    fn advance(&mut self, timestamp: Option<Timestamp>, displayed: bool) -> Option<FrameTimes> {
-        let Some(timestamp) = timestamp else {
-            // A frame without a timestamp breaks both delta chains: the next
-            // frame omits its deltas instead of spanning the gap.
-            self.previous_captured = None;
-            self.previous_displayed = None;
-            return None;
-        };
-        let relative = match self.first_timestamp {
-            Some(first) => relative_time(timestamp, first),
-            None => {
-                self.first_timestamp = Some(timestamp);
-                "0.000000000".to_string()
-            }
-        };
-        let delta = self
-            .previous_captured
-            .map(|previous| relative_time(timestamp, previous));
-        let delta_displayed = if displayed {
-            self.previous_displayed
-                .map(|previous| relative_time(timestamp, previous))
-        } else {
-            None
-        };
-        self.previous_captured = Some(timestamp);
-        if displayed {
-            self.previous_displayed = Some(timestamp);
-        }
-        Some(FrameTimes {
-            relative,
-            delta,
-            delta_displayed,
-        })
-    }
-
-    fn packet_layers(&self, frame: &Frame, packet: &Packet, times: Option<&FrameTimes>) -> Json {
+    fn packet_layers(&self, frame: &Frame, packet: &Packet, times: Option<&TimeText>) -> Json {
         let state = match self.filter {
             Some(filter) => ChildState::Active(filter),
             None => ChildState::Off,
@@ -1079,7 +1046,7 @@ impl<'a> JsonWriter<'a> {
         entries: &mut Vec<(String, Json)>,
         frame: &Frame,
         packet: &Packet,
-        times: Option<&FrameTimes>,
+        times: Option<&TimeText>,
         state: ChildState<'_>,
     ) {
         if self.writes_raw() && (self.mode == JsonMode::JsonRaw || !frame.captured.is_empty()) {
@@ -2018,6 +1985,19 @@ pub(crate) fn index_name(timestamp: Option<Timestamp>) -> String {
     let seconds = timestamp.map_or(0, |timestamp| timestamp.seconds);
     let (year, month, day, _, _, _) = civil_time(seconds);
     format!("packets-{year:04}-{month:02}-{day:02}")
+}
+
+/// Format a frame's times the way JSON and EK print them.
+pub(crate) fn time_text(times: FrameTimes) -> TimeText {
+    TimeText {
+        relative: relative_time(times.at, times.first),
+        delta: times
+            .previous_captured
+            .map(|previous| relative_time(times.at, previous)),
+        delta_displayed: times
+            .previous_displayed
+            .map(|previous| relative_time(times.at, previous)),
+    }
 }
 
 pub(crate) fn absolute_time(timestamp: Timestamp) -> String {

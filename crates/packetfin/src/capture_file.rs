@@ -211,6 +211,8 @@ fn first_pass(
                     {
                         break;
                     }
+                } else {
+                    session.reject_frame();
                 }
             }
             Ok(Some(_)) => {

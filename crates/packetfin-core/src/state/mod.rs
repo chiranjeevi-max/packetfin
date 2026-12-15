@@ -616,6 +616,8 @@ pub struct DecodeSession {
     objects: Option<Box<dyn crate::export::ObjectSink + 'static>>,
     first_timestamp: Option<Timestamp>,
     previous_timestamp: Option<Timestamp>,
+    /// The delta reference before the last decoded frame replaced it.
+    replaced_timestamp: Option<Timestamp>,
 }
 
 impl std::fmt::Debug for DecodeSession {
@@ -692,7 +694,17 @@ impl DecodeSession {
             objects: None,
             first_timestamp: None,
             previous_timestamp: None,
+            replaced_timestamp: None,
         }
+    }
+
+    /// Report that the read filter rejected the frame just decoded.
+    ///
+    /// A rejected frame is never the previous frame of a time delta, in the
+    /// recording pass as in the output pass, so the next frame measures its
+    /// delta from the frame before it.
+    pub fn reject_frame(&mut self) {
+        self.previous_timestamp = self.replaced_timestamp;
     }
 
     /// The pass this session belongs to.
@@ -791,9 +803,11 @@ impl DecodeSession {
             timestamp_delta(first, timestamp)
         });
         let time_delta = if observe_only {
+            self.replaced_timestamp = self.previous_timestamp;
             None
         } else {
             let previous = std::mem::replace(&mut self.previous_timestamp, frame.timestamp);
+            self.replaced_timestamp = previous;
             previous
                 .zip(frame.timestamp)
                 .map(|(previous, timestamp)| timestamp_delta(previous, timestamp))

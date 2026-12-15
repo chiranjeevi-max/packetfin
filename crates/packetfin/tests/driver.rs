@@ -768,3 +768,34 @@ fn a_read_filter_keeps_the_delta_of_the_first_printed_frame_empty() {
         "0.000000000\t\n1.010000000\t1.010000000\n2.010000000\t1.000000000\n"
     );
 }
+
+#[test]
+fn a_read_filter_measures_deltas_from_the_frames_it_accepted() {
+    // Frames arrive one second apart. A delta filter of two seconds accepts
+    // every other frame only when a rejected frame is not the previous one.
+    let capture = fixture_path("dns-malformed.pcap");
+    let output = run(&[
+        "-n",
+        "-2",
+        "-R",
+        "frame.number == 1 || frame.time_delta >= 2",
+        "-T",
+        "fields",
+        "-e",
+        "frame.number",
+        "-e",
+        "frame.time_relative",
+        "-e",
+        "frame.time_delta",
+        "-r",
+        &capture,
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+    let expected: String = (1_u32..=17)
+        .map(|number| {
+            let delta = if number == 1 { "" } else { "2.000000000" };
+            format!("{number}\t{}.000000000\t{delta}\n", 2 * (number - 1))
+        })
+        .collect();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+}

@@ -1215,8 +1215,10 @@ fn two_pass_with_no_matches_writes_metadata_without_exports() {
     let (pdml, statistics) = must_some(stdout.split_once("</pdml>"), "PDML trailer");
     assert!(!pdml.contains("<packet>"));
     assert!(statistics.contains("Protocol Hierarchy Statistics"));
-    assert!(!keys.exists());
-    assert!(!objects.exists());
+    // The capture holds no TLS session and no HTTP object, so both exports
+    // exist and stay empty, as they do when every frame is selected.
+    assert_eq!(must(fs::read(&keys), "read keys").len(), 0);
+    assert_eq!(must(fs::read_dir(&objects), "read objects").count(), 0);
 
     let written = must(fs::read(&output), "read pcapng");
     let mut reader = must(CaptureReader::new(written.as_slice()), "open pcapng");

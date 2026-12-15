@@ -391,10 +391,10 @@ impl SessionState {
     /// Install the loaded TLS key log for this session.
     ///
     /// The CLI reads the file once at startup; the decoder only receives the
-    /// parsed, bounded map. Replacing the log does not clear existing TLS
-    /// flow state.
-    pub fn set_keylog(&mut self, keylog: KeyLog) {
-        self.keylog = Some(Arc::new(keylog));
+    /// parsed, bounded map, which the sessions of a two-pass run share.
+    /// Replacing the log does not clear existing TLS flow state.
+    pub fn set_keylog(&mut self, keylog: impl Into<Arc<KeyLog>>) {
+        self.keylog = Some(keylog.into());
     }
 
     /// The installed key log, if any.
@@ -854,8 +854,8 @@ impl DecodeSession {
         false
     }
 
-    /// Install a loaded TLS key log.
-    pub fn set_keylog(&mut self, keylog: KeyLog) {
+    /// Install a loaded TLS key log, owned or shared with another session.
+    pub fn set_keylog(&mut self, keylog: impl Into<Arc<KeyLog>>) {
         self.state.set_keylog(keylog);
     }
 

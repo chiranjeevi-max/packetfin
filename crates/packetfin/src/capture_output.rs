@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, ErrorKind, Write};
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 
 use packetfin_core::stats::StatsSet;
 use packetfin_core::{
@@ -59,22 +60,39 @@ pub(super) struct CaptureOutput<'a, S> {
     stdout: BufWriter<io::StdoutLock<'static>>,
     sink: S,
     statistics: StatsSet<'a>,
-    tls_keys: Option<File>,
+    tls_keys: Option<SessionKeys>,
     session: Option<DecodeSession>,
     capture: Option<WriterSession>,
     reset: SessionReset,
+}
+
+/// The TLS key material an output pass decodes with.
+pub(super) enum PassTls {
+    /// Load the key log, and export the session keys this pass learns.
+    Full,
+    /// Decode with a key log another pass loaded; that pass, which saw every
+    /// frame, exports the session keys.
+    Shared(Arc<KeyLog>),
 }
 
 impl<'a, S: PacketSink> CaptureOutput<'a, S> {
     pub(super) fn start(
         options: &'a CaptureOptions<'a>,
         mut session: Option<DecodeSession>,
+        tls: PassTls,
         capture: Option<WriterSession>,
         sink: S,
     ) -> Result<Self, i32> {
-        let tls_keys = session.as_mut().and_then(|session| {
-            attach_object_export(session, options.exports);
-            attach_tls_session(session, options.tls)
+        attach_object_export(session.as_mut(), options.exports);
+        let tls_keys = session.as_mut().and_then(|session| match tls {
+            PassTls::Full => {
+                session.set_keylog(load_keylog(options.tls));
+                SessionKeys::attach(session, options.tls)
+            }
+            PassTls::Shared(keylog) => {
+                session.set_keylog(keylog);
+                None
+            }
         });
         let mut statistics = StatsSet::new(options.stats);
         statistics.set_http_desegment(options.decode_options.preferences.tcp_desegment_tcp_streams);
@@ -178,9 +196,8 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
             return Err(finish_writer(&mut self.capture).err().unwrap_or(status));
         }
 
-        let keys = session.take_export_keys();
-        if let Some(file) = &mut self.tls_keys {
-            write_exported_keys(file, keys);
+        if let Some(keys) = &mut self.tls_keys {
+            keys.write_new(session);
         }
         if !live && session.take_name_drop() {
             diagnostic("the name tables are full; some learned names were not retained");
@@ -334,11 +351,13 @@ fn report_writer_failure(failure: WriteFailure) -> i32 {
     failure.status
 }
 
-/// Load the TLS key log and open the session-key export file.
+/// Read the `tls.keylog_file` key log.
 ///
-/// A file that cannot be opened is reported once and decryption continues
-/// without it, so a mistyped path never silently disables it.
-fn attach_tls_session(session: &mut DecodeSession, tls: &TlsOptions) -> Option<File> {
+/// A file that cannot be opened is reported once and decoding continues
+/// without it, so a mistyped path never silently disables decryption. A
+/// two-pass run reads it once and decodes both passes with it, so the read
+/// filter sees the same decrypted payloads the output does.
+pub(super) fn load_keylog(tls: &TlsOptions) -> Arc<KeyLog> {
     let mut keylog = KeyLog::new();
     if let Some(path) = tls.keylog_file.as_ref() {
         match File::open(path) {
@@ -358,21 +377,42 @@ fn attach_tls_session(session: &mut DecodeSession, tls: &TlsOptions) -> Option<F
             )),
         }
     }
-    session.set_keylog(keylog);
-    session.set_tls_key_export(tls.export_session_keys.is_some());
-    tls.export_session_keys
-        .as_deref()
-        .and_then(open_tls_key_file)
+    Arc::new(keylog)
+}
+
+/// The `--export-tls-session-keys` file.
+///
+/// It is fed by the pass that decodes every frame: the only pass of a
+/// one-pass run, or the recording pass of a two-pass run. The file then
+/// holds every session key the capture reveals, whichever frames the read
+/// filter selects.
+pub(super) struct SessionKeys(File);
+
+impl SessionKeys {
+    /// Open the file, truncating it, and have `session` collect the keys.
+    pub(super) fn attach(session: &mut DecodeSession, tls: &TlsOptions) -> Option<Self> {
+        let file = open_tls_key_file(tls.export_session_keys.as_deref()?)?;
+        session.set_tls_key_export(true);
+        Some(Self(file))
+    }
+
+    /// Write the keys `session` learned since the previous call.
+    pub(super) fn write_new(&mut self, session: &mut DecodeSession) {
+        write_exported_keys(&mut self.0, session.take_export_keys());
+    }
 }
 
 /// Create every export destination and attach the HTTP object sink.
 ///
 /// The destination is created after the capture opens and before the
-/// first frame, and a directory failure does not change the exit status.
-fn attach_object_export(session: &mut DecodeSession, exports: &[ExportObjects]) {
+/// first frame, even for a pass with no frame to decode, and a directory
+/// failure does not change the exit status.
+fn attach_object_export(mut session: Option<&mut DecodeSession>, exports: &[ExportObjects]) {
     for export in exports {
         let writer = export::ObjectWriter::setup(&export.directory);
-        if export.protocol == ExportProtocol::Http {
+        if export.protocol == ExportProtocol::Http
+            && let Some(session) = session.as_deref_mut()
+        {
             session.set_object_sink(Box::new(writer));
         }
     }

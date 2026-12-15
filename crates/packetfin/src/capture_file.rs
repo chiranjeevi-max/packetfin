@@ -4,12 +4,15 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek};
 use std::path::Path;
+use std::sync::Arc;
 
 use packetfin_core::{
-    AnnotationStore, CaptureEvent, CaptureReader, DecodeSession, PassMode, RenumberMap,
+    AnnotationStore, CaptureEvent, CaptureReader, DecodeSession, KeyLog, PassMode, RenumberMap,
 };
 
-use crate::capture_output::{CaptureOutput, PacketSink, finish_writer};
+use crate::capture_output::{
+    CaptureOutput, PacketSink, PassTls, SessionKeys, finish_writer, load_keylog,
+};
 use crate::session::WriterSession;
 use crate::{CaptureOptions, capture_exit_code, diagnostic};
 
@@ -87,11 +90,12 @@ fn drive_two_pass<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path,
         }
     };
 
+    let keylog = load_keylog(options.tls);
     let RecordedPass {
         accepted_frames,
         metadata,
         annotations,
-    } = match first_pass(options, reader, options.write.file.is_some()) {
+    } = match first_pass(options, reader, &keylog, options.write.file.is_some()) {
         Ok(recording) => recording,
         Err((status, metadata)) => {
             finish_incomplete_replay(&mut writer_session, &metadata);
@@ -126,6 +130,7 @@ fn drive_two_pass<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path,
         FilePass::Replay {
             accepted: &accepted_frames,
             annotations,
+            keylog,
         },
     )
 }
@@ -150,9 +155,13 @@ struct RecordedPass {
 }
 
 /// Record cross-frame annotations and the file numbers selected by the read filter.
+///
+/// The read filter sees the decrypted payloads the output pass will print,
+/// and this pass, which decodes every frame, exports the TLS session keys.
 fn first_pass(
     options: &CaptureOptions<'_>,
     mut reader: CaptureReader<Box<dyn Read>>,
+    keylog: &Arc<KeyLog>,
     buffer_metadata: bool,
 ) -> Result<RecordedPass, (i32, Vec<CaptureEvent>)> {
     let mut session = DecodeSession::with_budgets(
@@ -161,6 +170,8 @@ fn first_pass(
         options.write.annotation_budget,
         PassMode::First,
     );
+    session.set_keylog(Arc::clone(keylog));
+    let mut session_keys = SessionKeys::attach(&mut session, options.tls);
     let mut accepted_frames = Vec::new();
     let mut metadata = Vec::new();
     let mut noticed_truncation = false;
@@ -175,6 +186,9 @@ fn first_pass(
                     .unwrap_or(u64::MAX)
                     .saturating_add(1);
                 let packet = session.decode_at(&frame, file_number);
+                if let Some(keys) = &mut session_keys {
+                    keys.write_new(&mut session);
+                }
                 if session.take_annotation_truncated() && !noticed_truncation {
                     noticed_truncation = true;
                     diagnostic("annotation budget exhausted; later link fields are omitted");
@@ -230,6 +244,7 @@ enum FilePass<'a> {
     Replay {
         accepted: &'a [u64],
         annotations: AnnotationStore,
+        keylog: Arc<KeyLog>,
     },
 }
 
@@ -246,21 +261,27 @@ fn drive_frames<S: PacketSink>(
     sink: S,
     pass: FilePass<'_>,
 ) -> i32 {
-    let (session, mut replay) = match pass {
+    let (session, tls, mut replay) = match pass {
         FilePass::Single => (
             Some(DecodeSession::with_pass(
                 options.decode_options.clone(),
                 options.state_budget,
                 PassMode::One,
             )),
+            PassTls::Full,
             None,
         ),
-        // A metadata-only replay still writes the capture headers. It has
-        // no packets to decode or objects or keys to export.
-        FilePass::Replay { accepted: [], .. } => (None, None),
+        // A metadata-only replay still writes the capture headers and
+        // creates the export destinations. It has no packets to decode.
+        FilePass::Replay {
+            accepted: [],
+            keylog,
+            ..
+        } => (None, PassTls::Shared(keylog), None),
         FilePass::Replay {
             accepted,
             annotations,
+            keylog,
         } => (
             Some(DecodeSession::with_annotations(
                 options.decode_options.clone(),
@@ -268,13 +289,14 @@ fn drive_frames<S: PacketSink>(
                 annotations,
                 PassMode::Second,
             )),
+            PassTls::Shared(keylog),
             Some(ReplayFrames {
                 remaining: accepted,
                 renumber: RenumberMap::new(accepted.iter().copied()),
             }),
         ),
     };
-    let mut output = match CaptureOutput::start(options, session, writer_session, sink) {
+    let mut output = match CaptureOutput::start(options, session, tls, writer_session, sink) {
         Ok(output) => output,
         Err(status) => return status,
     };

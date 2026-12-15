@@ -11,7 +11,7 @@ use packetfin_core::{
 };
 
 use crate::capture_output::{
-    CaptureOutput, PacketSink, PassTls, SessionKeys, finish_writer, load_keylog,
+    CaptureOutput, ObjectExports, PacketSink, PassTls, SessionKeys, finish_writer, load_keylog,
 };
 use crate::session::WriterSession;
 use crate::{CaptureOptions, capture_exit_code, diagnostic};
@@ -90,6 +90,8 @@ fn drive_two_pass<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path,
         }
     };
 
+    // The recording pass may write session keys into an export directory.
+    let objects = ObjectExports::create(options.exports);
     let keylog = load_keylog(options.tls);
     let RecordedPass {
         selection,
@@ -127,6 +129,7 @@ fn drive_two_pass<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Path,
             selection: &selection,
             annotations,
             keylog,
+            objects,
         },
     )
 }
@@ -242,6 +245,7 @@ enum FilePass<'a> {
         selection: &'a RenumberMap,
         annotations: AnnotationStore,
         keylog: Arc<KeyLog>,
+        objects: ObjectExports,
     },
 }
 
@@ -253,7 +257,7 @@ fn drive_frames<S: PacketSink>(
     sink: S,
     pass: FilePass<'_>,
 ) -> i32 {
-    let (session, tls, selection) = match pass {
+    let (session, tls, objects, selection) = match pass {
         FilePass::Single => (
             Some(DecodeSession::with_pass(
                 options.decode_options.clone(),
@@ -261,17 +265,22 @@ fn drive_frames<S: PacketSink>(
                 PassMode::One,
             )),
             PassTls::Full,
+            ObjectExports::create(options.exports),
             None,
         ),
-        // A metadata-only replay still writes the capture headers and
-        // creates the export destinations. It has no packets to decode.
+        // A metadata-only replay still writes the capture headers. It has no
+        // packets to decode.
         FilePass::Replay {
-            selection, keylog, ..
-        } if selection.is_empty() => (None, PassTls::Shared(keylog), None),
+            selection,
+            keylog,
+            objects,
+            ..
+        } if selection.is_empty() => (None, PassTls::Shared(keylog), objects, None),
         FilePass::Replay {
             selection,
             annotations,
             keylog,
+            objects,
         } => (
             Some(DecodeSession::with_annotations(
                 options.decode_options.clone(),
@@ -280,13 +289,15 @@ fn drive_frames<S: PacketSink>(
                 PassMode::Second,
             )),
             PassTls::Shared(keylog),
+            objects,
             Some(selection),
         ),
     };
-    let mut output = match CaptureOutput::start(options, session, tls, writer_session, sink) {
-        Ok(output) => output,
-        Err(status) => return status,
-    };
+    let mut output =
+        match CaptureOutput::start(options, session, tls, objects, writer_session, sink) {
+            Ok(output) => output,
+            Err(status) => return status,
+        };
 
     // The output pass counts every dissected frame for -c.
     // The selected count for -a packets also requires a display-filter match.

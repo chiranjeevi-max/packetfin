@@ -1458,8 +1458,40 @@ fn two_pass_exports_every_session_key_and_only_selected_objects() {
         );
         assert!(output.status.success(), "{name}: {:?}", output.status);
         assert_eq!(fs::read_to_string(&keys).expect("keys"), expected, "{name}");
-        let count = fs::read_dir(&exported).map_or(0, Iterator::count);
+        let count = fs::read_dir(&exported)
+            .expect("the export directory is created for every selection")
+            .count();
         assert_eq!(count, objects, "{name}");
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn two_pass_writes_session_keys_inside_a_new_export_directory() {
+    // The recording pass writes the keys, so the export directories must
+    // exist before it starts, whatever the read filter selects.
+    let directory = temp_path("two-pass-keys-in-export");
+    for (name, filter) in [("http", "http"), ("none", "frame.number == 0")] {
+        let exported = directory.join(name);
+        let keys = exported.join("keys.log");
+        let output = run(
+            &tls12_args(&[
+                "-2",
+                "-R",
+                filter,
+                "-q",
+                "--export-objects",
+                &format!("http,{}", exported.display()),
+                "--export-tls-session-keys",
+                keys.to_string_lossy().as_ref(),
+            ]),
+            &[],
+            None,
+        );
+        assert!(output.status.success(), "{name}: {:?}", output.status);
+        assert!(output.stderr.is_empty(), "{name}: {:?}", output.stderr);
+        let keys = fs::read_to_string(&keys).expect("session keys");
+        assert!(keys.starts_with("CLIENT_RANDOM "), "{name}: {keys}");
     }
     let _ = fs::remove_dir_all(&directory);
 }

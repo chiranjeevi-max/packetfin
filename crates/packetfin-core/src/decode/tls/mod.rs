@@ -184,7 +184,9 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
 
     let mut offset = 0_usize;
     let conversation = conversation_and_direction.map(|(key, _)| key);
+    // Only the recording pass labels frames for the output pass.
     if !context.quoted
+        && context.pass == crate::state::PassMode::First
         && let Some(key) = conversation
     {
         context.state.note_tls_frame(key, context.frame.file_number);

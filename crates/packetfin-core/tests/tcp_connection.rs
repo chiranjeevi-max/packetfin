@@ -418,3 +418,15 @@ fn a_new_connection_starts_its_own_tls_stream_and_version() {
         );
     }
 }
+
+#[test]
+fn a_one_pass_restart_writes_no_two_pass_labels() {
+    // TLS version labels go from a recording pass to the output pass. A
+    // one-pass run has no output pass to feed, so retiring a connection
+    // must not grow the annotation store.
+    let mut session = DecodeSession::new(DecodeOptions::default());
+    for frame in &tls_then_syn() {
+        let _ = session.decode(frame);
+    }
+    assert!(session.into_annotations().is_empty());
+}

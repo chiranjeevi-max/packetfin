@@ -80,10 +80,11 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
         options: &'a CaptureOptions<'a>,
         mut session: Option<DecodeSession>,
         tls: PassTls,
+        objects: ObjectExports,
         capture: Option<WriterSession>,
         sink: S,
     ) -> Result<Self, i32> {
-        attach_object_export(session.as_mut(), options.exports);
+        objects.attach(session.as_mut());
         let tls_keys = session.as_mut().and_then(|session| match tls {
             PassTls::Full => {
                 session.set_keylog(load_keylog(options.tls));
@@ -402,18 +403,39 @@ impl SessionKeys {
     }
 }
 
-/// Create every export destination and attach the HTTP object sink.
+/// The `--export-objects` destinations of one run.
 ///
-/// The destination is created after the capture opens and before the
-/// first frame, even for a pass with no frame to decode, and a directory
-/// failure does not change the exit status.
-fn attach_object_export(mut session: Option<&mut DecodeSession>, exports: &[ExportObjects]) {
-    for export in exports {
-        let writer = export::ObjectWriter::setup(&export.directory);
-        if export.protocol == ExportProtocol::Http
-            && let Some(session) = session.as_deref_mut()
-        {
-            session.set_object_sink(Box::new(writer));
+/// Every directory is created once, after the capture opens and before the
+/// first frame is read, so a session key file placed inside one can be
+/// opened by either pass. A directory failure is reported and does not
+/// change the exit status.
+pub(super) struct ObjectExports(Vec<(ExportProtocol, export::ObjectWriter)>);
+
+impl ObjectExports {
+    /// Create every export destination.
+    pub(super) fn create(exports: &[ExportObjects]) -> Self {
+        Self(
+            exports
+                .iter()
+                .map(|export| {
+                    (
+                        export.protocol,
+                        export::ObjectWriter::setup(&export.directory),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Give the HTTP writer to the session that prints frames. A pass with
+    /// no frame to decode keeps only the directories.
+    fn attach(self, mut session: Option<&mut DecodeSession>) {
+        for (protocol, writer) in self.0 {
+            if protocol == ExportProtocol::Http
+                && let Some(session) = session.as_deref_mut()
+            {
+                session.set_object_sink(Box::new(writer));
+            }
         }
     }
 }

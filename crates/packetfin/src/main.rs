@@ -36,7 +36,7 @@ use packetfin_core::{
     PassMode, ProtocolSelection,
 };
 
-use capture_output::{CaptureOutput, PacketSink, PassTls};
+use capture_output::{CaptureOutput, ObjectExports, PacketSink, PassTls};
 use cli::{
     Action, EkOptions, ExportObjects, FieldsOptions, Input, JsonOptions, ListModes, LiveOptions,
     PdmlOptions, PsOptions, PsmlOptions, Report, SummaryOptions, TlsOptions, WriteOptions,
@@ -195,11 +195,17 @@ fn drive_live<S: PacketSink>(
         options.state_budget,
         PassMode::One,
     );
-    let mut output =
-        match CaptureOutput::start(options, Some(session), PassTls::Full, writer_session, sink) {
-            Ok(output) => output,
-            Err(status) => return status,
-        };
+    let mut output = match CaptureOutput::start(
+        options,
+        Some(session),
+        PassTls::Full,
+        ObjectExports::create(options.exports),
+        writer_session,
+        sink,
+    ) {
+        Ok(output) => output,
+        Err(status) => return status,
+    };
 
     let mut captured = 0_u64;
     let mut selected = 0_u64;

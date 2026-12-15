@@ -247,6 +247,26 @@ fn a_display_filter_does_not_restrict_export() {
 }
 
 #[test]
+fn a_two_pass_read_filter_exports_only_selected_frames() {
+    // Rejected frames still feed reassembly and request matching, but only
+    // a message in a selected frame is exported. Of the capture's 26 objects,
+    // two are request bodies.
+    let capture = fixture_path("http-objects.pcap");
+    for (filter, expected) in [("http.request", 2), ("http.response", 24)] {
+        let directory = scratch("two-pass-selection");
+        let directory_text = directory.to_string_lossy().into_owned();
+        let run = run_export(&capture, &directory_text, &["-2", "-R", filter]);
+        assert_eq!(run.status.code(), Some(0), "{filter}");
+        let names = exported_names(&directory);
+        assert_eq!(names.len(), expected, "{filter}: {names:?}");
+        if filter == "http.request" {
+            assert_eq!(names, ["malformed", "post-target"]);
+        }
+        cleanup(&directory);
+    }
+}
+
+#[test]
 fn every_output_mode_exports_the_same_objects() {
     let capture = fixture_path("http-objects.pcap");
     let modes: [&[&str]; 4] = [

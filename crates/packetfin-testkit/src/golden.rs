@@ -271,9 +271,6 @@ const FIELD_CASES: &[&str] = &[
     "bgp-split-fields",
     "link-fields-two-pass",
     "link-fields-two-pass-r",
-    "link-fields-r",
-    "link-fields-r-responses",
-    "link-fields-r-requests",
     "link-fields-two-pass-json",
     "link-fields-two-pass-r-requests",
     "link-fields-two-pass-c2",
@@ -664,11 +661,17 @@ fn replace_attribute(line: &str, name: &str, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FIELD_CASES, Suite, owner};
+    use super::{FIELD_CASES, Fixture, Suite, fixtures, owner};
 
     #[test]
-    fn every_listed_field_case_reaches_the_fields_suite_once() {
+    fn every_listed_field_case_is_registered_and_reaches_the_fields_suite_once() {
+        let registered: Vec<_> = fixtures::all()
+            .iter()
+            .flat_map(Fixture::cases)
+            .map(|case| case.id)
+            .collect();
         for (index, case) in FIELD_CASES.iter().enumerate() {
+            assert!(registered.contains(case), "{case} is not a registered case");
             assert_eq!(owner(case), Some(Suite::Fields), "{case}");
             assert!(
                 !FIELD_CASES.get(..index).unwrap_or_default().contains(case),

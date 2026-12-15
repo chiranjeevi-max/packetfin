@@ -12,7 +12,8 @@ pub(crate) struct FrameTimes {
     pub(crate) at: Timestamp,
     /// The first timestamped frame in the file.
     pub(crate) first: Timestamp,
-    /// The previous decoded frame, absent after a frame without a timestamp.
+    /// The previous decoded frame, absent after a frame without a timestamp
+    /// and for the first frame after a restart.
     pub(crate) previous_captured: Option<Timestamp>,
     /// The previous displayed frame; set only for a displayed frame.
     pub(crate) previous_displayed: Option<Timestamp>,

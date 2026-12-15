@@ -23101,7 +23101,6 @@ pub(crate) fn tcp_port_decoder(source: u16, destination: u16) -> Option<Protocol
 }
 
 /// Every registered protocol, in report order.
-/// Every registered protocol, in report order.
 pub fn protocols() -> &'static [&'static ProtocolDef] {
     PROTOCOLS
 }

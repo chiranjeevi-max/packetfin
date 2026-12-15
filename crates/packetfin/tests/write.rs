@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use packetfin_core::{CaptureEvent, CaptureReader};
-use packetfin_testkit::fixtures::{self, GoldenCase};
-use packetfin_testkit::golden;
+use packetfin_testkit::fixtures::GoldenCase;
+use packetfin_testkit::golden::{self, Suite};
 use packetfin_testkit::{ByteOrder, Timestamp, TimestampResolution, pcap, pcapng};
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
@@ -93,87 +93,78 @@ fn run_case(case: &GoldenCase) -> Run {
     invoke(&arguments)
 }
 
-fn write_fixtures() -> Vec<&'static fixtures::Fixture> {
-    fixtures::all()
-        .iter()
-        .filter(|fixture| fixture.name.starts_with("rewrite-"))
-        .collect()
-}
-
 #[test]
 fn write_goldens_match_stored_runs() -> Result<(), String> {
     let mut failures = Vec::new();
     let mut cases = 0;
-    for fixture in write_fixtures() {
-        for case in fixture.cases() {
-            let directory = scratch(&format!("{}-{}", fixture.name, case.id));
-            let output = directory.join("output.capture");
-            let scratch_output = directory.join("scratch.capture");
-            let resolved = fixture
-                .cases_with_paths(&output, &scratch_output)
-                .into_iter()
-                .find(|resolved| resolved.id == case.id)
-                .ok_or_else(|| format!("{}: lost case {}", fixture.name, case.id))?;
-            fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-            let run = run_case(&resolved);
-            cases += 1;
-            let status = run.status.code().unwrap_or(-1);
-            let normalized = golden::normalize_volatile(case.id, &run.stdout);
-            if let Err(error) =
-                golden::compare_golden_stdout_status(fixture.name, case.id, &normalized, status)
-            {
-                failures.push(format!(
-                    "{error}; stderr: {}",
-                    String::from_utf8_lossy(&run.stderr)
-                ));
-            }
-            if let Some(expected) = &resolved.capture {
-                let produced = directory.join(
-                    expected
-                        .file_name()
-                        .ok_or_else(|| "capture path has no file name".to_string())?,
-                );
-                let expected_bytes = match fs::read(
-                    golden::golden_dir()
-                        .join(fixture.name)
-                        .join(format!("{}.file", case.id)),
-                ) {
-                    Ok(bytes) if case.id == "write-truncated" => {
-                        [bytes, SOURCE_INTERFACE.to_vec()].concat()
-                    }
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        failures.push(format!(
-                            "golden {}/{}: cannot read capture golden: {error}",
-                            fixture.name, case.id
-                        ));
-                        let _ = fs::remove_dir_all(&directory);
-                        continue;
-                    }
-                };
-                match fs::read(&produced) {
-                    Ok(bytes) => {
-                        let normalized = golden::normalize_capture(&bytes);
-                        if normalized != expected_bytes {
-                            failures.push(format!(
-                                "golden {}/{}: capture differs (stored {} bytes, observed {} bytes)",
-                                fixture.name,
-                                case.id,
-                                expected_bytes.len(),
-                                normalized.len()
-                            ));
-                        }
-                    }
-                    Err(error) => failures.push(format!(
-                        "golden {}/{}: cannot read produced capture {}: {error}",
-                        fixture.name,
-                        case.id,
-                        produced.display()
-                    )),
-                }
-            }
-            let _ = fs::remove_dir_all(&directory);
+    for (fixture, case) in golden::owned_cases(Suite::Write) {
+        let directory = scratch(&format!("{}-{}", fixture.name, case.id));
+        let output = directory.join("output.capture");
+        let scratch_output = directory.join("scratch.capture");
+        let resolved = fixture
+            .cases_with_paths(&output, &scratch_output)
+            .into_iter()
+            .find(|resolved| resolved.id == case.id)
+            .ok_or_else(|| format!("{}: lost case {}", fixture.name, case.id))?;
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let run = run_case(&resolved);
+        cases += 1;
+        let status = run.status.code().unwrap_or(-1);
+        let normalized = golden::normalize_volatile(case.id, &run.stdout);
+        if let Err(error) =
+            golden::compare_golden_stdout_status(fixture.name, case.id, &normalized, status)
+        {
+            failures.push(format!(
+                "{error}; stderr: {}",
+                String::from_utf8_lossy(&run.stderr)
+            ));
         }
+        if let Some(expected) = &resolved.capture {
+            let produced = directory.join(
+                expected
+                    .file_name()
+                    .ok_or_else(|| "capture path has no file name".to_string())?,
+            );
+            let expected_bytes = match fs::read(
+                golden::golden_dir()
+                    .join(fixture.name)
+                    .join(format!("{}.file", case.id)),
+            ) {
+                Ok(bytes) if case.id == "write-truncated" => {
+                    [bytes, SOURCE_INTERFACE.to_vec()].concat()
+                }
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    failures.push(format!(
+                        "golden {}/{}: cannot read capture golden: {error}",
+                        fixture.name, case.id
+                    ));
+                    let _ = fs::remove_dir_all(&directory);
+                    continue;
+                }
+            };
+            match fs::read(&produced) {
+                Ok(bytes) => {
+                    let normalized = golden::normalize_capture(&bytes);
+                    if normalized != expected_bytes {
+                        failures.push(format!(
+                            "golden {}/{}: capture differs (stored {} bytes, observed {} bytes)",
+                            fixture.name,
+                            case.id,
+                            expected_bytes.len(),
+                            normalized.len()
+                        ));
+                    }
+                }
+                Err(error) => failures.push(format!(
+                    "golden {}/{}: cannot read produced capture {}: {error}",
+                    fixture.name,
+                    case.id,
+                    produced.display()
+                )),
+            }
+        }
+        let _ = fs::remove_dir_all(&directory);
     }
     assert!(cases > 40, "only {cases} write cases ran");
     if failures.is_empty() {

@@ -11,8 +11,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use packetfin_testkit::fixtures::{self, Fixture};
-use packetfin_testkit::golden;
+use packetfin_testkit::fixtures::{self, Fixture, GoldenCase};
+use packetfin_testkit::golden::{self, Suite};
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
 
@@ -88,53 +88,42 @@ fn stderr_text(run: &Run) -> String {
 #[test]
 fn golden_xml_cases_match() {
     let mut compared = 0_usize;
-    for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            if (!case.id.starts_with("pdml") && !case.id.starts_with("psml"))
-                || case.id.starts_with("pdml-mask-")
-                || case.id == "pdml-escape"
-                || case.id == "pdml-placement"
-                || case.id == "pdml-j-udp"
-                || case.id == "pdml-expand-udp"
-            {
-                continue;
+    for (fixture, case) in golden::owned_cases(Suite::Xml) {
+        let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
+        let run = run(&args);
+        let expected = match golden::load(fixture.name, case.id) {
+            Ok(expected) => expected,
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(1);
             }
-            let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
-            let run = run(&args);
-            let expected = match golden::load(fixture.name, case.id) {
-                Ok(expected) => expected,
-                Err(message) => {
-                    eprintln!("{message}");
-                    std::process::exit(1);
-                }
-            };
-            let observed = golden::normalize_volatile(case.id, &run.stdout);
-            let stored = golden::normalize_volatile(case.id, &expected.stdout);
-            assert_eq!(
-                status_code(run.status),
-                Some(expected.status),
-                "{}/{}: status; stderr: {}",
-                fixture.name,
-                case.id,
-                stderr_text(&run)
-            );
-            assert_eq!(
-                observed,
-                stored,
-                "{}/{}: stdout differs; stderr: {}",
-                fixture.name,
-                case.id,
-                stderr_text(&run)
-            );
-            compared += 1;
-        }
+        };
+        let observed = golden::normalize_volatile(case.id, &run.stdout);
+        let stored = golden::normalize_volatile(case.id, &expected.stdout);
+        assert_eq!(
+            status_code(run.status),
+            Some(expected.status),
+            "{}/{}: status; stderr: {}",
+            fixture.name,
+            case.id,
+            stderr_text(&run)
+        );
+        assert_eq!(
+            observed,
+            stored,
+            "{}/{}: stdout differs; stderr: {}",
+            fixture.name,
+            case.id,
+            stderr_text(&run)
+        );
+        compared += 1;
     }
     assert!(compared > 0, "no PDML/PSML golden cases were compared");
 }
 
 #[test]
-fn pdml_mask_families_match_golden_lines() {
-    for (fixture_name, case_id, names) in [
+fn pdml_mask_families_match_golden_lines() -> Result<(), String> {
+    let masks = [
         (
             "ipv6-basic",
             "pdml-mask-ipv6",
@@ -205,35 +194,54 @@ fn pdml_mask_families_match_golden_lines() {
             "pdml-mask-flags",
             vec!["dns.flags", "dns.flags.conflict", "dns.flags.recdesired"],
         ),
+        (
+            "dns-malformed",
+            "pdml-mask-flags",
+            vec![
+                "dns.flags",
+                "dns.flags.response",
+                "dns.flags.opcode",
+                "dns.flags.truncated",
+                "dns.flags.recdesired",
+                "dns.flags.z",
+                "dns.flags.checkdisable",
+            ],
+        ),
         ("tcp-handshake", "pdml-mask-tcpflags", vec!["tcp.flags"]),
-    ] {
-        let (observed, stored) = golden_case(fixture_name, case_id);
+    ];
+    let mut compared = 0_usize;
+    for (fixture, case) in golden::owned_cases(Suite::PdmlMask) {
+        let names = masks
+            .iter()
+            .find(|(name, id, _)| *name == fixture.name && *id == case.id)
+            .map(|(_, _, names)| names)
+            .ok_or_else(|| format!("no mask fields listed for {}/{}", fixture.name, case.id))?;
+        let (observed, stored) = golden_case(fixture, &case);
         assert_eq!(
-            named_lines(&observed, &names),
-            named_lines(&stored, &names),
-            "{case_id}: named lines differ"
+            named_lines(&observed, names),
+            named_lines(&stored, names),
+            "{}/{}: named lines differ",
+            fixture.name,
+            case.id
         );
+        compared += 1;
     }
+    assert_eq!(compared, masks.len(), "a mask entry names no owned case");
+    Ok(())
 }
 
-fn golden_case(fixture_name: &str, case_id: &str) -> (String, String) {
-    let fixture = fixture(fixture_name);
-    let args: Vec<OsString> = fixture
-        .cases()
-        .iter()
-        .find(|case| case.id == case_id)
-        .map(|case| case.args.iter().map(OsString::from).collect())
-        .unwrap_or_default();
-    assert!(!args.is_empty(), "missing {case_id} case");
+/// Run one owned case and return its stdout with the stored stdout.
+fn golden_case(fixture: &Fixture, case: &GoldenCase) -> (String, String) {
+    let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
     let run = run(&args);
-    let expected = match golden::load(fixture_name, case_id) {
+    let expected = match golden::load(fixture.name, case.id) {
         Ok(expected) => expected,
         Err(message) => {
             eprintln!("{message}");
             std::process::exit(1);
         }
     };
-    assert_eq!(status_code(run.status), Some(0), "{case_id}");
+    assert_eq!(status_code(run.status), Some(0), "{}", case.id);
     (
         String::from_utf8_lossy(&run.stdout).into_owned(),
         String::from_utf8_lossy(&expected.stdout).into_owned(),
@@ -257,29 +265,43 @@ fn named_lines(text: &str, names: &[&str]) -> Vec<String> {
 
 #[test]
 fn pdml_escape_golden_matches_full_string_lines() {
-    let (observed, stored) = golden_case("xml-escape", "pdml-escape");
     let names = ["dns.qry.name", "dns.txt"];
-    assert_eq!(
-        named_lines(&observed, &names),
-        named_lines(&stored, &names),
-        "PDML string lines differ"
-    );
+    let mut compared = 0_usize;
+    for (fixture, case) in golden::owned_cases(Suite::PdmlEscape) {
+        let (observed, stored) = golden_case(fixture, &case);
+        assert_eq!(
+            named_lines(&observed, &names),
+            named_lines(&stored, &names),
+            "{}/{}: PDML string lines differ",
+            fixture.name,
+            case.id
+        );
+        compared += 1;
+    }
+    assert!(compared > 0, "no PDML escape case was compared");
 }
 
 #[test]
 fn pdml_extension_transport_is_a_top_level_sibling() {
-    for case_id in ["pdml-placement", "pdml-j-udp", "pdml-expand-udp"] {
-        let (observed, stored) = golden_case("ipv6-ext-udp", case_id);
+    let mut compared = 0_usize;
+    for (fixture, case) in golden::owned_cases(Suite::PdmlPlacement) {
+        let (observed, stored) = golden_case(fixture, &case);
         assert_eq!(
             protocol_structure(&observed),
             protocol_structure(&stored),
-            "{case_id}: protocol nesting differs"
+            "{}/{}: protocol nesting differs",
+            fixture.name,
+            case.id
         );
         assert!(
             observed.contains("  </proto>\n  <proto name=\"udp\""),
-            "{case_id}: udp is not a top-level sibling"
+            "{}/{}: udp is not a top-level sibling",
+            fixture.name,
+            case.id
         );
+        compared += 1;
     }
+    assert_eq!(compared, 3, "PDML placement cases");
 }
 
 fn protocol_structure(text: &str) -> Vec<String> {
@@ -295,39 +317,6 @@ fn protocol_structure(text: &str) -> Vec<String> {
         }
     }
     records
-}
-
-#[test]
-fn no_orphan_xml_golden_files() {
-    for fixture in fixtures::all() {
-        let expected: Vec<&str> = fixture
-            .cases()
-            .iter()
-            .filter(|case| case.id.starts_with("pdml") || case.id.starts_with("psml"))
-            .map(|case| case.id)
-            .collect();
-        let directory = golden::golden_dir().join(fixture.name);
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if !name.starts_with("pdml") && !name.starts_with("psml") {
-                continue;
-            }
-            let stem = name.split('.').next().unwrap_or(name);
-            assert!(
-                expected.contains(&stem),
-                "golden {}/{} has no registry case",
-                fixture.name,
-                name
-            );
-        }
-    }
 }
 
 /// A small tag-stack checker for the XML subset both formats use.

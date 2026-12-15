@@ -3,9 +3,10 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use packetfin_testkit::fixtures::{self, Fixture, GoldenCase};
-use packetfin_testkit::golden;
+use packetfin_testkit::{export, golden};
 
 #[test]
 fn fixture_registry_has_unique_names() {
@@ -45,8 +46,9 @@ fn committed_fixtures_match_generated_bytes() -> Result<(), String> {
 fn every_case_has_stored_golden_files() -> Result<(), String> {
     let directory = golden::golden_dir();
     for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            for extension in ["stdout", "stderr", "status"] {
+        for case in fixture.cases_with_paths(Path::new("output"), Path::new("scratch")) {
+            let capture = case.capture.as_ref().map(|_| "file");
+            for extension in ["stdout", "stderr", "status"].into_iter().chain(capture) {
                 let path = directory
                     .join(fixture.name)
                     .join(format!("{}.{extension}", case.id));
@@ -60,6 +62,79 @@ fn every_case_has_stored_golden_files() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn every_case_has_one_owning_suite() {
+    for fixture in fixtures::all() {
+        for case in fixture.cases() {
+            assert!(
+                golden::owner(case.id).is_some(),
+                "golden case {}/{} has no owning suite; add it to golden::owner",
+                fixture.name,
+                case.id
+            );
+        }
+    }
+}
+
+/// Every stored file must be the output of a registered case: a stale file
+/// would otherwise look covered while no test reads it.
+#[test]
+fn every_stored_golden_file_belongs_to_a_case() -> Result<(), String> {
+    let mut expected = HashSet::new();
+    for fixture in fixtures::all() {
+        for case in fixture.cases_with_paths(Path::new("output"), Path::new("scratch")) {
+            for extension in ["stdout", "stderr", "status"] {
+                expected.insert(format!("{}/{}.{extension}", fixture.name, case.id));
+            }
+            if case.capture.is_some() {
+                expected.insert(format!("{}/{}.file", fixture.name, case.id));
+            }
+        }
+    }
+    for case in export::CASES {
+        expected.insert(format!("{}/export-{}.manifest", case.fixture, case.id));
+    }
+    let mut stray = Vec::new();
+    for directory in read_dir(&golden::golden_dir())? {
+        let Some(fixture) = directory.file_name().and_then(|name| name.to_str()) else {
+            stray.push(directory.display().to_string());
+            continue;
+        };
+        if !directory.is_dir() {
+            stray.push(fixture.to_string());
+            continue;
+        }
+        for file in read_dir(&directory)? {
+            let name = file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if !expected.contains(&format!("{fixture}/{name}")) {
+                stray.push(format!("{fixture}/{name}"));
+            }
+        }
+    }
+    stray.sort();
+    if stray.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "stored golden files with no registered case: {}",
+            stray.join(", ")
+        ))
+    }
+}
+
+fn read_dir(directory: &Path) -> Result<Vec<PathBuf>, String> {
+    fs::read_dir(directory)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect()
+        })
+        .map_err(|error| format!("cannot list {}: {error}", directory.display()))
 }
 
 #[test]

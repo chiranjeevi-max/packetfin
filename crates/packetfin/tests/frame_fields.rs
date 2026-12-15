@@ -1,8 +1,7 @@
 //! End-to-end tests for `-T fields` frame and link-layer output.
 //!
-//! Every `frame-fields`, `interface-fields`, `eth-fields` and `link-fields`
-//! golden case runs the built binary and compares stdout and the exit status.
-//! Summary cases are skipped until protocol summaries exist.
+//! Every golden case the fields suite owns runs the built binary and compares
+//! stdout and the exit status.
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -12,183 +11,9 @@ use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
 use packetfin_testkit::fixtures::{self, Fixture};
-use packetfin_testkit::golden;
+use packetfin_testkit::golden::{self, Suite};
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
-
-/// Golden case ids that this test runs. Summary cases are skipped until
-/// protocol summaries exist.
-const FIELD_CASE_IDS: &[&str] = &[
-    "frame-fields",
-    "lldp-8023-fields",
-    "interface-fields",
-    "eth-fields",
-    "link-fields",
-    "arp-fields",
-    "ip-fields",
-    "ip-option-fields",
-    "ip-checksum-fields",
-    "tso-fields",
-    "tso-checksum",
-    "tso-truncated-fields",
-    "tso-truncated-checksum",
-    "ipv6-fields",
-    "fragment-fields",
-    "ipv6-fragment-fields",
-    "fragment-fields-defragment-off",
-    "ipv6-fragment-fields-defragment-off",
-    "udp-fields",
-    "udp-time-fields",
-    "udp-checksum-fields",
-    "dns-fields",
-    "dns-link-fields",
-    "dns-link-fields-two-pass",
-    "dns-link-fields-r-queries",
-    "dns-link-fields-r-responses",
-    "dns-link-fields-r-c2",
-    "dns-link-fields-c1",
-    "dns-link-fields-c2",
-    "dns-link-fields-c3",
-    "dns-link-fields-m1",
-    "dns-link-fields-m2",
-    "dns-link-fields-m3",
-    "dns-link-r-literal",
-    "dns-link-r-literal-rejected",
-    "dns-link-r-retrans-literal",
-    "dns-link-missing-two-pass",
-    "dns-link-truncated-one-pass",
-    "dns-link-truncated-two-pass",
-    "dns-tcp-fields",
-    "http-fields",
-    "tls-fields",
-    "bgp-fields",
-    "tls-edge-fields",
-    "http-edge-fields",
-    "bgp-overlong-fields",
-    "http2-fields",
-    "http2-links",
-    "filter-http2",
-    "filter-method",
-    "decode-as",
-    "decode-as-summary",
-    "syslog-fields",
-    "sflow-fields",
-    "cflow-fields",
-    "cflow-fields-before-refresh",
-    "cflow-fields-before-withdrawal-data",
-    "snmp-fields",
-    "dhcp-fields",
-    "dhcpv6-fields",
-    "ntp-fields",
-    "tcp-fields",
-    "tcp-option-fields",
-    "tcp-checksum-fields",
-    "sack-relative",
-    "stream-fields",
-    "analysis-fields",
-    "analysis-absolute",
-    "analysis-disabled",
-    "analysis-no-tracking",
-    "analysis-no-timestamps",
-    "desegment-disabled",
-    "window-fields",
-    "window-default-scaling",
-    "syn-option-absent",
-    "relative-false",
-    "reassembly-fields",
-    "split-fields",
-    "fin-fields",
-    "dns-split-fields",
-    "http-split-fields",
-    "tls-split-fields",
-    "bgp-split-fields",
-    "link-fields",
-    "link-fields-two-pass",
-    "link-fields-two-pass-r",
-    "link-fields-r",
-    "link-fields-r-responses",
-    "link-fields-r-requests",
-    "link-fields-two-pass-json",
-    "pdml-link-fields-two-pass",
-    "link-fields-two-pass-r-requests",
-    "link-fields-two-pass-c2",
-    "json-link-fields-two-pass",
-    "icmp-fields",
-    "icmp-quoted-fields",
-    "icmpv6-fields",
-    "icmpv6-nd-fields",
-    "icmpv6-quoted-fields",
-    "icmpv6-options-fields",
-    "lldp-fields",
-    "stp-fields",
-    "lacp-fields",
-    "marker-fields",
-    "slow-fields",
-    "llc-fields",
-    "gre-fields",
-    "erspan-fields",
-    "vxlan-fields",
-    "geneve-fields",
-    "mpls-fields",
-    "ip-tunnel-fields",
-    "ospf-fields",
-    "ospf3-fields",
-    "vrrp-fields",
-    "bfd-fields",
-    "header-bom",
-    "field-defaults",
-    "field-escape-off",
-    "field-quote-double",
-    "field-quote-single",
-    "field-separator-comma",
-    "field-separator-space",
-    "field-aggregator-space",
-    "field-occurrence-first",
-    "field-occurrence-last",
-    "field-header",
-    "field-bom",
-    "field-header-bom",
-    "field-escape-off-quote-double",
-    "field-escape-off-quote-single",
-    "field-aggregator-tab",
-    "field-backslash-aggregator",
-    "field-backslash-separator",
-    "field-duplicates",
-    "field-count-one",
-    "field-count-two",
-    "field-count-over",
-    "field-flush",
-    "field-quiet",
-    "field-only-errors",
-    "field-quiet-flush",
-    "field-invalid-option",
-    "field-invalid-value",
-    "field-invalid-separator",
-    "field-count-zero",
-    "field-count-negative",
-    "field-count-text",
-    "eth-names-fields",
-    "eth-names-fields-n",
-    "udp-names-ports-fields",
-    "ip-names-nrb-fields",
-    "ip-names-hosts-fields",
-    "ip-names-dns-fields",
-    "ip-names-sni-fields",
-    "decode-as-tcp-dns-fields",
-    "decode-as-range-fields",
-    "decode-as-length-fields",
-    "decode-as-data-fields",
-    "decode-as-last-wins-fields",
-    "decode-as-reject-fields",
-    "decode-as-heuristic-off-fields",
-    "decode-as-heuristic-on-fields",
-    "cflow-prefs-fields",
-    "cflow-default-fields",
-    "ipv6-ext-forced-data-fields",
-    "ipv6-ext-forced-hopopts-fields",
-    "decode-as-overlap-fields",
-    "http-body",
-];
 
 struct Run {
     status: ExitStatus,
@@ -312,86 +137,55 @@ fn assert_exit_one(args: &[OsString]) {
 #[test]
 fn golden_frame_field_cases_match() {
     let mut compared = 0_usize;
-    for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            if case.id.starts_with("summary")
-                || case.id.starts_with("filter")
-                || case.id.starts_with("detail")
-                || case.id.starts_with("hexdump")
-                || case.id.starts_with("print-")
-                || case.id.starts_with("sep-")
-                || case.id.starts_with("json")
-                || case.id.starts_with("pdml")
-                || case.id.starts_with("psml")
-                || case.id.starts_with("ek")
-                || case.id == "ps"
-                || case.id.starts_with("ps-")
-                || case.id.starts_with("tabs")
-                || case.id.starts_with("stats")
-                || case.id.starts_with("follow")
-                || case.id.starts_with("dns-tree")
-                || case.id.starts_with("http-tree")
-                || case.id == "tls-streams"
-                || case.id.starts_with("write")
-            {
-                continue;
-            }
-            assert!(
-                FIELD_CASE_IDS.contains(&case.id),
-                "unexpected golden case {} for {}",
-                case.id,
-                fixture.name
-            );
+    for (fixture, case) in golden::owned_cases(Suite::Fields) {
+        let relative = fixture.relative_path();
+        let absolute = fixture_path(fixture);
+        let args: Vec<OsString> = case
+            .args
+            .iter()
+            .map(|argument| {
+                if argument == &relative {
+                    absolute.as_os_str().to_owned()
+                } else if !std::path::Path::new(argument).is_absolute()
+                    && let Some(rest) = argument.strip_prefix("tests/fixtures/")
+                {
+                    packetfin_testkit::golden::fixtures_dir()
+                        .join(rest)
+                        .into_os_string()
+                } else if !std::path::Path::new(argument).is_absolute()
+                    && let Some((prefix, rest)) = argument.split_once("tests/fixtures/")
+                {
+                    let mut resolved = OsString::from(prefix);
+                    resolved.push(packetfin_testkit::golden::fixtures_dir().join(rest));
+                    resolved
+                } else {
+                    OsString::from(argument)
+                }
+            })
+            .collect();
 
-            let relative = fixture.relative_path();
-            let absolute = fixture_path(fixture);
-            let args: Vec<OsString> = case
-                .args
-                .iter()
-                .map(|argument| {
-                    if argument == &relative {
-                        absolute.as_os_str().to_owned()
-                    } else if !std::path::Path::new(argument).is_absolute()
-                        && let Some(rest) = argument.strip_prefix("tests/fixtures/")
-                    {
-                        packetfin_testkit::golden::fixtures_dir()
-                            .join(rest)
-                            .into_os_string()
-                    } else if !std::path::Path::new(argument).is_absolute()
-                        && let Some((prefix, rest)) = argument.split_once("tests/fixtures/")
-                    {
-                        let mut resolved = OsString::from(prefix);
-                        resolved.push(packetfin_testkit::golden::fixtures_dir().join(rest));
-                        resolved
-                    } else {
-                        OsString::from(argument)
-                    }
-                })
-                .collect();
-
-            let run = run(&args);
-            let comparison = golden::compare_golden_stdout_status(
-                fixture.name,
-                case.id,
-                &run.stdout,
-                status_code(run.status).unwrap_or(-1),
+        let run = run(&args);
+        let comparison = golden::compare_golden_stdout_status(
+            fixture.name,
+            case.id,
+            &run.stdout,
+            status_code(run.status).unwrap_or(-1),
+        );
+        if let Err(message) = &comparison {
+            eprintln!("{message}");
+            eprintln!(
+                "observed stdout: {:?}",
+                String::from_utf8_lossy(&run.stdout)
             );
-            if let Err(message) = &comparison {
-                eprintln!("{message}");
-                eprintln!(
-                    "observed stdout: {:?}",
-                    String::from_utf8_lossy(&run.stdout)
-                );
-                eprintln!("observed stderr: {}", stderr_text(&run));
-            }
-            assert!(
-                comparison.is_ok(),
-                "golden comparison failed for {}/{}",
-                fixture.name,
-                case.id
-            );
-            compared += 1;
+            eprintln!("observed stderr: {}", stderr_text(&run));
         }
+        assert!(
+            comparison.is_ok(),
+            "golden comparison failed for {}/{}",
+            fixture.name,
+            case.id
+        );
+        compared += 1;
     }
     assert!(compared > 0, "no frame-field golden cases were compared");
 }

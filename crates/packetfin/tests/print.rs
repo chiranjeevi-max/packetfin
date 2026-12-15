@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 
 use packetfin_testkit::fixtures;
-use packetfin_testkit::golden;
+use packetfin_testkit::golden::{self, Suite};
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
 
@@ -54,43 +54,38 @@ fn fixture(name: &str) -> Option<PathBuf> {
 #[test]
 fn print_and_separator_cases_match_stored_goldens() -> Result<(), String> {
     let mut failures = Vec::new();
-    for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            if !(case.id.starts_with("print-") || case.id.starts_with("sep-")) {
-                continue;
-            }
-            let relative = fixture.relative_path();
-            let absolute = fixture_path(fixture);
-            let args: Vec<OsString> = case
-                .args
-                .iter()
-                .map(|argument| {
-                    if argument == &relative {
-                        absolute.as_os_str().to_owned()
-                    } else if !std::path::Path::new(argument).is_absolute()
-                        && let Some(rest) = argument.strip_prefix("tests/fixtures/")
-                    {
-                        packetfin_testkit::golden::fixtures_dir()
-                            .join(rest)
-                            .into_os_string()
-                    } else if !std::path::Path::new(argument).is_absolute()
-                        && let Some((prefix, rest)) = argument.split_once("tests/fixtures/")
-                    {
-                        let mut resolved = OsString::from(prefix);
-                        resolved.push(packetfin_testkit::golden::fixtures_dir().join(rest));
-                        resolved
-                    } else {
-                        OsString::from(argument.clone())
-                    }
-                })
-                .collect();
-            let run = run(&args);
-            let status = run.status.code().unwrap_or(-1);
-            if let Err(message) =
-                golden::compare_golden_stdout_status(fixture.name, case.id, &run.stdout, status)
-            {
-                failures.push(message);
-            }
+    for (fixture, case) in golden::owned_cases(Suite::Print) {
+        let relative = fixture.relative_path();
+        let absolute = fixture_path(fixture);
+        let args: Vec<OsString> = case
+            .args
+            .iter()
+            .map(|argument| {
+                if argument == &relative {
+                    absolute.as_os_str().to_owned()
+                } else if !std::path::Path::new(argument).is_absolute()
+                    && let Some(rest) = argument.strip_prefix("tests/fixtures/")
+                {
+                    packetfin_testkit::golden::fixtures_dir()
+                        .join(rest)
+                        .into_os_string()
+                } else if !std::path::Path::new(argument).is_absolute()
+                    && let Some((prefix, rest)) = argument.split_once("tests/fixtures/")
+                {
+                    let mut resolved = OsString::from(prefix);
+                    resolved.push(packetfin_testkit::golden::fixtures_dir().join(rest));
+                    resolved
+                } else {
+                    OsString::from(argument.clone())
+                }
+            })
+            .collect();
+        let run = run(&args);
+        let status = run.status.code().unwrap_or(-1);
+        if let Err(message) =
+            golden::compare_golden_stdout_status(fixture.name, case.id, &run.stdout, status)
+        {
+            failures.push(message);
         }
     }
     if failures.is_empty() {

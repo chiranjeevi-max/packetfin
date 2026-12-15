@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 
 use packetfin_testkit::fixtures::{self, Fixture};
-use packetfin_testkit::golden;
+use packetfin_testkit::golden::{self, Suite};
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
 
@@ -72,49 +72,36 @@ fn stderr_text(run: &Run) -> String {
     String::from_utf8_lossy(&run.stderr).into_owned()
 }
 
-fn is_ps(case: &str) -> bool {
-    case == "ps" || case.starts_with("ps-")
-}
-
 #[test]
 fn golden_tabs_and_ek_cases_match() {
     let mut compared = 0_usize;
-    for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            if !case.id.starts_with("tabs")
-                && !case.id.starts_with("ek-e-")
-                && case.id != "ek-p"
-                && case.id != "ek-empty"
-            {
-                continue;
+    for (fixture, case) in golden::owned_cases(Suite::TabsEk) {
+        let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
+        let run = run(&args);
+        let expected = match golden::load(fixture.name, case.id) {
+            Ok(expected) => expected,
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(1);
             }
-            let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
-            let run = run(&args);
-            let expected = match golden::load(fixture.name, case.id) {
-                Ok(expected) => expected,
-                Err(message) => {
-                    eprintln!("{message}");
-                    std::process::exit(1);
-                }
-            };
-            assert_eq!(
-                status_code(run.status),
-                Some(expected.status),
-                "{}/{}: status; stderr: {}",
-                fixture.name,
-                case.id,
-                stderr_text(&run)
-            );
-            assert_eq!(
-                run.stdout,
-                expected.stdout,
-                "{}/{}: stdout differs; stderr: {}",
-                fixture.name,
-                case.id,
-                stderr_text(&run)
-            );
-            compared += 1;
-        }
+        };
+        assert_eq!(
+            status_code(run.status),
+            Some(expected.status),
+            "{}/{}: status; stderr: {}",
+            fixture.name,
+            case.id,
+            stderr_text(&run)
+        );
+        assert_eq!(
+            run.stdout,
+            expected.stdout,
+            "{}/{}: stdout differs; stderr: {}",
+            fixture.name,
+            case.id,
+            stderr_text(&run)
+        );
+        compared += 1;
     }
     assert!(compared > 0, "no tabs/EK golden cases were compared");
 }
@@ -122,50 +109,36 @@ fn golden_tabs_and_ek_cases_match() {
 #[test]
 fn golden_postscript_text_records_match() {
     let mut compared = 0_usize;
-    for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            if !is_ps(case.id) {
-                continue;
+    for (fixture, case) in golden::owned_cases(Suite::Ps) {
+        let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
+        let run = run(&args);
+        let expected = match golden::load(fixture.name, case.id) {
+            Ok(expected) => expected,
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(1);
             }
-            let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
-            let run = run(&args);
-            let expected = match golden::load(fixture.name, case.id) {
-                Ok(expected) => expected,
-                Err(message) => {
-                    eprintln!("{message}");
-                    std::process::exit(1);
-                }
-            };
-            assert_eq!(
-                status_code(run.status),
-                Some(expected.status),
-                "{}/{}: status; stderr: {}",
-                fixture.name,
-                case.id,
-                stderr_text(&run)
-            );
-            let observed = String::from_utf8_lossy(&run.stdout);
-            let stored = String::from_utf8_lossy(&expected.stdout);
-            assert_eq!(
-                putline_records(&observed),
-                putline_records(&stored),
-                "{}/{}: PostScript text records differ",
-                fixture.name,
-                case.id
-            );
-            compared += 1;
-        }
+        };
+        assert_eq!(
+            status_code(run.status),
+            Some(expected.status),
+            "{}/{}: status; stderr: {}",
+            fixture.name,
+            case.id,
+            stderr_text(&run)
+        );
+        let observed = String::from_utf8_lossy(&run.stdout);
+        let stored = String::from_utf8_lossy(&expected.stdout);
+        assert_eq!(
+            putline_records(&observed),
+            putline_records(&stored),
+            "{}/{}: PostScript text records differ",
+            fixture.name,
+            case.id
+        );
+        compared += 1;
     }
     assert!(compared > 0, "no PostScript golden cases were compared");
-}
-
-fn golden_args(fixture: &Fixture, case_id: &str) -> Vec<OsString> {
-    fixture
-        .cases()
-        .iter()
-        .find(|case| case.id == case_id)
-        .map(|case| case.args.iter().map(OsString::from).collect())
-        .unwrap_or_default()
 }
 
 fn extract_object(text: &str, key: &str) -> Option<String> {
@@ -221,61 +194,55 @@ fn layer_keys(document: &Json) -> Vec<String> {
 fn ek_tree_cases_match_parsed_documents_and_layer_sets() {
     let mut compared = 0_usize;
     let mut executed: Vec<(&str, &str)> = Vec::new();
-    for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            if !case.id.starts_with("ek-tree") {
-                continue;
+    for (fixture, case) in golden::owned_cases(Suite::EkTree) {
+        let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
+        let run = run(&args);
+        let expected = match golden::load(fixture.name, case.id) {
+            Ok(expected) => expected,
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(1);
             }
-            let args = golden_args(fixture, case.id);
-            assert!(!args.is_empty(), "missing {}", case.id);
-            let run = run(&args);
-            let expected = match golden::load(fixture.name, case.id) {
-                Ok(expected) => expected,
-                Err(message) => {
-                    eprintln!("{message}");
-                    std::process::exit(1);
-                }
-            };
+        };
+        assert_eq!(
+            status_code(run.status),
+            Some(expected.status),
+            "{}/{}: status; stderr: {}",
+            fixture.name,
+            case.id,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let observed = String::from_utf8_lossy(&run.stdout);
+        let stored = String::from_utf8_lossy(&expected.stdout);
+        let observed_lines: Vec<&str> = observed.lines().collect();
+        let stored_lines: Vec<&str> = stored.lines().collect();
+        assert_eq!(
+            observed_lines.len(),
+            stored_lines.len(),
+            "{}/{}: document count",
+            fixture.name,
+            case.id
+        );
+        for (index, (observed_line, stored_line)) in
+            observed_lines.iter().zip(&stored_lines).enumerate()
+        {
+            let observed = Json::parse(observed_line);
+            let stored = Json::parse(stored_line);
             assert_eq!(
-                status_code(run.status),
-                Some(expected.status),
-                "{}/{}: status; stderr: {}",
-                fixture.name,
-                case.id,
-                String::from_utf8_lossy(&run.stderr)
+                observed, stored,
+                "{}/{}: document {index} differs",
+                fixture.name, case.id
             );
-            let observed = String::from_utf8_lossy(&run.stdout);
-            let stored = String::from_utf8_lossy(&expected.stdout);
-            let observed_lines: Vec<&str> = observed.lines().collect();
-            let stored_lines: Vec<&str> = stored.lines().collect();
+            let observed_keys = layer_keys(&observed);
+            let stored_keys = layer_keys(&stored);
             assert_eq!(
-                observed_lines.len(),
-                stored_lines.len(),
-                "{}/{}: document count",
-                fixture.name,
-                case.id
+                observed_keys, stored_keys,
+                "{}/{}: EK layer set",
+                fixture.name, case.id
             );
-            for (index, (observed_line, stored_line)) in
-                observed_lines.iter().zip(&stored_lines).enumerate()
-            {
-                let observed = Json::parse(observed_line);
-                let stored = Json::parse(stored_line);
-                assert_eq!(
-                    observed, stored,
-                    "{}/{}: document {index} differs",
-                    fixture.name, case.id
-                );
-                let observed_keys = layer_keys(&observed);
-                let stored_keys = layer_keys(&stored);
-                assert_eq!(
-                    observed_keys, stored_keys,
-                    "{}/{}: EK layer set",
-                    fixture.name, case.id
-                );
-            }
-            executed.push((fixture.name, case.id));
-            compared += 1;
         }
+        executed.push((fixture.name, case.id));
+        compared += 1;
     }
     for expected in [
         ("routing-ospf-v2", "ek-tree"),
@@ -298,29 +265,64 @@ fn ek_tree_cases_match_parsed_documents_and_layer_sets() {
     assert!(compared >= 9, "only {compared} EK full-tree cases ran");
 }
 
-#[test]
-fn ek_quoted_layers_are_nested_without_duplicate_keys() {
-    let fixture = fixture("icmp-error-tcp");
-    let args = golden_args(fixture, "ek-quoted");
-    assert!(!args.is_empty(), "missing ek-quoted case");
+/// The observed and stored EK document of the one case `suite` owns.
+///
+/// Both are the first document of the run; each layer is compared after
+/// parsing because the stored documents keep hash key order.
+fn single_ek_document(suite: Suite) -> (String, String) {
+    let owned: Vec<_> = golden::owned_cases(suite).collect();
+    let [(fixture, case)] = owned.as_slice() else {
+        unreachable!("{suite:?} owns {} cases, not one", owned.len());
+    };
+    let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
     let run = run(&args);
-    assert_eq!(status_code(run.status), Some(0));
-    let text = String::from_utf8_lossy(&run.stdout);
-    let document = match text.lines().nth(1) {
-        Some(line) => line,
-        None => {
-            eprintln!("missing EK document");
+    assert_eq!(status_code(run.status), Some(0), "{}", case.id);
+    let expected = match golden::load(fixture.name, case.id) {
+        Ok(expected) => expected,
+        Err(message) => {
+            eprintln!("{message}");
             std::process::exit(1);
         }
     };
-    let icmp = extract_object(document, "icmp").unwrap_or_default();
+    let document = |bytes: &[u8]| {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string()
+    };
+    (document(&run.stdout), document(&expected.stdout))
+}
+
+/// One layer of a parsed EK document.
+fn layer<'a>(document: &'a Json, key: &str) -> Option<&'a Json> {
+    document
+        .as_object()?
+        .iter()
+        .find(|(name, _)| name == "layers")?
+        .1
+        .as_object()?
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
+}
+
+#[test]
+fn ek_quoted_layers_are_nested_without_duplicate_keys() {
+    let (document, stored) = single_ek_document(Suite::EkQuoted);
+    assert_eq!(
+        layer_keys(&Json::parse(&document)),
+        layer_keys(&Json::parse(&stored)),
+        "layer set differs"
+    );
+    let icmp = extract_object(&document, "icmp").unwrap_or_default();
     assert!(icmp.contains("\"ip\":{"), "quoted ip not nested under icmp");
     assert!(
         icmp.contains("\"tcp\":{"),
         "quoted tcp not nested under icmp"
     );
     assert!(icmp.contains("\"ip_ip_src\":\"10.0.0.1\""));
-    let outer = extract_object(document, "ip").unwrap_or_default();
+    let outer = extract_object(&document, "ip").unwrap_or_default();
     assert!(outer.contains("\"ip_ip_src\":\"192.0.2.1\""));
     assert_eq!(
         document.matches("\"ip_ip_src\":\"192.0.2.1\"").count(),
@@ -335,15 +337,21 @@ fn ek_quoted_layers_are_nested_without_duplicate_keys() {
 }
 
 #[test]
-fn ek_comment_and_data_layers_match_golden_output() {
-    for (fixture_name, case_id, layer) in [
+fn ek_comment_and_data_layers_match_golden_output() -> Result<(), String> {
+    let layers = [
         ("detail-hostile", "ek-comments-mask", "pkt_comment"),
         ("detail-hostile", "ek-comments-expand", "pkt_comment"),
         ("ipv4-basic", "ek-x-data", "data"),
-    ] {
-        let fixture = fixture(fixture_name);
-        let args = golden_args(fixture, case_id);
-        assert!(!args.is_empty(), "missing {case_id}");
+    ];
+    let mut compared = 0_usize;
+    for (fixture, case) in golden::owned_cases(Suite::EkLayers) {
+        let (fixture_name, case_id) = (fixture.name, case.id);
+        let layer = layers
+            .iter()
+            .find(|(name, id, _)| *name == fixture_name && *id == case_id)
+            .map(|(_, _, layer)| *layer)
+            .ok_or_else(|| format!("no EK layer listed for {fixture_name}/{case_id}"))?;
+        let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
         let run = run(&args);
         let expected = match golden::load(fixture_name, case_id) {
             Ok(expected) => expected,
@@ -367,67 +375,43 @@ fn ek_comment_and_data_layers_match_golden_output() {
             extract_object(stored_document, layer),
             "{case_id}: {layer} differs"
         );
+        compared += 1;
     }
+    assert_eq!(
+        compared,
+        layers.len(),
+        "an EK layer entry names no owned case"
+    );
+    Ok(())
 }
 
 #[test]
 fn ek_extension_transport_is_a_top_level_layer() {
-    for (case_id, expected_udp) in [
-        ("ek-placement", "\"udp_udp_srcport\":\"12345\""),
-        (
-            "ek-j-udp",
-            "\"udp_udp_srcport\":{\"filtered\":\"udp.srcport\"}",
-        ),
-        ("ek-expand-udp", "\"udp_udp_srcport\":\"12345\""),
-    ] {
-        let fixture = fixture("ipv6-ext-udp");
-        let args = golden_args(fixture, case_id);
-        assert!(!args.is_empty(), "missing {case_id}");
-        let run = run(&args);
-        assert_eq!(status_code(run.status), Some(0));
-        let observed = String::from_utf8_lossy(&run.stdout);
-        let document = observed.lines().nth(1).unwrap_or_default();
-        assert!(
-            document.contains("\"udp\":{"),
-            "{case_id}: no top-level udp"
-        );
-        let ipv6 = extract_object(document, "ipv6").unwrap_or_default();
-        if case_id == "ek-placement" {
-            assert!(
-                ipv6.contains("\"ipv6_hopopts\":{"),
-                "{case_id}: hopopts not nested"
-            );
-        } else {
-            assert!(
-                ipv6.contains("\"filtered\":\"ipv6\""),
-                "{case_id}: ipv6 not filtered"
-            );
-        }
-        assert!(
-            !ipv6.contains("\"udp\":{"),
-            "{case_id}: udp nested inside ipv6"
-        );
-        let udp = extract_object(document, "udp").unwrap_or_default();
-        assert!(
-            udp.contains(expected_udp),
-            "{case_id}: udp body differs: {udp}"
-        );
-        if case_id == "ek-placement" {
-            assert!(
-                document.contains("\"ipv6_ipv6_opt_type\":"),
-                "{case_id}: option key prefix is not the field parent"
-            );
-            assert!(
-                !document.contains("\"ipv6_hopopts_ipv6_opt_type\":"),
-                "{case_id}: option key still uses the enclosing layer"
-            );
-        }
-    }
+    let (document, stored) = single_ek_document(Suite::EkPlacement);
+    let (parsed, stored) = (Json::parse(&document), Json::parse(&stored));
+    assert_eq!(
+        layer_keys(&parsed),
+        layer_keys(&stored),
+        "layer set differs"
+    );
+    assert!(layer(&parsed, "udp").is_some(), "no top-level udp");
+    assert_eq!(layer(&parsed, "udp"), layer(&stored, "udp"), "udp differs");
+    let ipv6 = extract_object(&document, "ipv6").unwrap_or_default();
+    assert!(ipv6.contains("\"ipv6_hopopts\":{"), "hopopts not nested");
+    assert!(!ipv6.contains("\"udp\":{"), "udp nested inside ipv6");
+    assert!(
+        document.contains("\"ipv6_ipv6_opt_type\":"),
+        "option key prefix is not the field parent"
+    );
+    assert!(
+        !document.contains("\"ipv6_hopopts_ipv6_opt_type\":"),
+        "option key still uses the enclosing layer"
+    );
 }
 
 #[test]
-fn ek_raw_protocol_extents_match_golden_output() {
-    for (fixture_name, case_id, keys) in [
+fn ek_raw_protocol_extents_match_golden_output() -> Result<(), String> {
+    let extents = [
         (
             "arp-request",
             "ek-x-extents",
@@ -448,10 +432,16 @@ fn ek_raw_protocol_extents_match_golden_output() {
                 ("udp_raw", 8),
             ],
         ),
-    ] {
-        let fixture = fixture(fixture_name);
-        let args = golden_args(fixture, case_id);
-        assert!(!args.is_empty(), "missing {case_id}");
+    ];
+    let mut compared = 0_usize;
+    for (fixture, case) in golden::owned_cases(Suite::EkExtents) {
+        let (fixture_name, case_id) = (fixture.name, case.id);
+        let keys = extents
+            .iter()
+            .find(|(name, id, _)| *name == fixture_name && *id == case_id)
+            .map(|(_, _, keys)| keys)
+            .ok_or_else(|| format!("no EK extents listed for {fixture_name}/{case_id}"))?;
+        let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
         let run = run(&args);
         let expected = match golden::load(fixture_name, case_id) {
             Ok(expected) => expected,
@@ -475,7 +465,14 @@ fn ek_raw_protocol_extents_match_golden_output() {
             );
             assert_eq!(observed_raw, stored_raw, "{case_id}: {key} bytes differ");
         }
+        compared += 1;
     }
+    assert_eq!(
+        compared,
+        extents.len(),
+        "an EK extent entry names no owned case"
+    );
+    Ok(())
 }
 
 fn key_value(document: &str, key: &str) -> Option<String> {
@@ -484,40 +481,6 @@ fn key_value(document: &str, key: &str) -> Option<String> {
     let rest = document.get(start..)?;
     let end = rest.find('"')?;
     rest.get(..end).map(str::to_string)
-}
-
-#[test]
-fn no_orphan_other_golden_files() {
-    for fixture in fixtures::all() {
-        let expected: Vec<&str> = fixture
-            .cases()
-            .iter()
-            .filter(|case| {
-                case.id.starts_with("tabs") || case.id.starts_with("ek") || is_ps(case.id)
-            })
-            .map(|case| case.id)
-            .collect();
-        let directory = golden::golden_dir().join(fixture.name);
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let stem = name.split('.').next().unwrap_or(name);
-            if stem.starts_with("tabs") || stem.starts_with("ek") || is_ps(stem) {
-                assert!(
-                    expected.contains(&stem),
-                    "golden {}/{} has no registry case",
-                    fixture.name,
-                    name
-                );
-            }
-        }
-    }
 }
 
 /// Extract `indent (text) putline` records, unescaping PostScript strings.

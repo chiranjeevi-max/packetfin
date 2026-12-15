@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use packetfin_testkit::fixtures::{self, Fixture};
-use packetfin_testkit::golden;
+use packetfin_testkit::golden::{self, Suite};
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
 
@@ -133,59 +133,54 @@ fn assert_exit_one(args: &[OsString]) {
 #[test]
 fn golden_json_cases_match() {
     let mut compared = 0_usize;
-    for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            if !case.id.starts_with("json") {
-                continue;
-            }
-            let relative = fixture.relative_path();
-            let absolute = fixture_path(fixture);
-            let args: Vec<OsString> = case
-                .args
-                .iter()
-                .map(|argument| {
-                    if argument == &relative {
-                        absolute.as_os_str().to_owned()
-                    } else if !std::path::Path::new(argument).is_absolute()
-                        && let Some(rest) = argument.strip_prefix("tests/fixtures/")
-                    {
-                        packetfin_testkit::golden::fixtures_dir()
-                            .join(rest)
-                            .into_os_string()
-                    } else if !std::path::Path::new(argument).is_absolute()
-                        && let Some((prefix, rest)) = argument.split_once("tests/fixtures/")
-                    {
-                        let mut resolved = OsString::from(prefix);
-                        resolved.push(packetfin_testkit::golden::fixtures_dir().join(rest));
-                        resolved
-                    } else {
-                        OsString::from(argument)
-                    }
-                })
-                .collect();
-            let run = run(&args);
-            let comparison = golden::compare_golden_stdout_status(
-                fixture.name,
-                case.id,
-                &run.stdout,
-                status_code(run.status).unwrap_or(-1),
+    for (fixture, case) in golden::owned_cases(Suite::Json) {
+        let relative = fixture.relative_path();
+        let absolute = fixture_path(fixture);
+        let args: Vec<OsString> = case
+            .args
+            .iter()
+            .map(|argument| {
+                if argument == &relative {
+                    absolute.as_os_str().to_owned()
+                } else if !std::path::Path::new(argument).is_absolute()
+                    && let Some(rest) = argument.strip_prefix("tests/fixtures/")
+                {
+                    packetfin_testkit::golden::fixtures_dir()
+                        .join(rest)
+                        .into_os_string()
+                } else if !std::path::Path::new(argument).is_absolute()
+                    && let Some((prefix, rest)) = argument.split_once("tests/fixtures/")
+                {
+                    let mut resolved = OsString::from(prefix);
+                    resolved.push(packetfin_testkit::golden::fixtures_dir().join(rest));
+                    resolved
+                } else {
+                    OsString::from(argument)
+                }
+            })
+            .collect();
+        let run = run(&args);
+        let comparison = golden::compare_golden_stdout_status(
+            fixture.name,
+            case.id,
+            &run.stdout,
+            status_code(run.status).unwrap_or(-1),
+        );
+        if let Err(message) = &comparison {
+            eprintln!("{message}");
+            eprintln!(
+                "observed stdout: {:?}",
+                String::from_utf8_lossy(&run.stdout)
             );
-            if let Err(message) = &comparison {
-                eprintln!("{message}");
-                eprintln!(
-                    "observed stdout: {:?}",
-                    String::from_utf8_lossy(&run.stdout)
-                );
-                eprintln!("observed stderr: {}", stderr_text(&run));
-            }
-            assert!(
-                comparison.is_ok(),
-                "golden comparison failed for {}/{}",
-                fixture.name,
-                case.id
-            );
-            compared += 1;
+            eprintln!("observed stderr: {}", stderr_text(&run));
         }
+        assert!(
+            comparison.is_ok(),
+            "golden comparison failed for {}/{}",
+            fixture.name,
+            case.id
+        );
+        compared += 1;
     }
     assert!(compared > 0, "no JSON golden cases were compared");
 }
@@ -517,44 +512,6 @@ fn repeated_specified_fields_are_deduplicated() {
     let run = run(&json_args(&path, &["-e", "arp.opcode", "-e", "arp.opcode"]));
     let text = String::from_utf8_lossy(&run.stdout);
     assert_eq!(text.matches("\"arp.opcode\": [").count(), 1);
-}
-
-#[test]
-fn no_orphan_json_golden_files() {
-    for fixture in fixtures::all() {
-        let expected: Vec<&str> = fixture
-            .cases()
-            .iter()
-            .filter(|case| case.id.starts_with("json"))
-            .map(|case| case.id)
-            .collect();
-        let directory = golden::golden_dir().join(fixture.name);
-        let entries = match std::fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            // A fixture exercised only by Rust tests has no golden case.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                eprintln!("cannot list {}: {error}", directory.display());
-                std::process::exit(1);
-            }
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if !name.starts_with("json") {
-                continue;
-            }
-            let stem = name.split('.').next().unwrap_or(name);
-            assert!(
-                expected.contains(&stem),
-                "golden {}/{} has no registry case",
-                fixture.name,
-                name
-            );
-        }
-    }
 }
 
 #[test]

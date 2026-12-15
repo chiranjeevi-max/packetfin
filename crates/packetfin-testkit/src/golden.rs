@@ -193,8 +193,6 @@ const FIELD_CASES: &[&str] = &[
     "bgp-overlong-fields",
     "http2-fields",
     "http2-links",
-    "filter-http2",
-    "filter-method",
     "decode-as",
     "decode-as-summary",
     "syslog-fields",
@@ -228,17 +226,14 @@ const FIELD_CASES: &[&str] = &[
     "http-split-fields",
     "tls-split-fields",
     "bgp-split-fields",
-    "link-fields",
     "link-fields-two-pass",
     "link-fields-two-pass-r",
     "link-fields-r",
     "link-fields-r-responses",
     "link-fields-r-requests",
     "link-fields-two-pass-json",
-    "pdml-link-fields-two-pass",
     "link-fields-two-pass-r-requests",
     "link-fields-two-pass-c2",
-    "json-link-fields-two-pass",
     "icmp-fields",
     "icmp-quoted-fields",
     "icmpv6-fields",
@@ -622,4 +617,20 @@ fn replace_attribute(line: &str, name: &str, value: &str) -> String {
     replaced.push_str(value);
     replaced.push_str(&line[value_end..]);
     replaced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FIELD_CASES, Suite, owner};
+
+    #[test]
+    fn every_listed_field_case_reaches_the_fields_suite_once() {
+        for (index, case) in FIELD_CASES.iter().enumerate() {
+            assert_eq!(owner(case), Some(Suite::Fields), "{case}");
+            assert!(
+                !FIELD_CASES.get(..index).unwrap_or_default().contains(case),
+                "{case} is listed twice"
+            );
+        }
+    }
 }

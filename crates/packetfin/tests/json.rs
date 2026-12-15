@@ -1,7 +1,7 @@
 //! End-to-end tests for `-T json` and `-T jsonraw`.
 //!
-//! Every golden case whose id starts with `json` runs the built binary and
-//! compares stdout and the exit status. The remaining tests cover command-line
+//! Every golden case the JSON suite owns runs the built binary and compares
+//! stdout and the exit status. The remaining tests cover command-line
 //! validation and structural guarantees for the generated fields that the
 //! byte-identical golden cases leave out.
 
@@ -131,58 +131,8 @@ fn assert_exit_one(args: &[OsString]) {
 }
 
 #[test]
-fn golden_json_cases_match() {
-    let mut compared = 0_usize;
-    for (fixture, case) in golden::owned_cases(Suite::Json) {
-        let relative = fixture.relative_path();
-        let absolute = fixture_path(fixture);
-        let args: Vec<OsString> = case
-            .args
-            .iter()
-            .map(|argument| {
-                if argument == &relative {
-                    absolute.as_os_str().to_owned()
-                } else if !std::path::Path::new(argument).is_absolute()
-                    && let Some(rest) = argument.strip_prefix("tests/fixtures/")
-                {
-                    packetfin_testkit::golden::fixtures_dir()
-                        .join(rest)
-                        .into_os_string()
-                } else if !std::path::Path::new(argument).is_absolute()
-                    && let Some((prefix, rest)) = argument.split_once("tests/fixtures/")
-                {
-                    let mut resolved = OsString::from(prefix);
-                    resolved.push(packetfin_testkit::golden::fixtures_dir().join(rest));
-                    resolved
-                } else {
-                    OsString::from(argument)
-                }
-            })
-            .collect();
-        let run = run(&args);
-        let comparison = golden::compare_golden_stdout_status(
-            fixture.name,
-            case.id,
-            &run.stdout,
-            status_code(run.status).unwrap_or(-1),
-        );
-        if let Err(message) = &comparison {
-            eprintln!("{message}");
-            eprintln!(
-                "observed stdout: {:?}",
-                String::from_utf8_lossy(&run.stdout)
-            );
-            eprintln!("observed stderr: {}", stderr_text(&run));
-        }
-        assert!(
-            comparison.is_ok(),
-            "golden comparison failed for {}/{}",
-            fixture.name,
-            case.id
-        );
-        compared += 1;
-    }
-    assert!(compared > 0, "no JSON golden cases were compared");
+fn golden_json_cases_match() -> Result<(), String> {
+    golden::compare_owned_cases(Suite::Json, BIN)
 }
 
 #[test]

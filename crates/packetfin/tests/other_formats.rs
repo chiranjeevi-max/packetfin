@@ -73,37 +73,8 @@ fn stderr_text(run: &Run) -> String {
 }
 
 #[test]
-fn golden_tabs_and_ek_cases_match() {
-    let mut compared = 0_usize;
-    for (fixture, case) in golden::owned_cases(Suite::TabsEk) {
-        let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
-        let run = run(&args);
-        let expected = match golden::load(fixture.name, case.id) {
-            Ok(expected) => expected,
-            Err(message) => {
-                eprintln!("{message}");
-                std::process::exit(1);
-            }
-        };
-        assert_eq!(
-            status_code(run.status),
-            Some(expected.status),
-            "{}/{}: status; stderr: {}",
-            fixture.name,
-            case.id,
-            stderr_text(&run)
-        );
-        assert_eq!(
-            run.stdout,
-            expected.stdout,
-            "{}/{}: stdout differs; stderr: {}",
-            fixture.name,
-            case.id,
-            stderr_text(&run)
-        );
-        compared += 1;
-    }
-    assert!(compared > 0, "no tabs/EK golden cases were compared");
+fn golden_tabs_and_ek_cases_match() -> Result<(), String> {
+    golden::compare_owned_cases(Suite::TabsEk, BIN)
 }
 
 #[test]

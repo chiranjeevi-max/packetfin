@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use crate::fixtures::{self, Fixture, GoldenCase};
 
@@ -141,6 +142,48 @@ pub fn owned_cases(suite: Suite) -> impl Iterator<Item = (&'static Fixture, Gold
             .filter(move |case| owner(case.id) == Some(suite))
             .map(move |case| (fixture, case))
     })
+}
+
+/// Run every case `suite` owns with `program`, and compare its stdout and
+/// exit status with the stored output.
+///
+/// This is the whole check for a suite whose [`Suite`] variant names no
+/// other policy. The program runs from [`repo_root`], where the cases'
+/// fixture paths resolve, with stdin closed. Every case runs first, and
+/// each one that differs is reported with its stderr, so one failing run
+/// lists them all.
+pub fn compare_owned_cases(suite: Suite, program: &str) -> Result<(), String> {
+    let cases: Vec<_> = owned_cases(suite).collect();
+    if cases.is_empty() {
+        return Err(format!("no {suite:?} golden case was compared"));
+    }
+    let mut failures = Vec::new();
+    for (fixture, case) in &cases {
+        let output = Command::new(program)
+            .args(&case.args)
+            .current_dir(repo_root())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("cannot run {program}: {error}"))?;
+        let status = output.status.code().unwrap_or(-1);
+        if let Err(message) =
+            compare_golden_stdout_status(fixture.name, case.id, &output.stdout, status)
+        {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            failures.push(format!("{message}\n  stderr: {}", stderr.trim_end()));
+        }
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    for failure in &failures {
+        eprintln!("{failure}");
+    }
+    Err(format!(
+        "{} of {} {suite:?} golden cases differ",
+        failures.len(),
+        cases.len()
+    ))
 }
 
 /// `-T fields` case ids, listed so a new case id must choose its suite.

@@ -595,6 +595,27 @@ impl SessionState {
         );
     }
 
+    /// Drop the TLS state one TCP connection built: its record flow and
+    /// session keys, partial handshake messages and undecided plaintext.
+    ///
+    /// The session cache that resumption draws on is not per connection and
+    /// stays, and so does the conversation's version record, which labels
+    /// the frames already decoded at the end of a recording pass.
+    pub(super) fn forget_tls_connection(&mut self, conversation: ConversationKey) {
+        self.tls_flows
+            .take_for_conversation(&mut self.budget, &conversation);
+        for direction in 0..=1 {
+            let key = TlsHandshakeKey {
+                conversation,
+                direction,
+            };
+            self.tls_handshake
+                .take_for_conversation(&mut self.budget, &key);
+        }
+        self.tls_plaintext
+            .take_for_conversation(&mut self.budget, &TlsPlaintextKey { conversation });
+    }
+
     /// Append decrypted application bytes and frame the complete HTTP PDUs.
     ///
     /// The returned actions carry a synthetic sequence equal to the plaintext

@@ -352,67 +352,41 @@ impl SessionState {
             fin: observation.fin,
             rst: observation.rst,
         };
-        let Self {
-            budget,
-            conversations,
-            next_tcp_stream,
-            http,
-            http2,
-            http2_streams,
-            ..
-        } = self;
         let store_key = ConversationStateKey::Tcp(key);
-        if let Some(ConversationState::Tcp(conversation)) =
-            conversations.get_mut_for_conversation(budget, &store_key)
+        let restarted = match self
+            .conversations
+            .get_mut_for_conversation(&mut self.budget, &store_key)
         {
-            if conversation.observe(segment, quoted) == Disposition::Keep {
-                conversation.packets = conversation.packets.saturating_add(1);
-                let stream = conversation.stream;
-                let packet_number = conversation.packets;
-                let state = conversation.analysis.observe_with_file(
-                    observation,
-                    options,
-                    stream,
-                    packet_number,
-                    file,
-                    quoted,
-                );
-                conversations.recharge_for_conversation(budget, &store_key);
-                conversations.shrink_to_fit(budget, &store_key);
-                return state;
+            Some(ConversationState::Tcp(conversation)) => {
+                if conversation.observe(segment, quoted) == Disposition::Keep {
+                    conversation.packets = conversation.packets.saturating_add(1);
+                    let stream = conversation.stream;
+                    let packet_number = conversation.packets;
+                    let state = conversation.analysis.observe_with_file(
+                        observation,
+                        options,
+                        stream,
+                        packet_number,
+                        file,
+                        quoted,
+                    );
+                    self.conversations
+                        .recharge_for_conversation(&mut self.budget, &store_key);
+                    self.conversations
+                        .shrink_to_fit(&mut self.budget, &store_key);
+                    return state;
+                }
+                self.end_tcp_connection(key);
+                true
             }
-            conversations.take_for_conversation(budget, &store_key);
-            super::http2::forget_conversation(budget, http2, http2_streams, key);
-            // The old connection's HTTP/1.x requests and CONNECT tunnel end
-            // with it.
-            http.take_for_conversation(budget, &key);
-            let mut replacement = TcpConversation::new(next_stream(next_tcp_stream));
-            replacement.observe(segment, quoted);
-            replacement.analysis.mark_reused_ports();
-            replacement.packets = 1;
-            let state = replacement.analysis.observe_with_file(
-                observation,
-                options,
-                replacement.stream,
-                replacement.packets,
-                file,
-                quoted,
-            );
-            let state = TcpPacketState {
-                stream: replacement.stream,
-                packet_number: replacement.packets,
-                ..state
-            };
-            conversations.put_for_conversation(
-                budget,
-                store_key,
-                ConversationState::Tcp(replacement),
-            );
-            return state;
-        }
+            _ => false,
+        };
 
-        let mut conversation = TcpConversation::new(next_stream(next_tcp_stream));
+        let mut conversation = TcpConversation::new(next_stream(&mut self.next_tcp_stream));
         conversation.observe(segment, quoted);
+        if restarted {
+            conversation.analysis.mark_reused_ports();
+        }
         conversation.packets = 1;
         let state = conversation.analysis.observe_with_file(
             observation,
@@ -422,7 +396,11 @@ impl SessionState {
             file,
             quoted,
         );
-        conversations.put_for_conversation(budget, store_key, ConversationState::Tcp(conversation));
+        self.conversations.put_for_conversation(
+            &mut self.budget,
+            store_key,
+            ConversationState::Tcp(conversation),
+        );
         state
     }
 
@@ -495,18 +473,10 @@ impl SessionState {
         segment: TcpSegment,
         quoted: bool,
     ) -> StreamAssignment {
-        let Self {
-            budget,
-            conversations,
-            next_tcp_stream,
-            http,
-            http2,
-            http2_streams,
-            ..
-        } = self;
         let store_key = ConversationStateKey::Tcp(key);
-        if let Some(ConversationState::Tcp(conversation)) =
-            conversations.get_mut_for_conversation(budget, &store_key)
+        if let Some(ConversationState::Tcp(conversation)) = self
+            .conversations
+            .get_mut_for_conversation(&mut self.budget, &store_key)
         {
             if conversation.observe(segment, quoted) == Disposition::Keep {
                 conversation.packets = conversation.packets.saturating_add(1);
@@ -515,37 +485,43 @@ impl SessionState {
                     packet_number: conversation.packets,
                 };
             }
-            // A SYN reused the ports: the old stream ends here and a new one
-            // starts, without ever reusing the old number.
-            conversations.take_for_conversation(budget, &store_key);
-            super::http2::forget_conversation(budget, http2, http2_streams, key);
-            // The old connection's HTTP/1.x requests and CONNECT tunnel end
-            // with it.
-            http.take_for_conversation(budget, &key);
-            let mut replacement = TcpConversation::new(next_stream(next_tcp_stream));
-            replacement.observe(segment, quoted);
-            replacement.packets = 1;
-            let assignment = StreamAssignment {
-                index: replacement.stream,
-                packet_number: replacement.packets,
-            };
-            conversations.put_for_conversation(
-                budget,
-                store_key,
-                ConversationState::Tcp(replacement),
-            );
-            return assignment;
+            self.end_tcp_connection(key);
         }
 
-        let mut conversation = TcpConversation::new(next_stream(next_tcp_stream));
+        let mut conversation = TcpConversation::new(next_stream(&mut self.next_tcp_stream));
         conversation.observe(segment, quoted);
         conversation.packets = 1;
         let assignment = StreamAssignment {
             index: conversation.stream,
             packet_number: conversation.packets,
         };
-        conversations.put_for_conversation(budget, store_key, ConversationState::Tcp(conversation));
+        self.conversations.put_for_conversation(
+            &mut self.budget,
+            store_key,
+            ConversationState::Tcp(conversation),
+        );
         assignment
+    }
+
+    /// End a TCP connection whose endpoints a new SYN reuses.
+    ///
+    /// The new connection is a new incarnation (RFC 9293 section 3.5): it
+    /// takes a new stream number, and nothing the old one left pending can
+    /// answer or continue in it. Its DNS queries, HTTP/1.x requests and
+    /// CONNECT tunnel, HTTP/2 connection state and TLS record state end
+    /// here.
+    fn end_tcp_connection(&mut self, key: ConversationKey) {
+        self.conversations
+            .take_for_conversation(&mut self.budget, &ConversationStateKey::Tcp(key));
+        self.dns_tcp.take_for_conversation(&mut self.budget, &key);
+        self.http.take_for_conversation(&mut self.budget, &key);
+        super::http2::forget_conversation(
+            &mut self.budget,
+            &mut self.http2,
+            &mut self.http2_streams,
+            key,
+        );
+        self.forget_tls_connection(key);
     }
 
     /// Return the UDP stream assignment for one datagram.

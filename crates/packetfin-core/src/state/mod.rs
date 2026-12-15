@@ -16,6 +16,7 @@ mod conversation;
 mod dns;
 mod fragment;
 mod http2;
+mod renumber;
 mod sequence;
 mod snmp;
 mod stream;
@@ -39,8 +40,8 @@ use crate::names::NameResolver;
 use std::net::IpAddr;
 
 pub use annotations::{
-    AnnotationStore, DEFAULT_ANNOTATION_BUDGET, FrameAnnotation, Http2Links, RenumberMap,
-    apply_annotations, apply_dns_annotations, expert_label_only, expert_offending,
+    AnnotationStore, DEFAULT_ANNOTATION_BUDGET, FrameAnnotation, Http2Links, apply_annotations,
+    apply_dns_annotations, expert_label_only, expert_offending,
 };
 pub(crate) use annotations::{add_request_link, add_retransmission, add_time};
 use budget::Budget;
@@ -51,6 +52,7 @@ pub(crate) use dns::{DnsTransaction, DnsTransactionKey};
 pub(crate) use fragment::{
     Frag4Key, Frag6Key, FragmentKey, FragmentOutcome, FragmentPart, FragmentRecord, Reassembly,
 };
+pub use renumber::RenumberMap;
 use sequence::SequenceCache;
 pub(crate) use sequence::{SequenceKey, SequenceState};
 pub(crate) use snmp::{SnmpTransaction, SnmpTransactionKey};

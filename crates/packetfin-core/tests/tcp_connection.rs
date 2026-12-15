@@ -365,3 +365,56 @@ fn a_split_tls_record_reassembles_on_other_ports_as_on_a_registered_one() -> Res
     }
     Ok(())
 }
+
+/// A TLS application-data record of the given record-layer version.
+fn tls_record(version: u16) -> Vec<u8> {
+    let mut record = vec![23];
+    record.extend_from_slice(&version.to_be_bytes());
+    record.extend_from_slice(&[0, 4, 1, 2, 3, 4]);
+    record
+}
+
+/// A TLS 1.2 connection on 443, then a new SYN on the same endpoints and a
+/// TLS 1.0 record on the new connection.
+fn tls_then_syn() -> Vec<Frame> {
+    let first = tls_record(0x0303);
+    let second = tls_record(0x0301);
+    let length = u32::try_from(first.len()).unwrap_or(u32::MAX);
+    frames(&[
+        Segment::client(1000, 0, SYN, &[]).on_port(443),
+        Segment::server(5000, 1001, SYN_ACK, &[]).on_port(443),
+        Segment::client(1001, 5001, PSH_ACK, &first).on_port(443),
+        Segment::server(5001, 1001 + length, PSH_ACK, &first).on_port(443),
+        Segment::client(8000, 0, SYN, &[]).on_port(443),
+        Segment::server(9000, 8001, SYN_ACK, &[]).on_port(443),
+        Segment::client(8001, 9001, PSH_ACK, &second).on_port(443),
+    ])
+}
+
+#[test]
+fn a_new_connection_starts_its_own_tls_stream_and_version() {
+    for (mode, packets) in [
+        ("one pass", one_pass(&tls_then_syn())),
+        ("two passes", two_pass(&tls_then_syn())),
+    ] {
+        let labels: Vec<(Option<&str>, Vec<u64>)> = packets
+            .iter()
+            .map(|packet| {
+                (
+                    packet.columns.protocol.as_deref(),
+                    numbers(packet, "tls.stream"),
+                )
+            })
+            .filter(|(_, streams)| !streams.is_empty())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                (Some("TLSv1.2"), vec![0]),
+                (Some("TLSv1.2"), vec![0]),
+                (Some("TLSv1"), vec![1]),
+            ],
+            "{mode}"
+        );
+    }
+}

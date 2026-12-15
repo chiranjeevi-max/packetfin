@@ -489,16 +489,7 @@ impl SessionState {
             ..
         } = self;
         tls.drain_with(budget, |_, conversation| {
-            let version = conversation
-                .final_version
-                .or(conversation.version)
-                .unwrap_or(0);
-            if version == 0 {
-                return;
-            }
-            for frame in &conversation.frames {
-                annotations.set_tls_version(u64::from(*frame), version);
-            }
+            conversation.label_frames(annotations);
         });
     }
 

@@ -23086,12 +23086,18 @@ static TCP_PORT_DECODERS: &[(u16, Protocol)] = &[
     (5986, Protocol::Tls),
 ];
 
-/// Select a TCP payload protocol by either port, in table priority order.
-pub(crate) fn tcp_port_decoder(source: u16, destination: u16) -> Option<Protocol> {
+/// The TCP payload protocols registered on either port, in table priority
+/// order. Direct decoding and the stream framer both select from this list.
+pub(crate) fn tcp_port_candidates(source: u16, destination: u16) -> impl Iterator<Item = Protocol> {
     TCP_PORT_DECODERS
         .iter()
-        .find(|(port, _)| *port == source || *port == destination)
+        .filter(move |(port, _)| *port == source || *port == destination)
         .map(|(_, protocol)| *protocol)
+}
+
+/// Select a TCP payload protocol by either port, in table priority order.
+pub(crate) fn tcp_port_decoder(source: u16, destination: u16) -> Option<Protocol> {
+    tcp_port_candidates(source, destination).next()
 }
 
 /// Every registered protocol, in report order.

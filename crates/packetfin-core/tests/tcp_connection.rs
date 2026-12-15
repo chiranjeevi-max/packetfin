@@ -4,10 +4,11 @@
 //! ports and flags that decide whether a SYN opens a new connection and which
 //! decoder a payload reaches.
 
-use packetfin_core::capture::{Frame, Timestamp};
+use packetfin_core::capture::{CaptureReader, Frame, Timestamp};
 use packetfin_core::decode::DecodeOptions;
 use packetfin_core::tree::Node;
 use packetfin_core::{DecodeSession, Packet, PassMode, RenumberMap, Value, apply_annotations};
+use packetfin_testkit::{fixtures, golden};
 
 const CLIENT: [u8; 4] = [192, 0, 2, 1];
 const SERVER: [u8; 4] = [192, 0, 2, 2];
@@ -271,4 +272,96 @@ fn an_empty_segment_reaches_no_payload_decoder() {
     );
     assert_eq!(frames_with(&packets, "tcp"), [1, 2, 3]);
     assert!(frames_with(&packets, "tls").is_empty());
+}
+
+/// The TLS 1.2 fixture conversation (ClientHello to application data, eight
+/// segments) moved to `port`, after a handshake on that port. With `split`,
+/// the ClientHello arrives in two segments cut inside its record.
+fn tls_conversation(port: u16, split: Option<usize>) -> Result<Vec<Frame>, String> {
+    let fixture = fixtures::all()
+        .iter()
+        .find(|fixture| fixture.name == "tls12-gcm")
+        .ok_or("fixture tls12-gcm is not registered")?;
+    let path = golden::fixtures_dir().join(fixture.file_name());
+    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut reader = CaptureReader::new(std::io::Cursor::new(bytes))
+        .map_err(|error| format!("CaptureReader::new failed: {error}"))?;
+    let mut segments = vec![
+        Segment::client(999, 0, SYN, &[]).on_port(port),
+        Segment::server(4999, 1000, SYN_ACK, &[]).on_port(port),
+        Segment::client(1000, 5000, ACK, &[]).on_port(port),
+    ];
+    while let Some(frame) = reader
+        .next_frame()
+        .map_err(|error| format!("next_frame failed: {error}"))?
+    {
+        // Ethernet (14), IPv4 without options (20), TCP without options (20).
+        let header = frame.captured.get(14 + 20..14 + 40).ok_or("short frame")?;
+        let word = |offset: usize| -> Result<u32, String> {
+            let bytes = header.get(offset..offset + 4).ok_or("short TCP header")?;
+            Ok(u32::from_be_bytes(
+                bytes.try_into().map_err(|_| "short TCP header")?,
+            ))
+        };
+        let from_client = header.get(..2) == Some(&CLIENT_PORT.to_be_bytes()[..]);
+        let (sequence, acknowledgement) = (word(4)?, word(8)?);
+        let payload = frame.captured.get(14 + 40..).unwrap_or_default();
+        let segment = |sequence: u32, payload: &[u8]| {
+            let segment = if from_client {
+                Segment::client(sequence, acknowledgement, PSH_ACK, payload)
+            } else {
+                Segment::server(sequence, acknowledgement, PSH_ACK, payload)
+            };
+            segment.on_port(port)
+        };
+        match split {
+            Some(cut) if segments.len() == 3 => {
+                let (head, tail) = payload.split_at(cut.min(payload.len()));
+                let after = sequence.wrapping_add(u32::try_from(head.len()).unwrap_or(0));
+                segments.push(segment(sequence, head));
+                segments.push(segment(after, tail));
+            }
+            _ => segments.push(segment(sequence, payload)),
+        }
+    }
+    Ok(frames(&segments))
+}
+
+#[test]
+fn tls_is_selected_on_registered_and_other_ports_in_both_modes() -> Result<(), String> {
+    for port in [443, 4443, 12345] {
+        let frames = tls_conversation(port, None)?;
+        for desegment in [true, false] {
+            let packets = decode(&frames, desegmenting(desegment));
+            assert_eq!(
+                frames_with(&packets, "tls"),
+                [4, 5, 6, 7, 8, 9, 10, 11],
+                "port {port}, desegmentation {desegment}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_split_tls_record_reassembles_on_other_ports_as_on_a_registered_one() -> Result<(), String> {
+    let handshake_frames = |port: u16| -> Result<(Vec<u64>, Vec<u64>), String> {
+        let packets = decode(&tls_conversation(port, Some(50))?, desegmenting(true));
+        let handshakes = (1..)
+            .zip(&packets)
+            .filter(|(_, packet)| !packet.tree.field_values("tls.handshake.type").is_empty())
+            .map(|(number, _)| number)
+            .collect();
+        Ok((handshakes, frames_with(&packets, "tls")))
+    };
+    let registered = handshake_frames(443)?;
+    assert_eq!(
+        registered.0.first(),
+        Some(&5),
+        "the ClientHello completes in its second segment"
+    );
+    for port in [4443, 12345] {
+        assert_eq!(handshake_frames(port)?, registered, "port {port}");
+    }
+    Ok(())
 }

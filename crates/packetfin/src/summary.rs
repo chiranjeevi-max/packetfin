@@ -103,8 +103,6 @@ pub struct SummaryWriter {
     style: SummaryStyle,
     clock: FrameClock,
     echo_requests: EchoBook,
-    /// The next `-t d` delta is blank after a session reset.
-    suppress_captured_delta: bool,
     line: String,
     color: bool,
 }
@@ -117,7 +115,6 @@ impl SummaryWriter {
             style: SummaryStyle::Text,
             clock: FrameClock::default(),
             echo_requests: EchoBook::default(),
-            suppress_captured_delta: false,
             line: String::with_capacity(160),
             color: false,
         }
@@ -133,8 +130,7 @@ impl SummaryWriter {
     /// a frame in the new one.
     pub fn reset_session(&mut self) {
         if self.options.format == TimeFormat::Delta {
-            self.clock.rewind_captured();
-            self.suppress_captured_delta = true;
+            self.clock.restart_captured();
         }
         self.echo_requests = EchoBook::default();
     }
@@ -238,9 +234,6 @@ impl SummaryWriter {
     /// ICMP layer at all.
     pub fn observe_hidden(&mut self, frame: &Frame, packet: &Packet, observe_hidden: bool) {
         let _ = self.clock.advance(frame.timestamp, false);
-        if std::mem::take(&mut self.suppress_captured_delta) {
-            self.clock.rewind_captured();
-        }
         if observe_hidden
             && packet
                 .protocol_stack
@@ -266,12 +259,7 @@ impl SummaryWriter {
     /// and info values.
     pub fn columns(&mut self, frame: &Frame, packet: &Packet) -> Columns {
         let times = self.clock.advance(frame.timestamp, true);
-        let time = if std::mem::take(&mut self.suppress_captured_delta) {
-            self.clock.rewind_captured();
-            String::new()
-        } else {
-            self.render_time(frame, times)
-        };
+        let time = self.render_time(frame, times);
         let chain = outer_chain(packet);
         let (source, destination) = addresses(packet, &chain);
         let (protocol, info) = protocol_and_info(

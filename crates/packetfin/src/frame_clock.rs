@@ -31,6 +31,8 @@ pub(crate) struct FrameClock {
     first: Option<Timestamp>,
     previous_captured: Option<Timestamp>,
     previous_displayed: Option<Timestamp>,
+    /// The next frame starts a restarted captured-frame chain.
+    restarted: bool,
 }
 
 impl FrameClock {
@@ -41,9 +43,13 @@ impl FrameClock {
         }
     }
 
-    /// Measure the next captured-frame delta from the first frame again.
-    pub(crate) fn rewind_captured(&mut self) {
+    /// Restart the captured-frame chain, as `-M` does.
+    ///
+    /// The next frame has no captured-frame delta, and the frame after it
+    /// measures from the first frame of the file.
+    pub(crate) fn restart_captured(&mut self) {
         self.previous_captured = self.first;
+        self.restarted = true;
     }
 
     /// Advance past a decoded frame and return its reference frames.
@@ -52,8 +58,11 @@ impl FrameClock {
         timestamp: Option<Timestamp>,
         displayed: bool,
     ) -> Option<FrameTimes> {
+        let restarted = std::mem::take(&mut self.restarted);
         let Some(at) = timestamp else {
-            self.previous_captured = None;
+            if !restarted {
+                self.previous_captured = None;
+            }
             if displayed {
                 self.previous_displayed = None;
             }
@@ -62,7 +71,11 @@ impl FrameClock {
         Some(FrameTimes {
             at,
             first: *self.first.get_or_insert(at),
-            previous_captured: self.previous_captured.replace(at),
+            previous_captured: if restarted {
+                None
+            } else {
+                self.previous_captured.replace(at)
+            },
             previous_displayed: if displayed {
                 self.previous_displayed.replace(at)
             } else {
@@ -112,6 +125,19 @@ mod tests {
         let shown = clock.advance(at(4), true);
         assert_eq!(shown.and_then(|times| times.previous_captured), at(2));
         assert_eq!(shown.and_then(|times| times.previous_displayed), at(1));
+    }
+
+    #[test]
+    fn a_restart_skips_one_delta_then_measures_from_the_first_frame() {
+        let mut clock = FrameClock::default();
+        let _ = clock.advance(at(1), true);
+        let _ = clock.advance(at(2), true);
+        clock.restart_captured();
+        let restarted = clock.advance(at(4), true);
+        assert_eq!(restarted.and_then(|times| times.previous_captured), None);
+        assert_eq!(restarted.and_then(|times| times.previous_displayed), at(2));
+        let next = clock.advance(at(7), true);
+        assert_eq!(next.and_then(|times| times.previous_captured), at(1));
     }
 
     #[test]

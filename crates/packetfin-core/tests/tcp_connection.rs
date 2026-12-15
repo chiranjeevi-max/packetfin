@@ -6,6 +6,7 @@
 
 use packetfin_core::capture::{Frame, Timestamp};
 use packetfin_core::decode::DecodeOptions;
+use packetfin_core::tree::Node;
 use packetfin_core::{DecodeSession, Packet, PassMode, RenumberMap, Value, apply_annotations};
 
 const CLIENT: [u8; 4] = [192, 0, 2, 1];
@@ -47,6 +48,11 @@ impl Segment {
             from_client: false,
             ..Self::client(sequence, acknowledgement, flags, payload)
         }
+    }
+
+    fn on_port(mut self, port: u16) -> Self {
+        self.server_port = port;
+        self
     }
 
     fn at(mut self, micros: u32) -> Self {
@@ -144,8 +150,31 @@ fn numbers(packet: &Packet, abbrev: &str) -> Vec<u64> {
 }
 
 fn one_pass(frames: &[Frame]) -> Vec<Packet> {
-    let mut session = DecodeSession::new(DecodeOptions::default());
+    decode(frames, DecodeOptions::default())
+}
+
+fn decode(frames: &[Frame], options: DecodeOptions) -> Vec<Packet> {
+    let mut session = DecodeSession::new(options);
     frames.iter().map(|frame| session.decode(frame)).collect()
+}
+
+fn desegmenting(enabled: bool) -> DecodeOptions {
+    let mut options = DecodeOptions::default();
+    options.preferences.tcp_desegment_tcp_streams = enabled;
+    options
+}
+
+fn has_protocol(node: &Node, name: &str) -> bool {
+    node.protocol.filter_name == name || node.children.iter().any(|child| has_protocol(child, name))
+}
+
+/// Frame numbers whose tree holds a `name` protocol node.
+fn frames_with(packets: &[Packet], name: &str) -> Vec<u64> {
+    (1..)
+        .zip(packets)
+        .filter(|(_, packet)| has_protocol(&packet.tree.frame, name))
+        .map(|(number, _)| number)
+        .collect()
 }
 
 fn two_pass(frames: &[Frame]) -> Vec<Packet> {
@@ -228,4 +257,18 @@ fn a_retransmitted_syn_keeps_the_connection_and_its_query() -> Result<(), String
     assert_eq!(numbers(query, "dns.response_in"), [8]);
     assert_eq!(numbers(response, "dns.response_to"), [4]);
     Ok(())
+}
+
+#[test]
+fn an_empty_segment_reaches_no_payload_decoder() {
+    let packets = decode(
+        &frames(&[
+            Segment::client(999, 0, SYN, &[]).on_port(443),
+            Segment::server(4999, 1000, SYN_ACK, &[]).on_port(443),
+            Segment::client(1000, 5000, ACK, &[]).on_port(443),
+        ]),
+        desegmenting(false),
+    );
+    assert_eq!(frames_with(&packets, "tcp"), [1, 2, 3]);
+    assert!(frames_with(&packets, "tls").is_empty());
 }

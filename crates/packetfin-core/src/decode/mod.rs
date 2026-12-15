@@ -632,6 +632,9 @@ pub(crate) fn dispatch_udp_ports(
 /// carrying plain text) leaves the node list unchanged, and the strict HTTP
 /// start-line check gets the payload afterwards. That check applies on any
 /// port, which is how plain HTTP on 443 or 179 is decoded.
+///
+/// A segment without payload (a bare SYN, ACK or FIN) carries nothing for
+/// an application protocol and reaches no decoder, forced or not.
 pub(crate) fn dispatch_tcp_payload(
     context: &mut DecodeContext<'_>,
     parent: &mut Node,
@@ -641,6 +644,9 @@ pub(crate) fn dispatch_tcp_payload(
     data: &[u8],
     base: usize,
 ) {
+    if data.is_empty() {
+        return;
+    }
     let saved_ports = context.transport_ports;
     let saved_stream = context.tcp_stream;
     let saved_sequence = context.tcp_sequence;

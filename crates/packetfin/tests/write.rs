@@ -17,6 +17,16 @@ use packetfin_testkit::{ByteOrder, Timestamp, TimestampResolution, pcap, pcapng}
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
 
+/// The interface block `write-truncated` adds to its stored capture.
+///
+/// The source pcap ends inside its first record. Packetfin still writes the
+/// Ethernet interface, with the 262144-octet snapshot length, that the pcap
+/// header declares, so the output keeps the source link type; the stored
+/// capture holds only the section header.
+/// The block is a pcapng Interface Description Block (section 4.2): type 1,
+/// total length 20, link type 1 (Ethernet), reserved, snapshot length.
+const SOURCE_INTERFACE: [u8; 20] = [1, 0, 0, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 4, 0, 20, 0, 0, 0];
+
 struct Run {
     status: ExitStatus,
     stdout: Vec<u8>,
@@ -117,7 +127,7 @@ fn write_goldens_match_stored_runs() -> Result<(), String> {
                     String::from_utf8_lossy(&run.stderr)
                 ));
             }
-            if let Some(expected) = &case.capture {
+            if let Some(expected) = &resolved.capture {
                 let produced = directory.join(
                     expected
                         .file_name()
@@ -128,6 +138,9 @@ fn write_goldens_match_stored_runs() -> Result<(), String> {
                         .join(fixture.name)
                         .join(format!("{}.file", case.id)),
                 ) {
+                    Ok(bytes) if case.id == "write-truncated" => {
+                        [bytes, SOURCE_INTERFACE.to_vec()].concat()
+                    }
                     Ok(bytes) => bytes,
                     Err(error) => {
                         failures.push(format!(

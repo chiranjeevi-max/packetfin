@@ -143,7 +143,7 @@ impl SummaryWriter {
     ///
     /// The relative summary time is measured from the first file frame,
     /// even when a read filter skips every earlier frame.
-    pub fn observe_capture_time(&mut self, frame: &Frame) {
+    pub fn observe_skipped(&mut self, frame: &Frame) {
         self.clock.skip(frame.timestamp);
     }
 

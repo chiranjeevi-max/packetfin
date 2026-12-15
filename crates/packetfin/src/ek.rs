@@ -84,7 +84,7 @@ impl<'a> EkWriter<'a> {
     /// Record a frame that the read filter skipped.
     pub fn observe_skipped(&mut self, frame: &Frame) {
         if let Some(summary) = &mut self.summary {
-            summary.observe_capture_time(frame);
+            summary.observe_skipped(frame);
         } else {
             self.clock.skip(frame.timestamp);
         }

@@ -507,7 +507,7 @@ impl PacketSink for PsmlSink {
     }
 
     fn observe_skipped(&mut self, frame: &Frame) {
-        self.formatter.observe_capture_time(frame);
+        self.formatter.observe_skipped(frame);
     }
 
     fn packet(
@@ -626,7 +626,7 @@ impl PacketSink for PsSink<'_> {
     }
 
     fn observe_skipped(&mut self, frame: &Frame) {
-        self.formatter.observe_capture_time(frame);
+        self.formatter.observe_skipped(frame);
     }
 
     fn packet(
@@ -692,7 +692,7 @@ impl PacketSink for SummarySink {
 
     fn observe_skipped(&mut self, frame: &Frame) {
         if let Some(summary) = &mut self.summary {
-            summary.observe_capture_time(frame);
+            summary.observe_skipped(frame);
         }
         if let Some(detail) = &mut self.detail {
             detail.observe_skipped(frame);

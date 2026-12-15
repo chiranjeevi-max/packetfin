@@ -32,8 +32,8 @@ impl PsWriter {
     }
 
     /// Record a frame that the read filter skipped.
-    pub fn observe_capture_time(&mut self, frame: &Frame) {
-        self.summary.observe_capture_time(frame);
+    pub fn observe_skipped(&mut self, frame: &Frame) {
+        self.summary.observe_skipped(frame);
         if let Some(detail) = &mut self.detail {
             detail.observe_skipped(frame);
         }

@@ -550,6 +550,34 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Packetfin's identity string in XML `creator` attributes.
 pub const CREATOR: &str = concat!("packetfin/", env!("CARGO_PKG_VERSION"));
 
+/// Whether any reader of a decoded tree can observe UDP's per-stream
+/// timestamps.
+///
+/// The UDP decoder builds them only on demand, so every reader counts: the
+/// output, which shows the full tree or its selected fields, and each filter
+/// run on the tree. A read or statistics filter must see them whatever the
+/// output prints, or the frames it selects would depend on the printed
+/// columns.
+fn wants_udp_timestamps(
+    full_tree: bool,
+    fields: &[&'static FieldDef],
+    display_filter: Option<&Filter>,
+    write: &WriteOptions,
+    stats: &StatsOptions,
+) -> bool {
+    let filter_fields = [display_filter, write.read_filter.as_ref()]
+        .into_iter()
+        .flatten()
+        .flat_map(|filter| filter.references().0);
+    full_tree
+        || fields
+            .iter()
+            .copied()
+            .chain(filter_fields)
+            .chain(stats.referenced_fields())
+            .any(|field| matches!(field.abbrev, "udp.time_relative" | "udp.time_delta"))
+}
+
 /// Parse command-line arguments left to right.
 ///
 /// Help and version act as soon as they are reached; `-G`
@@ -558,21 +586,6 @@ pub const CREATOR: &str = concat!("packetfin/", env!("CARGO_PKG_VERSION"));
 /// is reported as [`Action::Usage`] or [`Action::Error`]; an unrecognised
 /// option stops parsing with [`Action::Unknown`], and `--` ends option
 /// parsing before [`Action::Argument`] reports a positional argument.
-/// Whether an output can observe UDP's per-stream timestamp fields.
-fn wants_udp_timestamps(
-    full_tree: bool,
-    fields: &[&'static FieldDef],
-    filter_text: Option<&str>,
-) -> bool {
-    full_tree
-        || fields
-            .iter()
-            .any(|field| matches!(field.abbrev, "udp.time_relative" | "udp.time_delta"))
-        || filter_text.is_some_and(|text| {
-            text.contains("udp.time_relative") || text.contains("udp.time_delta")
-        })
-}
-
 pub fn parse(args: &[OsString]) -> Action {
     let mut read_file: Option<PathBuf> = None;
     let mut field_names: Vec<String> = Vec::new();
@@ -1769,8 +1782,13 @@ pub fn parse(args: &[OsString]) -> Action {
             Err(action) => return action,
         };
         let mut decode_options = decode_options;
-        decode_options.udp_timestamps =
-            wants_udp_timestamps(fields.is_empty(), &fields, display_filter_text.as_deref());
+        decode_options.udp_timestamps = wants_udp_timestamps(
+            fields.is_empty(),
+            &fields,
+            display_filter.as_ref(),
+            &write,
+            &stats,
+        );
         return Action::Json(Box::new(JsonOptions {
             input,
             mode,
@@ -1818,8 +1836,13 @@ pub fn parse(args: &[OsString]) -> Action {
         };
         if pdml_requested {
             let mut decode_options = decode_options;
-            decode_options.udp_timestamps =
-                wants_udp_timestamps(fields.is_empty(), &fields, display_filter_text.as_deref());
+            decode_options.udp_timestamps = wants_udp_timestamps(
+                fields.is_empty(),
+                &fields,
+                display_filter.as_ref(),
+                &write,
+                &stats,
+            );
             return Action::Pdml(Box::new(PdmlOptions {
                 input,
                 decode_options,
@@ -1838,7 +1861,7 @@ pub fn parse(args: &[OsString]) -> Action {
         }
         let mut decode_options = decode_options;
         decode_options.udp_timestamps =
-            wants_udp_timestamps(false, &[], display_filter_text.as_deref());
+            wants_udp_timestamps(false, &[], display_filter.as_ref(), &write, &stats);
         return Action::Psml(Box::new(PsmlOptions {
             input,
             time,
@@ -1871,7 +1894,9 @@ pub fn parse(args: &[OsString]) -> Action {
         decode_options.udp_timestamps = wants_udp_timestamps(
             !print_summary && fields.is_empty(),
             &fields,
-            display_filter_text.as_deref(),
+            display_filter.as_ref(),
+            &write,
+            &stats,
         );
         return Action::Ek(Box::new(EkOptions {
             input,
@@ -1912,8 +1937,13 @@ pub fn parse(args: &[OsString]) -> Action {
             None
         };
         let mut decode_options = decode_options;
-        decode_options.udp_timestamps =
-            wants_udp_timestamps(detail.is_some(), &[], display_filter_text.as_deref());
+        decode_options.udp_timestamps = wants_udp_timestamps(
+            detail.is_some(),
+            &[],
+            display_filter.as_ref(),
+            &write,
+            &stats,
+        );
         return Action::Ps(Box::new(PsOptions {
             input,
             time,
@@ -1961,9 +1991,11 @@ pub fn parse(args: &[OsString]) -> Action {
         let implicit_summary = write.file.is_none();
         let mut decode_options = decode_options;
         decode_options.udp_timestamps = wants_udp_timestamps(
-            detail.is_some() || !stats.specs.is_empty(),
+            detail.is_some(),
             &[],
-            display_filter_text.as_deref(),
+            display_filter.as_ref(),
+            &write,
+            &stats,
         );
         return Action::Summary(Box::new(SummaryOptions {
             input,
@@ -2011,7 +2043,7 @@ pub fn parse(args: &[OsString]) -> Action {
         };
 
     decode_options.udp_timestamps =
-        wants_udp_timestamps(false, &fields, display_filter_text.as_deref());
+        wants_udp_timestamps(false, &fields, display_filter.as_ref(), &write, &stats);
     Action::Fields(Box::new(FieldsOptions {
         input,
         fields,
@@ -3616,6 +3648,74 @@ mod tests {
                 .display_filter
                 .is_some()
         );
+    }
+
+    /// Whether a capture action builds UDP's per-stream timestamps.
+    fn builds_udp_timestamps(args: &[&str]) -> Option<bool> {
+        let options = match parse(args) {
+            Action::Fields(options) => options.decode_options,
+            Action::Summary(options) => options.decode_options,
+            Action::Json(options) => options.decode_options,
+            Action::Pdml(options) => options.decode_options,
+            Action::Psml(options) => options.decode_options,
+            Action::Ek(options) => options.decode_options,
+            Action::Ps(options) => options.decode_options,
+            _ => return None,
+        };
+        Some(options.udp_timestamps)
+    }
+
+    #[test]
+    fn every_filter_that_names_udp_timestamps_builds_them() {
+        let outputs: [&[&str]; 7] = [
+            &["-T", "fields", "-e", "frame.number"],
+            &[],
+            &["-T", "psml"],
+            &["-T", "json", "-e", "frame.number"],
+            &["-T", "pdml", "-e", "frame.number"],
+            &["-T", "ek", "-e", "frame.number"],
+            &["-T", "ps"],
+        ];
+        let readers: [&[&str]; 4] = [
+            &["-Y", "udp.time_relative >= 0"],
+            &["-2", "-R", "udp.time_delta >= 0"],
+            &["-z", "io,phs,udp.time_relative"],
+            &["-z", "io,stat,0,MAX(udp.time_delta)udp.time_delta"],
+        ];
+        for output in outputs {
+            let mut base = output.to_vec();
+            base.extend_from_slice(&["-r", "capture.pcap"]);
+            assert_eq!(builds_udp_timestamps(&base), Some(false), "{base:?}");
+            let mut unrelated = base.clone();
+            unrelated.extend_from_slice(&["-2", "-R", "udp", "-z", "io,phs,udp.port == 53"]);
+            assert_eq!(
+                builds_udp_timestamps(&unrelated),
+                Some(false),
+                "{unrelated:?}"
+            );
+            for reader in readers {
+                let mut args = base.clone();
+                args.extend_from_slice(reader);
+                assert_eq!(builds_udp_timestamps(&args), Some(true), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn outputs_that_print_udp_timestamps_build_them() {
+        for output in [
+            &["-T", "fields", "-e", "udp.time_relative"][..],
+            &["-V"],
+            &["-T", "json"],
+            &["-T", "pdml"],
+            &["-T", "ek"],
+            &["-T", "ps", "-V"],
+            &["-T", "json", "-e", "udp.time_delta"],
+        ] {
+            let mut args = output.to_vec();
+            args.extend_from_slice(&["-r", "capture.pcap"]);
+            assert_eq!(builds_udp_timestamps(&args), Some(true), "{args:?}");
+        }
     }
 
     #[test]

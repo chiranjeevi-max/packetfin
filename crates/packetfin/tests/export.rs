@@ -247,6 +247,53 @@ fn a_display_filter_does_not_restrict_export() {
 }
 
 #[test]
+fn a_two_pass_read_filter_exports_only_selected_frames() {
+    // Rejected frames still feed reassembly and request matching, but only
+    // a message in a selected frame is exported. A body without a usable
+    // name takes the number its frame displays under the selection.
+    let capture = fixture_path("http-objects.pcap");
+    let requests = vec!["malformed".to_string(), "post-target".to_string()];
+    let mut responses: Vec<String> = [
+        "%2f",
+        "CON",
+        "a",
+        "abs.txt",
+        "cd.txt",
+        "chunked.txt",
+        "dir",
+        "dup(1).txt",
+        "dup(2).txt",
+        "dup.txt",
+        "empty-chunked.txt",
+        "file.",
+        "gz.txt",
+        "name.txt",
+        "normal.txt",
+        "object25.text%2fplain",
+        "object7.text%2fhtml",
+        "object8",
+        "object9.",
+        "post-target",
+        "raw%5cback%5cslash.txt",
+        "x%3fq=1#frag",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    responses.push(format!("{}.txt", "L".repeat(251)));
+    responses.push(format!("{}.gz", "e".repeat(252)));
+    responses.sort();
+    for (filter, expected) in [("http.request", requests), ("http.response", responses)] {
+        let directory = scratch("two-pass-selection");
+        let directory_text = directory.to_string_lossy().into_owned();
+        let run = run_export(&capture, &directory_text, &["-2", "-R", filter]);
+        assert_eq!(run.status.code(), Some(0), "{filter}");
+        assert_eq!(exported_names(&directory), expected, "{filter}");
+        cleanup(&directory);
+    }
+}
+
+#[test]
 fn every_output_mode_exports_the_same_objects() {
     let capture = fixture_path("http-objects.pcap");
     let modes: [&[&str]; 4] = [

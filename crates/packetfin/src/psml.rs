@@ -30,9 +30,9 @@ impl PsmlWriter {
         self.summary.reset_session();
     }
 
-    /// Seed the summary time baseline from a skipped frame.
-    pub fn observe_capture_time(&mut self, frame: &Frame) {
-        self.summary.observe_capture_time(frame);
+    /// Record a frame that the read filter skipped.
+    pub fn observe_skipped(&mut self, frame: &Frame) {
+        self.summary.observe_skipped(frame);
     }
 
     /// Prepare a writer for the selected `-t`/`-u` options.

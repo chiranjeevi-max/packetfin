@@ -43,6 +43,7 @@ use std::mem::size_of;
 use self::http1::{FramedMessage, Http1Framer, start_line};
 use super::HttpMessageFrame;
 use super::SessionState;
+use super::annotations::AnnotationStore;
 use super::budget::StateValue;
 use super::conversation::ConversationKey;
 use crate::capture::Timestamp;
@@ -208,6 +209,22 @@ pub(crate) struct TlsConversation {
 impl StateValue for TlsConversation {
     fn state_bytes(&self) -> usize {
         self.frames.capacity().saturating_mul(size_of::<u32>())
+    }
+}
+
+impl TlsConversation {
+    /// Label every frame of the conversation with its final version, the
+    /// label a recording pass hands to the output pass.
+    pub(crate) fn label_frames(&self, annotations: &mut AnnotationStore) {
+        let Some(version) = self.final_version.or(self.version) else {
+            return;
+        };
+        if version == 0 {
+            return;
+        }
+        for frame in &self.frames {
+            annotations.set_tls_version(u64::from(*frame), version);
+        }
     }
 }
 
@@ -593,6 +610,35 @@ impl SessionState {
                 first_file,
             },
         );
+    }
+
+    /// Drop the TLS state one TCP connection built: its record flow and
+    /// session keys, partial handshake messages, undecided plaintext and its
+    /// `tls.stream` and version record.
+    ///
+    /// The record's frames take their final version label now, as they would
+    /// at the end of a recording pass, so the next connection on the same
+    /// ports gets a stream number and version of its own. The session cache
+    /// that resumption draws on is not per connection and stays.
+    pub(super) fn forget_tls_connection(&mut self, conversation: ConversationKey) {
+        if let Some(record) = self
+            .tls
+            .take_for_conversation(&mut self.budget, &conversation)
+        {
+            record.label_frames(&mut self.annotations);
+        }
+        self.tls_flows
+            .take_for_conversation(&mut self.budget, &conversation);
+        for direction in 0..=1 {
+            let key = TlsHandshakeKey {
+                conversation,
+                direction,
+            };
+            self.tls_handshake
+                .take_for_conversation(&mut self.budget, &key);
+        }
+        self.tls_plaintext
+            .take_for_conversation(&mut self.budget, &TlsPlaintextKey { conversation });
     }
 
     /// Append decrypted application bytes and frame the complete HTTP PDUs.

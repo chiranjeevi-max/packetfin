@@ -1,17 +1,16 @@
 //! End-to-end tests for `-Y` display filters.
 //!
-//! Every golden case whose id starts with `filter` runs the built binary and
+//! Every golden case the filter suite owns runs the built binary and
 //! compares stdout and the exit status with the golden output.
 //! The remaining tests pin the error position, the `-c` read-before-filter
 //! semantics and the option forms.
 
 use std::ffi::OsString;
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 
 use packetfin_testkit::fixtures;
-use packetfin_testkit::golden;
+use packetfin_testkit::golden::{self, Suite};
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
 
@@ -81,55 +80,7 @@ fn error_line(stderr: &str) -> Option<(&str, &str)> {
 
 #[test]
 fn filter_cases_match_stored_goldens() -> Result<(), String> {
-    let mut failures = Vec::new();
-    for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            if !case.id.starts_with("filter") {
-                continue;
-            }
-            let relative = fixture.relative_path();
-            let absolute = fixture_path(fixture);
-            let args: Vec<OsString> = case
-                .args
-                .iter()
-                .map(|argument| {
-                    if argument == &relative {
-                        absolute.as_os_str().to_owned()
-                    } else if !std::path::Path::new(argument).is_absolute()
-                        && let Some(rest) = argument.strip_prefix("tests/fixtures/")
-                    {
-                        packetfin_testkit::golden::fixtures_dir()
-                            .join(rest)
-                            .into_os_string()
-                    } else if !std::path::Path::new(argument).is_absolute()
-                        && let Some((prefix, rest)) = argument.split_once("tests/fixtures/")
-                    {
-                        let mut resolved = OsString::from(prefix);
-                        resolved.push(packetfin_testkit::golden::fixtures_dir().join(rest));
-                        resolved
-                    } else {
-                        OsString::from(argument.clone())
-                    }
-                })
-                .collect();
-            let run = run(&args);
-            let status = run.status.code().unwrap_or(-1);
-            if let Err(message) =
-                golden::compare_golden_stdout_status(fixture.name, case.id, &run.stdout, status)
-            {
-                failures.push(message);
-            }
-        }
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        let mut writer = std::io::stdout();
-        for failure in &failures {
-            let _ = writeln!(writer, "{failure}");
-        }
-        Err(format!("{} filter golden case(s) differ", failures.len()))
-    }
+    golden::compare_owned_cases(Suite::Filter, BIN)
 }
 
 #[test]
@@ -396,4 +347,38 @@ fn relative_time_arithmetic_scales_a_scalar_operand_in_seconds() {
     assert_eq!(doubled.lines().next(), Some("2"), "doubled delta");
     assert_eq!(doubled.lines().last(), Some("62"), "doubled delta");
     assert_eq!(doubled.lines().count(), 61, "doubled delta");
+}
+
+#[test]
+fn a_read_filter_selects_the_same_frames_whatever_is_printed() {
+    let Some(path) = fixtures::all()
+        .iter()
+        .find(|fixture| fixture.name == "routing-bfd")
+        .map(fixture_path)
+    else {
+        eprintln!("no routing-bfd fixture");
+        std::process::exit(1);
+    };
+    let selected = |output: &[&str]| -> String {
+        let mut args: Vec<OsString> = [
+            "-n",
+            "-2",
+            "-R",
+            "udp.time_relative >= 0 && udp.time_delta >= 0",
+        ]
+        .iter()
+        .chain(output)
+        .map(OsString::from)
+        .collect();
+        args.push(OsString::from("-r"));
+        args.push(path.clone().into_os_string());
+        let run = run(&args);
+        assert_eq!(run.status.code(), Some(0), "{output:?}");
+        String::from_utf8_lossy(&run.stdout).into_owned()
+    };
+    // Every one of the ten datagrams has stream timestamps, whether or not
+    // the output prints them.
+    let numbers: String = (1..=10).map(|number| format!("{number}\n")).collect();
+    assert_eq!(selected(&["-T", "fields", "-e", "frame.number"]), numbers);
+    assert_eq!(selected(&[]).lines().count(), 10);
 }

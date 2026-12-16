@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 
 use packetfin_testkit::fixtures;
-use packetfin_testkit::golden;
+use packetfin_testkit::golden::{self, Suite};
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
 
@@ -67,36 +67,26 @@ fn text(bytes: &[u8]) -> String {
 #[test]
 fn stats_cases_match_stored_goldens() -> Result<(), String> {
     let mut failures = Vec::new();
-    for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            if !(case.id.starts_with("stats")
-                || case.id.starts_with("follow")
-                || case.id.starts_with("dns-tree")
-                || case.id.starts_with("http-tree")
-                || case.id == "tls-streams")
-            {
-                continue;
-            }
-            let relative = fixture.relative_path();
-            let absolute = fixture_path(fixture);
-            let args: Vec<OsString> = case
-                .args
-                .iter()
-                .map(|argument| {
-                    if argument == &relative {
-                        absolute.as_os_str().to_owned()
-                    } else {
-                        OsString::from(argument.clone())
-                    }
-                })
-                .collect();
-            let run = run(&args);
-            let status = run.status.code().unwrap_or(-1);
-            if let Err(message) =
-                golden::compare_golden_stdout_status(fixture.name, case.id, &run.stdout, status)
-            {
-                failures.push(message);
-            }
+    for (fixture, case) in golden::owned_cases(Suite::Stats) {
+        let relative = fixture.relative_path();
+        let absolute = fixture_path(fixture);
+        let args: Vec<OsString> = case
+            .args
+            .iter()
+            .map(|argument| {
+                if argument == &relative {
+                    absolute.as_os_str().to_owned()
+                } else {
+                    OsString::from(argument.clone())
+                }
+            })
+            .collect();
+        let run = run(&args);
+        let status = run.status.code().unwrap_or(-1);
+        if let Err(message) =
+            golden::compare_golden_stdout_status(fixture.name, case.id, &run.stdout, status)
+        {
+            failures.push(message);
         }
     }
     if failures.is_empty() {
@@ -145,6 +135,41 @@ fn help_lists_the_supported_statistics() {
         assert!(stderr.lines().any(|line| line.trim() == name), "{name}");
     }
     assert!(!stderr.contains("follow,dccp"), "{stderr}");
+}
+
+#[test]
+fn a_statistics_filter_counts_the_same_frames_in_every_output_mode() {
+    let path = fixture_path(stats_fixture("routing-bfd"));
+    let table = |output: &[&str]| -> String {
+        let mut args: Vec<OsString> = ["-n", "-q", "-z", "io,phs,udp.time_relative"]
+            .iter()
+            .chain(output)
+            .map(OsString::from)
+            .collect();
+        args.push(OsString::from("-r"));
+        args.push(path.clone().into_os_string());
+        let run = run(&args);
+        assert_eq!(run.status.code(), Some(0), "{output:?}");
+        // Field output still prints its rows under -q; the table follows.
+        let stdout = text(&run.stdout);
+        let start = stdout.find("\n=").unwrap_or(stdout.len());
+        stdout.get(start..).unwrap_or_default().to_string()
+    };
+    let summary = table(&[]);
+    assert!(
+        summary.lines().any(|line| line
+            .split_whitespace()
+            .eq(["udp", "frames:10", "bytes:682"])),
+        "{summary}"
+    );
+    for output in [
+        &["-T", "fields", "-e", "frame.number"][..],
+        &["-T", "psml"],
+        &["-T", "json", "-e", "frame.number"],
+        &["-T", "ek", "-e", "frame.number"],
+    ] {
+        assert_eq!(table(output), summary, "{output:?}");
+    }
 }
 
 #[test]

@@ -4,6 +4,9 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use crate::fixtures::{self, Fixture, GoldenCase};
 
 /// The stored expected output of one golden case.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +36,320 @@ pub fn fixtures_dir() -> PathBuf {
 pub fn golden_dir() -> PathBuf {
     repo_root().join("tests/golden")
 }
+
+/// The test that compares a registered golden case with its stored output.
+///
+/// [`owner`] gives every case exactly one suite. A suite's test takes its
+/// cases from [`owned_cases`] and compares every one of them, so a new case
+/// can be neither skipped nor claimed by two tests. Unless a variant says
+/// otherwise, the comparison covers stdout and the exit status; stderr is
+/// left out because diagnostics use Packetfin's own wording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Suite {
+    /// `-T fields` output.
+    Fields,
+    /// Summary lines.
+    Summary,
+    /// Read and display filters.
+    Filter,
+    /// `-V` and `-O` trees.
+    Detail,
+    /// `-x` hex dumps.
+    Hexdump,
+    /// `-P` and `-S` with other print options.
+    Print,
+    /// `-T json` and `-T jsonraw`.
+    Json,
+    /// PDML and PSML, with the producer identity and generation time
+    /// normalized.
+    Xml,
+    /// PDML lines of the named flag fields; the rest of the tree has
+    /// recorded output-model differences.
+    PdmlMask,
+    /// PDML lines of the named string fields.
+    PdmlEscape,
+    /// PDML protocol nesting around IPv6 extension headers.
+    PdmlPlacement,
+    /// `-T tabs`, and EK limited by `-e` or `-P`: stdout and status, byte
+    /// for byte.
+    TabsEk,
+    /// EK documents compared one by one after parsing, because the stored
+    /// documents keep hash key order.
+    EkTree,
+    /// The layer set and named layers of one EK document.
+    EkLayers,
+    /// The `_raw` protocol extents of one EK document.
+    EkExtents,
+    /// The layer set of an EK document with a quoted header, and the
+    /// header's nesting inside the ICMP layer; the layers themselves carry
+    /// recorded output-model differences.
+    EkQuoted,
+    /// The layer set and transport layer of an EK document whose transport
+    /// follows IPv6 extension headers.
+    EkPlacement,
+    /// PostScript text records; the prolog is Packetfin's own.
+    Ps,
+    /// `-z` statistics and follow streams.
+    Stats,
+    /// Capture writing: stdout and status, and the written capture after
+    /// normalizing writer identity.
+    Write,
+}
+
+/// The suite that owns a case, or `None` for a case id no suite expects.
+pub fn owner(case: &str) -> Option<Suite> {
+    let suite = match case {
+        "pdml-escape" => Suite::PdmlEscape,
+        "pdml-placement" | "pdml-j-udp" | "pdml-expand-udp" => Suite::PdmlPlacement,
+        "ek-p" | "ek-empty" | "ek-link-fields-two-pass" => Suite::TabsEk,
+        "ek-comments-mask" | "ek-comments-expand" | "ek-x-data" => Suite::EkLayers,
+        "ek-x-extents" => Suite::EkExtents,
+        "ek-quoted" => Suite::EkQuoted,
+        "ek-placement" => Suite::EkPlacement,
+        "ek-j-udp" | "ek-expand-udp" => Suite::EkTree,
+        "ps" => Suite::Ps,
+        "tls-streams" => Suite::Stats,
+        _ if case.starts_with("ps-") => Suite::Ps,
+        _ if case.starts_with("pdml-mask-") => Suite::PdmlMask,
+        _ if case.starts_with("pdml") || case.starts_with("psml") => Suite::Xml,
+        _ if case.starts_with("ek-tree") => Suite::EkTree,
+        _ if case.starts_with("ek-e-") || case.starts_with("tabs") => Suite::TabsEk,
+        _ if case.starts_with("json") => Suite::Json,
+        _ if case.starts_with("summary") => Suite::Summary,
+        _ if case.starts_with("filter") => Suite::Filter,
+        _ if case.starts_with("detail") => Suite::Detail,
+        _ if case.starts_with("hexdump") => Suite::Hexdump,
+        _ if case.starts_with("print-") || case.starts_with("sep-") => Suite::Print,
+        _ if ["stats", "follow", "dns-tree", "http-tree"]
+            .iter()
+            .any(|prefix| case.starts_with(prefix)) =>
+        {
+            Suite::Stats
+        }
+        _ if case.starts_with("write-") => Suite::Write,
+        _ if FIELD_CASES.contains(&case) => Suite::Fields,
+        _ => return None,
+    };
+    Some(suite)
+}
+
+/// Every registered case `suite` owns, with its fixture.
+pub fn owned_cases(suite: Suite) -> impl Iterator<Item = (&'static Fixture, GoldenCase)> {
+    fixtures::all().iter().flat_map(move |fixture| {
+        fixture
+            .cases()
+            .into_iter()
+            .filter(move |case| owner(case.id) == Some(suite))
+            .map(move |case| (fixture, case))
+    })
+}
+
+/// Run every case `suite` owns with `program`, and compare its stdout and
+/// exit status with the stored output.
+///
+/// This is the whole check for a suite whose [`Suite`] variant names no
+/// other policy. The program runs from [`repo_root`], where the cases'
+/// fixture paths resolve, with stdin closed. Every case runs first, and
+/// each one that differs is reported with its stderr, so one failing run
+/// lists them all.
+pub fn compare_owned_cases(suite: Suite, program: &str) -> Result<(), String> {
+    let cases: Vec<_> = owned_cases(suite).collect();
+    if cases.is_empty() {
+        return Err(format!("no {suite:?} golden case was compared"));
+    }
+    let mut failures = Vec::new();
+    for (fixture, case) in &cases {
+        let output = Command::new(program)
+            .args(&case.args)
+            .current_dir(repo_root())
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("cannot run {program}: {error}"))?;
+        let status = output.status.code().unwrap_or(-1);
+        if let Err(message) =
+            compare_golden_stdout_status(fixture.name, case.id, &output.stdout, status)
+        {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            failures.push(format!("{message}\n  stderr: {}", stderr.trim_end()));
+        }
+    }
+    if failures.is_empty() {
+        return Ok(());
+    }
+    for failure in &failures {
+        eprintln!("{failure}");
+    }
+    Err(format!(
+        "{} of {} {suite:?} golden cases differ",
+        failures.len(),
+        cases.len()
+    ))
+}
+
+/// `-T fields` case ids, listed so a new case id must choose its suite.
+const FIELD_CASES: &[&str] = &[
+    "frame-fields",
+    "lldp-8023-fields",
+    "interface-fields",
+    "eth-fields",
+    "link-fields",
+    "arp-fields",
+    "ip-fields",
+    "ip-option-fields",
+    "ip-checksum-fields",
+    "tso-fields",
+    "tso-checksum",
+    "tso-truncated-fields",
+    "tso-truncated-checksum",
+    "ipv6-fields",
+    "fragment-fields",
+    "ipv6-fragment-fields",
+    "fragment-fields-defragment-off",
+    "ipv6-fragment-fields-defragment-off",
+    "udp-fields",
+    "udp-time-fields",
+    "udp-checksum-fields",
+    "dns-fields",
+    "dns-link-fields",
+    "dns-link-fields-two-pass",
+    "dns-link-fields-r-queries",
+    "dns-link-fields-r-responses",
+    "dns-link-fields-r-c2",
+    "dns-link-fields-c1",
+    "dns-link-fields-c2",
+    "dns-link-fields-c3",
+    "dns-link-fields-m1",
+    "dns-link-fields-m2",
+    "dns-link-fields-m3",
+    "dns-link-r-literal",
+    "dns-link-r-literal-rejected",
+    "dns-link-r-retrans-literal",
+    "dns-link-missing-two-pass",
+    "dns-link-truncated-one-pass",
+    "dns-link-truncated-two-pass",
+    "dns-tcp-fields",
+    "http-fields",
+    "tls-fields",
+    "bgp-fields",
+    "tls-edge-fields",
+    "http-edge-fields",
+    "bgp-overlong-fields",
+    "http2-fields",
+    "http2-links",
+    "decode-as",
+    "decode-as-summary",
+    "syslog-fields",
+    "sflow-fields",
+    "cflow-fields",
+    "cflow-fields-before-refresh",
+    "cflow-fields-before-withdrawal-data",
+    "snmp-fields",
+    "dhcp-fields",
+    "dhcpv6-fields",
+    "ntp-fields",
+    "tcp-fields",
+    "tcp-option-fields",
+    "tcp-checksum-fields",
+    "sack-relative",
+    "stream-fields",
+    "analysis-fields",
+    "analysis-absolute",
+    "analysis-disabled",
+    "analysis-no-tracking",
+    "analysis-no-timestamps",
+    "desegment-disabled",
+    "window-fields",
+    "window-default-scaling",
+    "syn-option-absent",
+    "relative-false",
+    "reassembly-fields",
+    "split-fields",
+    "fin-fields",
+    "dns-split-fields",
+    "http-split-fields",
+    "tls-split-fields",
+    "bgp-split-fields",
+    "link-fields-two-pass",
+    "link-fields-two-pass-r",
+    "link-fields-two-pass-json",
+    "link-fields-two-pass-r-requests",
+    "link-fields-two-pass-c2",
+    "icmp-fields",
+    "icmp-quoted-fields",
+    "icmpv6-fields",
+    "icmpv6-nd-fields",
+    "icmpv6-quoted-fields",
+    "icmpv6-options-fields",
+    "lldp-fields",
+    "stp-fields",
+    "lacp-fields",
+    "marker-fields",
+    "slow-fields",
+    "llc-fields",
+    "gre-fields",
+    "erspan-fields",
+    "vxlan-fields",
+    "geneve-fields",
+    "mpls-fields",
+    "ip-tunnel-fields",
+    "ospf-fields",
+    "ospf3-fields",
+    "vrrp-fields",
+    "bfd-fields",
+    "header-bom",
+    "field-defaults",
+    "field-escape-off",
+    "field-quote-double",
+    "field-quote-single",
+    "field-separator-comma",
+    "field-separator-space",
+    "field-aggregator-space",
+    "field-occurrence-first",
+    "field-occurrence-last",
+    "field-header",
+    "field-bom",
+    "field-header-bom",
+    "field-escape-off-quote-double",
+    "field-escape-off-quote-single",
+    "field-aggregator-tab",
+    "field-backslash-aggregator",
+    "field-backslash-separator",
+    "field-duplicates",
+    "field-count-one",
+    "field-count-two",
+    "field-count-over",
+    "field-flush",
+    "field-quiet",
+    "field-only-errors",
+    "field-quiet-flush",
+    "field-invalid-option",
+    "field-invalid-value",
+    "field-invalid-separator",
+    "field-count-zero",
+    "field-count-negative",
+    "field-count-text",
+    "eth-names-fields",
+    "eth-names-fields-n",
+    "udp-names-ports-fields",
+    "ip-names-nrb-fields",
+    "ip-names-hosts-fields",
+    "ip-names-dns-fields",
+    "ip-names-sni-fields",
+    "decode-as-tcp-dns-fields",
+    "decode-as-range-fields",
+    "decode-as-length-fields",
+    "decode-as-data-fields",
+    "decode-as-last-wins-fields",
+    "decode-as-reject-fields",
+    "decode-as-heuristic-off-fields",
+    "decode-as-heuristic-on-fields",
+    "cflow-prefs-fields",
+    "cflow-default-fields",
+    "ipv6-ext-forced-data-fields",
+    "ipv6-ext-forced-hopopts-fields",
+    "decode-as-overlap-fields",
+    "http-body",
+];
 
 /// Load the stored stdout, stderr and exit status for one fixture case.
 pub fn load(fixture: &str, case: &str) -> Result<Golden, String> {
@@ -340,4 +657,26 @@ fn replace_attribute(line: &str, name: &str, value: &str) -> String {
     replaced.push_str(value);
     replaced.push_str(&line[value_end..]);
     replaced
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FIELD_CASES, Fixture, Suite, fixtures, owner};
+
+    #[test]
+    fn every_listed_field_case_is_registered_and_reaches_the_fields_suite_once() {
+        let registered: Vec<_> = fixtures::all()
+            .iter()
+            .flat_map(Fixture::cases)
+            .map(|case| case.id)
+            .collect();
+        for (index, case) in FIELD_CASES.iter().enumerate() {
+            assert!(registered.contains(case), "{case} is not a registered case");
+            assert_eq!(owner(case), Some(Suite::Fields), "{case}");
+            assert!(
+                !FIELD_CASES.get(..index).unwrap_or_default().contains(case),
+                "{case} is listed twice"
+            );
+        }
+    }
 }

@@ -1579,6 +1579,7 @@ fn add_continuation(
         });
     }
     if !context.quoted
+        && !context.observe_only
         && let Some(sink) = context.objects.as_deref_mut()
     {
         let name = match context.http_last_uri.as_deref() {
@@ -1600,13 +1601,15 @@ fn add_continuation(
 /// falls back to `object<frame>.<media type>` when no request is known.
 /// Content-Length zero is not an object, while a completed chunked body is
 /// exported even when its dechunked length is zero. A malformed-header
-/// continuation exports as file data, and quoted headers never export.
+/// continuation exports as file data. Quoted headers never export, and
+/// neither does a frame the read filter rejected: its body is reassembled
+/// and tracked like any other, but only selected frames are exported.
 fn export_object(
     context: &mut DecodeContext<'_>,
     message: &HttpMessage,
     matched: Option<&crate::state::HttpRequestInfo>,
 ) {
-    if context.quoted {
+    if context.quoted || context.observe_only {
         return;
     }
     let Some(body) = message.body.as_ref().filter(|body| body.exportable) else {

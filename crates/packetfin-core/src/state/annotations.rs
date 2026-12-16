@@ -1,4 +1,4 @@
-//! Per-frame cross-pass annotations and output renumbering.
+//! Per-frame cross-pass annotations.
 //!
 //! A two-pass run records links between frames in pass one and replays them
 //! in pass two. Records are indexed by file frame number and hold both
@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::mem::size_of;
 
+use super::RenumberMap;
 use crate::decode::{Packet, http2};
 use crate::fields;
 use crate::tree::{ExpertInfo, Field, Group, Node, Range, Severity, Value};
@@ -340,48 +341,6 @@ impl AnnotationStore {
         }
         self.frames.resize(needed, FrameAnnotation::default());
         true
-    }
-}
-
-/// Map a file frame number to the number pass two displays.
-///
-/// Frames that pass the read filter are numbered consecutively, so a
-/// reference to a frame the filter did not accept still takes the position
-/// it would have had (`1 + accepted frames before it`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RenumberMap {
-    accepted: Vec<u32>,
-}
-
-impl RenumberMap {
-    /// Build a map from sorted, deduplicated file frame numbers.
-    ///
-    /// Pass one already produces them in order; the two-pass driver uses this
-    /// to keep the selection without a second copy.
-    pub fn from_sorted(accepted: Vec<u32>) -> Self {
-        Self { accepted }
-    }
-
-    /// Build a map from the file frame numbers pass one accepted.
-    pub fn new(accepted: impl IntoIterator<Item = u64>) -> Self {
-        let mut numbers: Vec<u32> = accepted
-            .into_iter()
-            .map(|number| u32::try_from(number).unwrap_or(u32::MAX))
-            .collect();
-        numbers.sort_unstable();
-        numbers.dedup();
-        Self { accepted: numbers }
-    }
-
-    /// The displayed number for a one-based file frame number.
-    pub fn output(&self, file_frame: u32) -> u32 {
-        let before = self.accepted.partition_point(|number| *number < file_frame);
-        u32::try_from(before).unwrap_or(u32::MAX).saturating_add(1)
-    }
-
-    /// File frame numbers pass one accepted, in order.
-    pub fn accepted(&self) -> &[u32] {
-        &self.accepted
     }
 }
 
@@ -1139,16 +1098,6 @@ mod tests {
                 .tls_handshake_reassembled_in,
             8
         );
-    }
-
-    #[test]
-    fn renumbering_counts_only_accepted_frames_before_the_reference() {
-        let map = RenumberMap::new([2, 4]);
-        assert_eq!(map.output(1), 1);
-        assert_eq!(map.output(2), 1);
-        assert_eq!(map.output(3), 2);
-        assert_eq!(map.output(4), 2);
-        assert_eq!(map.output(5), 3);
     }
 
     #[test]

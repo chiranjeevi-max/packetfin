@@ -17,6 +17,7 @@ use packetfin_core::{
 
 use crate::cli::CREATOR;
 use crate::detail::{self, Scope, child_scope};
+use crate::frame_clock::{FrameClock, FrameTimes};
 use crate::json::{
     ProtocolFilter, colon_hex, group_value, hex_lower, relative_time, severity_value,
 };
@@ -65,8 +66,8 @@ enum AttrValue {
     Bytes(Bytes),
 }
 
-/// Frame timing values that depend on the frames read and displayed so far.
-struct FrameTimes {
+/// One frame's relative and delta times, as values and as display text.
+struct TimeText {
     relative: String,
     relative_human: String,
     delta: Option<String>,
@@ -75,14 +76,25 @@ struct FrameTimes {
     delta_displayed_human: Option<String>,
 }
 
+fn time_text(times: FrameTimes) -> TimeText {
+    let delta = |previous: Timestamp| relative_time(times.at, previous);
+    let human = |previous: Timestamp| detail::delta(previous, times.at);
+    TimeText {
+        relative: delta(times.first),
+        relative_human: human(times.first),
+        delta: times.previous_captured.map(delta),
+        delta_human: times.previous_captured.map(human),
+        delta_displayed: times.previous_displayed.map(delta),
+        delta_displayed_human: times.previous_displayed.map(human),
+    }
+}
+
 /// Streaming `-T pdml` writer for one invocation.
 pub struct PdmlWriter<'a> {
     filter: Option<&'a ProtocolFilter>,
     /// Requested `-e` fields; empty means the whole tree.
     fields: &'a [&'static FieldDef],
-    first_timestamp: Option<Timestamp>,
-    previous_captured: Option<Timestamp>,
-    previous_displayed: Option<Timestamp>,
+    clock: FrameClock,
     started: bool,
     link_type: u32,
     text: RecordBuffer,
@@ -98,9 +110,7 @@ impl<'a> PdmlWriter<'a> {
         Self {
             filter,
             fields,
-            first_timestamp: None,
-            previous_captured: None,
-            previous_displayed: None,
+            clock: FrameClock::default(),
             started: false,
             link_type: 0,
             text: RecordBuffer::new(),
@@ -136,12 +146,17 @@ impl<'a> PdmlWriter<'a> {
         writer.write_all(line.as_bytes())
     }
 
+    /// Record a frame that the read filter skipped.
+    pub fn observe_skipped(&mut self, frame: &Frame) {
+        self.clock.skip(frame.timestamp);
+    }
+
     /// Record a frame that the display filter hides.
     ///
     /// Hidden frames still advance the captured-frame delta used by later
     /// frames, but not the displayed-frame delta.
     pub fn observe_hidden(&mut self, frame: &Frame) {
-        self.advance(frame.timestamp, false);
+        let _ = self.clock.advance(frame.timestamp, false);
     }
 
     /// Write one displayed packet.
@@ -151,7 +166,7 @@ impl<'a> PdmlWriter<'a> {
         frame: &Frame,
         packet: &Packet,
     ) -> io::Result<()> {
-        let times = self.advance(frame.timestamp, true);
+        let times = self.clock.advance(frame.timestamp, true).map(time_text);
         self.link_type = frame.link_type;
         self.resolution = packet.resolution;
         self.malformed_pos = malformed_anchor(packet);
@@ -174,54 +189,6 @@ impl<'a> PdmlWriter<'a> {
         }
     }
 
-    fn advance(&mut self, timestamp: Option<Timestamp>, displayed: bool) -> Option<FrameTimes> {
-        let Some(timestamp) = timestamp else {
-            self.previous_captured = None;
-            self.previous_displayed = None;
-            return None;
-        };
-        let (relative, relative_human) = match self.first_timestamp {
-            Some(first) => (
-                relative_time(timestamp, first),
-                detail::delta(first, timestamp),
-            ),
-            None => {
-                self.first_timestamp = Some(timestamp);
-                ("0.000000000".to_string(), "0.000000000 seconds".to_string())
-            }
-        };
-        let delta = self
-            .previous_captured
-            .map(|previous| relative_time(timestamp, previous));
-        let delta_human = self
-            .previous_captured
-            .map(|previous| detail::delta(previous, timestamp));
-        let delta_displayed = if displayed {
-            self.previous_displayed
-                .map(|previous| relative_time(timestamp, previous))
-        } else {
-            None
-        };
-        let delta_displayed_human = if displayed {
-            self.previous_displayed
-                .map(|previous| detail::delta(previous, timestamp))
-        } else {
-            None
-        };
-        self.previous_captured = Some(timestamp);
-        if displayed {
-            self.previous_displayed = Some(timestamp);
-        }
-        Some(FrameTimes {
-            relative,
-            relative_human,
-            delta,
-            delta_human,
-            delta_displayed,
-            delta_displayed_human,
-        })
-    }
-
     fn state(&self) -> ChildState<'a> {
         match self.filter {
             Some(filter) => ChildState::Active(filter),
@@ -240,7 +207,7 @@ impl<'a> PdmlWriter<'a> {
         }
     }
 
-    fn write_packet_block(&mut self, frame: &Frame, packet: &Packet, times: Option<&FrameTimes>) {
+    fn write_packet_block(&mut self, frame: &Frame, packet: &Packet, times: Option<&TimeText>) {
         if self.color
             && let Some(rule) = crate::color::rule_for(&packet.tree)
         {
@@ -333,7 +300,7 @@ impl<'a> PdmlWriter<'a> {
         &mut self,
         frame: &Frame,
         packet: &Packet,
-        times: Option<&FrameTimes>,
+        times: Option<&TimeText>,
         state: ChildState<'_>,
     ) {
         let mut header = String::with_capacity(96);
@@ -372,7 +339,7 @@ impl<'a> PdmlWriter<'a> {
         &mut self,
         frame: &Frame,
         packet: &Packet,
-        times: Option<&FrameTimes>,
+        times: Option<&TimeText>,
         children_expanded: bool,
     ) {
         if let Some(section) = frame.section_number {

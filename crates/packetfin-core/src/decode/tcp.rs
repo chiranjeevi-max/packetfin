@@ -898,11 +898,13 @@ fn option_summary(data: &[u8], header_length: usize) -> OptionSummary {
 
 /// Recognise the upper protocol whose data the stream carries.
 ///
-/// The port decoders are tried in the registry priority order and a decoder
-/// that rejects the bytes leaves the payload to the HTTP heuristic, which
-/// applies on every port. A split BGP message whose first segment lacks the
-/// sixteen-octet marker is not BGP. A disabled protocol takes no part: its
-/// ports fall through to the next decoder and the HTTP heuristic.
+/// The port decoders are tried in the registry priority order, the order
+/// direct decoding uses, and a decoder that rejects the bytes leaves the
+/// payload to the heuristics: HTTP, the HTTP/2 connection preface, then a
+/// TLS record header, each on every port as in direct decoding. A split
+/// BGP message whose first segment lacks the sixteen-octet marker is not
+/// BGP. A disabled protocol takes no part: its ports fall through to the
+/// next decoder and the heuristics.
 fn ulp_for_ports(
     source: u16,
     destination: u16,
@@ -912,18 +914,8 @@ fn ulp_for_ports(
     if payload.is_empty() {
         return None;
     }
-    let ports = [source, destination];
-    // TCP_PORT_DECODERS order: DNS 53, BGP 179, TLS ports, DNS 5353.
-    const PRIORITY: [u16; 12] = [
-        53, 179, 443, 465, 636, 993, 995, 5061, 8443, 9443, 5353, 5986,
-    ];
-    for port in PRIORITY {
-        let protocol = match port {
-            53 | 5353 => Protocol::Dns,
-            179 => Protocol::Bgp,
-            _ => Protocol::Tls,
-        };
-        if !ports.contains(&port) || !policy.enabled(protocol) {
+    for protocol in fields::tcp_port_candidates(source, destination) {
+        if !policy.enabled(protocol) {
             continue;
         }
         match protocol {
@@ -934,17 +926,18 @@ fn ulp_for_ports(
                 }
                 break;
             }
-            _ => {
+            Protocol::Tls => {
                 let content_type = payload.first().copied().unwrap_or(0);
                 if matches!(content_type, 20..=24) {
                     return Some(Ulp::Tls);
                 }
                 break;
             }
+            _ => {}
         }
     }
     let http = policy.enabled(Protocol::Http);
-    if http && http_port(ports) && http_prefix(payload) {
+    if http && http_port([source, destination]) && http_prefix(payload) {
         return Some(Ulp::Http);
     }
     // The connection preface is the only cleartext HTTP/2 heuristic: a frame
@@ -953,7 +946,10 @@ fn ulp_for_ports(
     if crate::decode::http2::looks_like_http2_prefix(payload) {
         return Some(Ulp::Http2);
     }
-    (http && looks_like_http_prefix(payload)).then_some(Ulp::Http)
+    if http && looks_like_http_prefix(payload) {
+        return Some(Ulp::Http);
+    }
+    (policy.enabled(Protocol::Tls) && tls::looks_like_tls(payload)).then_some(Ulp::Tls)
 }
 
 /// Whether a payload starts like an HTTP/1.x message before the version token

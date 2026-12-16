@@ -22,6 +22,7 @@ use packetfin_core::tree::{Node, Severity, Value};
 
 use crate::color;
 use crate::detail::escape_capture_string;
+use crate::frame_clock::{FrameClock, FrameTimes};
 
 /// A `-t` time stamp format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,12 +101,8 @@ pub struct Columns {
 pub struct SummaryWriter {
     options: TimeOptions,
     style: SummaryStyle,
-    first_timestamp: Option<Timestamp>,
-    previous_captured: Option<Timestamp>,
-    previous_displayed: Option<Timestamp>,
+    clock: FrameClock,
     echo_requests: EchoBook,
-    /// The next `-t d` delta is blank after a session reset.
-    suppress_captured_delta: bool,
     line: String,
     color: bool,
 }
@@ -116,11 +113,8 @@ impl SummaryWriter {
         Self {
             options,
             style: SummaryStyle::Text,
-            first_timestamp: None,
-            previous_captured: None,
-            previous_displayed: None,
+            clock: FrameClock::default(),
             echo_requests: EchoBook::default(),
-            suppress_captured_delta: false,
             line: String::with_capacity(160),
             color: false,
         }
@@ -136,23 +130,17 @@ impl SummaryWriter {
     /// a frame in the new one.
     pub fn reset_session(&mut self) {
         if self.options.format == TimeFormat::Delta {
-            self.previous_captured = self.first_timestamp;
-            self.suppress_captured_delta = true;
+            self.clock.restart_captured();
         }
         self.echo_requests = EchoBook::default();
     }
 
-    /// Seed the time baseline from a frame that will not be displayed.
+    /// Record a frame that the read filter skipped.
     ///
     /// The relative summary time is measured from the first file frame,
     /// even when a read filter skips every earlier frame.
-    pub fn observe_capture_time(&mut self, frame: &Frame) {
-        if self.first_timestamp.is_none() {
-            self.first_timestamp = frame.timestamp;
-        }
-        if frame.timestamp.is_some() {
-            self.previous_captured = frame.timestamp;
-        }
+    pub fn observe_skipped(&mut self, frame: &Frame) {
+        self.clock.skip(frame.timestamp);
     }
 
     /// Select the column layout.
@@ -245,13 +233,7 @@ impl SummaryWriter {
     /// contribute. Skip the chain and address strings when the packet has no
     /// ICMP layer at all.
     pub fn observe_hidden(&mut self, frame: &Frame, packet: &Packet, observe_hidden: bool) {
-        if self.first_timestamp.is_none() {
-            self.first_timestamp = frame.timestamp;
-        }
-        let suppress_delta = std::mem::take(&mut self.suppress_captured_delta);
-        if !suppress_delta {
-            self.previous_captured = frame.timestamp;
-        }
+        let _ = self.clock.advance(frame.timestamp, false);
         if observe_hidden
             && packet
                 .protocol_stack
@@ -276,19 +258,8 @@ impl SummaryWriter {
     /// XML summary output can reuse the exact same time, address, protocol
     /// and info values.
     pub fn columns(&mut self, frame: &Frame, packet: &Packet) -> Columns {
-        if self.first_timestamp.is_none() {
-            self.first_timestamp = frame.timestamp;
-        }
-        let suppress_delta = std::mem::take(&mut self.suppress_captured_delta);
-        let time = if suppress_delta {
-            String::new()
-        } else {
-            self.render_time(frame)
-        };
-        if !suppress_delta {
-            self.previous_captured = frame.timestamp;
-        }
-        self.previous_displayed = frame.timestamp;
+        let times = self.clock.advance(frame.timestamp, true);
+        let time = self.render_time(frame, times);
         let chain = outer_chain(packet);
         let (source, destination) = addresses(packet, &chain);
         let (protocol, info) = protocol_and_info(
@@ -310,24 +281,22 @@ impl SummaryWriter {
         }
     }
 
-    fn render_time(&self, frame: &Frame) -> String {
-        let Some(timestamp) = frame.timestamp else {
+    fn render_time(&self, frame: &Frame, times: Option<FrameTimes>) -> String {
+        let Some(times) = times else {
             return String::new();
         };
+        let timestamp = times.at;
         let precision =
             u32::from(self.options.precision.unwrap_or(frame.timestamp_precision)).min(9);
         match self.options.format {
             TimeFormat::Relative => {
-                let Some(first) = self.first_timestamp else {
-                    return String::new();
-                };
-                self.render_difference(difference(timestamp, Some(first)), precision)
+                self.render_difference(difference(timestamp, Some(times.first)), precision)
             }
             TimeFormat::Delta | TimeFormat::DeltaDisplayed => {
                 let previous = if self.options.format == TimeFormat::Delta {
-                    self.previous_captured
+                    times.previous_captured
                 } else {
-                    self.previous_displayed
+                    times.previous_displayed
                 };
                 self.render_difference(difference(timestamp, previous), precision)
             }
@@ -554,26 +523,24 @@ fn render_date_time(timestamp: Timestamp, precision: u32, day_of_year: bool, utc
 /// predecessor.
 pub(crate) fn hexdump_time_text(
     options: TimeOptions,
-    timestamp: Timestamp,
-    first: Timestamp,
-    previous_captured: Option<Timestamp>,
-    previous_displayed: Option<Timestamp>,
+    times: FrameTimes,
     default_precision: u8,
 ) -> String {
+    let timestamp = times.at;
     let precision = u32::from(options.precision.unwrap_or(default_precision)).min(9);
     match options.format {
         TimeFormat::Relative => {
             let mut text = String::new();
-            if let Some(value) = difference(timestamp, Some(first)) {
+            if let Some(value) = difference(timestamp, Some(times.first)) {
                 render_signed_seconds(&mut text, value, precision);
             }
             text
         }
         TimeFormat::Delta | TimeFormat::DeltaDisplayed => {
             let previous = if options.format == TimeFormat::Delta {
-                previous_captured
+                times.previous_captured
             } else {
-                previous_displayed
+                times.previous_displayed
             };
             let mut text = String::new();
             if let Some(value) = difference(timestamp, previous) {

@@ -137,29 +137,32 @@ fn missing_keylog_is_silent_and_keeps_records_opaque() {
 fn an_unopenable_keylog_is_reported_once() {
     let capture = fixture("tls12-gcm.pcap");
     let keylog = temp_path("missing-keylog").join("absent.log");
-    let args: Vec<OsString> = [
-        "-n",
-        "-r",
-        capture.to_string_lossy().as_ref(),
-        "-o",
-        &format!("tls.keylog_file:{}", keylog.display()),
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-    ]
-    .into_iter()
-    .map(OsString::from)
-    .collect();
-    let output = run(&args, &[], None);
-    let (stdout, stderr) = text(&output);
-    assert!(output.status.success(), "status: {:?}", output.status);
-    assert!(!stdout.trim().is_empty(), "stdout: {stdout}");
-    assert_eq!(
-        stderr.matches("cannot open TLS key log").count(),
-        1,
-        "stderr: {stderr}"
-    );
+    for passes in [&[][..], &["-2"][..]] {
+        let mut args: Vec<OsString> = [
+            "-n",
+            "-r",
+            capture.to_string_lossy().as_ref(),
+            "-o",
+            &format!("tls.keylog_file:{}", keylog.display()),
+            "-T",
+            "fields",
+            "-e",
+            "frame.number",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        args.extend(passes.iter().map(OsString::from));
+        let output = run(&args, &[], None);
+        let (stdout, stderr) = text(&output);
+        assert!(output.status.success(), "status: {:?}", output.status);
+        assert!(!stdout.trim().is_empty(), "stdout: {stdout}");
+        assert_eq!(
+            stderr.matches("cannot open TLS key log").count(),
+            1,
+            "{passes:?} stderr: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -1347,5 +1350,148 @@ fn a_session_reset_keeps_the_key_log_and_key_export() {
         3,
         "exported keys: {keys}"
     );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// Arguments that decrypt `tls12-gcm.pcap` with its key log, then `extra`.
+fn tls12_args(extra: &[&str]) -> Vec<OsString> {
+    let capture = fixture("tls12-gcm.pcap");
+    let keylog = fixture("tls12-gcm-keys.log");
+    let mut args: Vec<OsString> = [
+        "-n".to_string(),
+        "-r".to_string(),
+        capture.to_string_lossy().into_owned(),
+        "-o".to_string(),
+        format!("tls.keylog_file:{}", keylog.display()),
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.extend(extra.iter().map(OsString::from));
+    args
+}
+
+#[test]
+fn a_two_pass_read_filter_sees_decrypted_http() {
+    let fields = [
+        "-T",
+        "fields",
+        "-e",
+        "frame.number",
+        "-e",
+        "http.request.method",
+    ];
+    let read = run(
+        &tls12_args(&[&["-2", "-R", "http.request"][..], &fields[..]].concat()),
+        &[],
+        None,
+    );
+    assert!(read.status.success(), "status: {:?}", read.status);
+    assert_eq!(text(&read).0, "1\tGET\n");
+    let display = run(
+        &tls12_args(&[&["-2", "-Y", "http.request"][..], &fields[..]].concat()),
+        &[],
+        None,
+    );
+    assert_eq!(text(&display).0, "7\tGET\n");
+}
+
+#[test]
+fn two_pass_links_decrypted_http_exchanges() {
+    let fields = [
+        "-T",
+        "fields",
+        "-e",
+        "frame.number",
+        "-e",
+        "http.response_in",
+        "-e",
+        "http.request_in",
+        "-e",
+        "http.time",
+    ];
+    let all = run(
+        &tls12_args(&[&["-2", "-Y", "http"][..], &fields[..]].concat()),
+        &[],
+        None,
+    );
+    assert_eq!(text(&all).0, "7\t8\t\t\n8\t\t7\t0.000001000\n");
+    let selected = run(
+        &tls12_args(&[&["-2", "-R", "http"][..], &fields[..]].concat()),
+        &[],
+        None,
+    );
+    assert_eq!(text(&selected).0, "1\t2\t\t\n2\t\t1\t0.000001000\n");
+}
+
+#[test]
+fn two_pass_exports_every_session_key_and_only_selected_objects() {
+    let directory = temp_path("two-pass-export");
+    let expected = directory.join("one-pass.keys");
+    let one_pass = run(
+        &tls12_args(&[
+            "--export-tls-session-keys",
+            expected.to_string_lossy().as_ref(),
+        ]),
+        &[],
+        None,
+    );
+    assert!(one_pass.status.success(), "status: {:?}", one_pass.status);
+    let expected = fs::read_to_string(&expected).expect("one-pass keys");
+    assert!(expected.starts_with("CLIENT_RANDOM "), "keys: {expected}");
+    for (name, filter, objects) in [("http", "http", 1), ("none", "frame.number == 0", 0)] {
+        let keys = directory.join(format!("{name}.keys"));
+        let exported = directory.join(format!("{name}-objects"));
+        let output = run(
+            &tls12_args(&[
+                "-2",
+                "-R",
+                filter,
+                "-q",
+                "--export-tls-session-keys",
+                keys.to_string_lossy().as_ref(),
+                "--export-objects",
+                &format!("http,{}", exported.display()),
+            ]),
+            &[],
+            None,
+        );
+        assert!(output.status.success(), "{name}: {:?}", output.status);
+        assert_eq!(fs::read_to_string(&keys).expect("keys"), expected, "{name}");
+        let count = fs::read_dir(&exported)
+            .expect("the export directory is created for every selection")
+            .count();
+        assert_eq!(count, objects, "{name}");
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn two_pass_writes_session_keys_inside_a_new_export_directory() {
+    // The recording pass writes the keys, so the export directories must
+    // exist before it starts, whatever the read filter selects.
+    let directory = temp_path("two-pass-keys-in-export");
+    for (name, filter) in [("http", "http"), ("none", "frame.number == 0")] {
+        let exported = directory.join(name);
+        let keys = exported.join("keys.log");
+        let output = run(
+            &tls12_args(&[
+                "-2",
+                "-R",
+                filter,
+                "-q",
+                "--export-objects",
+                &format!("http,{}", exported.display()),
+                "--export-tls-session-keys",
+                keys.to_string_lossy().as_ref(),
+            ]),
+            &[],
+            None,
+        );
+        assert!(output.status.success(), "{name}: {:?}", output.status);
+        assert!(output.stderr.is_empty(), "{name}: {:?}", output.stderr);
+        let keys = fs::read_to_string(&keys).expect("session keys");
+        assert!(keys.starts_with("CLIENT_RANDOM "), "{name}: {keys}");
+    }
     let _ = fs::remove_dir_all(&directory);
 }

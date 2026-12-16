@@ -6,6 +6,7 @@ mod detail;
 mod ek;
 mod export;
 mod fields;
+mod frame_clock;
 mod hexdump;
 mod json;
 mod live;
@@ -35,7 +36,7 @@ use packetfin_core::{
     PassMode, ProtocolSelection,
 };
 
-use capture_output::{CaptureOutput, PacketSink};
+use capture_output::{CaptureOutput, ObjectExports, PacketSink, PassTls};
 use cli::{
     Action, EkOptions, ExportObjects, FieldsOptions, Input, JsonOptions, ListModes, LiveOptions,
     PdmlOptions, PsOptions, PsmlOptions, Report, SummaryOptions, TlsOptions, WriteOptions,
@@ -194,7 +195,14 @@ fn drive_live<S: PacketSink>(
         options.state_budget,
         PassMode::One,
     );
-    let mut output = match CaptureOutput::start(options, Some(session), writer_session, sink) {
+    let mut output = match CaptureOutput::start(
+        options,
+        Some(session),
+        PassTls::Full,
+        ObjectExports::create(options.exports),
+        writer_session,
+        sink,
+    ) {
         Ok(output) => output,
         Err(status) => return status,
     };
@@ -362,6 +370,10 @@ struct JsonSink<'a> {
 }
 
 impl PacketSink for JsonSink<'_> {
+    fn observe_skipped(&mut self, frame: &Frame) {
+        self.formatter.observe_skipped(frame);
+    }
+
     fn packet(
         &mut self,
         writer: &mut impl Write,
@@ -438,6 +450,10 @@ impl PacketSink for PdmlSink<'_> {
         self.formatter.write_header(writer, self.capture_file)
     }
 
+    fn observe_skipped(&mut self, frame: &Frame) {
+        self.formatter.observe_skipped(frame);
+    }
+
     fn packet(
         &mut self,
         writer: &mut impl Write,
@@ -497,7 +513,7 @@ impl PacketSink for PsmlSink {
     }
 
     fn observe_skipped(&mut self, frame: &Frame) {
-        self.formatter.observe_capture_time(frame);
+        self.formatter.observe_skipped(frame);
     }
 
     fn packet(
@@ -550,6 +566,10 @@ struct EkSink<'a> {
 impl PacketSink for EkSink<'_> {
     fn reset(&mut self) {
         self.formatter.reset_session();
+    }
+
+    fn observe_skipped(&mut self, frame: &Frame) {
+        self.formatter.observe_skipped(frame);
     }
 
     fn packet(
@@ -612,7 +632,7 @@ impl PacketSink for PsSink<'_> {
     }
 
     fn observe_skipped(&mut self, frame: &Frame) {
-        self.formatter.observe_capture_time(frame);
+        self.formatter.observe_skipped(frame);
     }
 
     fn packet(
@@ -678,7 +698,13 @@ impl PacketSink for SummarySink {
 
     fn observe_skipped(&mut self, frame: &Frame) {
         if let Some(summary) = &mut self.summary {
-            summary.observe_capture_time(frame);
+            summary.observe_skipped(frame);
+        }
+        if let Some(detail) = &mut self.detail {
+            detail.observe_skipped(frame);
+        }
+        if let Some(hexdump) = &mut self.hexdump {
+            hexdump.observe_skipped(frame);
         }
     }
 

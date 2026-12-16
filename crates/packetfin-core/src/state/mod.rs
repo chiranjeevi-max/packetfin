@@ -16,6 +16,7 @@ mod conversation;
 mod dns;
 mod fragment;
 mod http2;
+mod renumber;
 mod sequence;
 mod snmp;
 mod stream;
@@ -39,8 +40,8 @@ use crate::names::NameResolver;
 use std::net::IpAddr;
 
 pub use annotations::{
-    AnnotationStore, DEFAULT_ANNOTATION_BUDGET, FrameAnnotation, Http2Links, RenumberMap,
-    apply_annotations, apply_dns_annotations, expert_label_only, expert_offending,
+    AnnotationStore, DEFAULT_ANNOTATION_BUDGET, FrameAnnotation, Http2Links, apply_annotations,
+    apply_dns_annotations, expert_label_only, expert_offending,
 };
 pub(crate) use annotations::{add_request_link, add_retransmission, add_time};
 use budget::Budget;
@@ -51,6 +52,7 @@ pub(crate) use dns::{DnsTransaction, DnsTransactionKey};
 pub(crate) use fragment::{
     Frag4Key, Frag6Key, FragmentKey, FragmentOutcome, FragmentPart, FragmentRecord, Reassembly,
 };
+pub use renumber::RenumberMap;
 use sequence::SequenceCache;
 pub(crate) use sequence::{SequenceKey, SequenceState};
 pub(crate) use snmp::{SnmpTransaction, SnmpTransactionKey};
@@ -82,7 +84,8 @@ pub struct FrameInfo {
     pub timestamp: Option<Timestamp>,
     /// Time since the session's first timestamped frame, in nanoseconds.
     pub time_relative: Option<i64>,
-    /// Time since the previous timestamped frame, in nanoseconds.
+    /// Time since the previous frame decoded for output, in nanoseconds;
+    /// absent for the first such frame and after one without a timestamp.
     pub time_delta: Option<i64>,
 }
 
@@ -390,10 +393,10 @@ impl SessionState {
     /// Install the loaded TLS key log for this session.
     ///
     /// The CLI reads the file once at startup; the decoder only receives the
-    /// parsed, bounded map. Replacing the log does not clear existing TLS
-    /// flow state.
-    pub fn set_keylog(&mut self, keylog: KeyLog) {
-        self.keylog = Some(Arc::new(keylog));
+    /// parsed, bounded map, which the sessions of a two-pass run share.
+    /// Replacing the log does not clear existing TLS flow state.
+    pub fn set_keylog(&mut self, keylog: impl Into<Arc<KeyLog>>) {
+        self.keylog = Some(keylog.into());
     }
 
     /// The installed key log, if any.
@@ -488,16 +491,7 @@ impl SessionState {
             ..
         } = self;
         tls.drain_with(budget, |_, conversation| {
-            let version = conversation
-                .final_version
-                .or(conversation.version)
-                .unwrap_or(0);
-            if version == 0 {
-                return;
-            }
-            for frame in &conversation.frames {
-                annotations.set_tls_version(u64::from(*frame), version);
-            }
+            conversation.label_frames(annotations);
         });
     }
 
@@ -624,6 +618,8 @@ pub struct DecodeSession {
     objects: Option<Box<dyn crate::export::ObjectSink + 'static>>,
     first_timestamp: Option<Timestamp>,
     previous_timestamp: Option<Timestamp>,
+    /// The delta reference before the last decoded frame replaced it.
+    replaced_timestamp: Option<Timestamp>,
 }
 
 impl std::fmt::Debug for DecodeSession {
@@ -700,7 +696,17 @@ impl DecodeSession {
             objects: None,
             first_timestamp: None,
             previous_timestamp: None,
+            replaced_timestamp: None,
         }
+    }
+
+    /// Report that the read filter rejected the frame just decoded.
+    ///
+    /// A rejected frame is never the previous frame of a time delta, in the
+    /// recording pass as in the output pass, so the next frame measures its
+    /// delta from the frame before it.
+    pub fn reject_frame(&mut self) {
+        self.previous_timestamp = self.replaced_timestamp;
     }
 
     /// The pass this session belongs to.
@@ -780,7 +786,9 @@ impl DecodeSession {
     ///
     /// Used by the two-pass output pass for frames the read filter rejected:
     /// stream reassembly still needs their bytes, but link classification
-    /// must ignore them.
+    /// must ignore them. A rejected frame can be the first frame that
+    /// relative time counts from, but it is never the previous frame of a
+    /// time delta.
     pub fn decode_observation(&mut self, frame: &Frame, file_number: u64) -> Packet {
         self.decode_inner(frame, file_number, &mut NoopObserver, true)
     }
@@ -796,11 +804,16 @@ impl DecodeSession {
             let first = *self.first_timestamp.get_or_insert(timestamp);
             timestamp_delta(first, timestamp)
         });
-        let time_delta = match (self.previous_timestamp, frame.timestamp) {
-            (Some(previous), Some(timestamp)) => Some(timestamp_delta(previous, timestamp)),
-            _ => None,
+        let time_delta = if observe_only {
+            self.replaced_timestamp = self.previous_timestamp;
+            None
+        } else {
+            let previous = std::mem::replace(&mut self.previous_timestamp, frame.timestamp);
+            self.replaced_timestamp = previous;
+            previous
+                .zip(frame.timestamp)
+                .map(|(previous, timestamp)| timestamp_delta(previous, timestamp))
         };
-        self.previous_timestamp = frame.timestamp;
         let info = FrameInfo {
             number: frame.number,
             file_number,
@@ -848,8 +861,8 @@ impl DecodeSession {
         false
     }
 
-    /// Install a loaded TLS key log.
-    pub fn set_keylog(&mut self, keylog: KeyLog) {
+    /// Install a loaded TLS key log, owned or shared with another session.
+    pub fn set_keylog(&mut self, keylog: impl Into<Arc<KeyLog>>) {
         self.state.set_keylog(keylog);
     }
 

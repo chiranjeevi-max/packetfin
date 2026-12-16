@@ -17,6 +17,7 @@ use packetfin_core::names::service_name;
 use packetfin_core::tree::{ExpertInfo, Field, Group, Node, Severity, Value};
 use packetfin_core::{Display, FieldDef, FieldType, NameResolution as Resolution};
 
+use crate::frame_clock::{FrameClock, FrameTimes};
 use crate::hexdump::{offset_width, write_rows};
 use crate::record_buffer::RecordBuffer;
 use crate::summary::ntp_status_text;
@@ -46,9 +47,7 @@ pub(crate) struct Scope {
 pub struct DetailWriter {
     expand_all: bool,
     protocols: HashSet<String>,
-    first_timestamp: Option<Timestamp>,
-    previous_captured: Option<Timestamp>,
-    previous_displayed: Option<Timestamp>,
+    clock: FrameClock,
     separator: Vec<u8>,
     hexdump_active: bool,
     link_type: u32,
@@ -67,9 +66,7 @@ impl DetailWriter {
         Self {
             expand_all,
             protocols,
-            first_timestamp: None,
-            previous_captured: None,
-            previous_displayed: None,
+            clock: FrameClock::default(),
             separator: separator.to_vec(),
             hexdump_active,
             link_type: 0,
@@ -79,15 +76,17 @@ impl DetailWriter {
         }
     }
 
+    /// Record a frame that the read filter skipped.
+    pub fn observe_skipped(&mut self, frame: &Frame) {
+        self.clock.skip(frame.timestamp);
+    }
+
     /// Record a frame that a display filter hides.
     ///
-    /// Relative and delta times are measured from every captured
-    /// frame, so hidden frames still advance the captured-frame state.
+    /// Hidden frames still advance the captured-frame delta used by later
+    /// frames, but not the displayed-frame delta.
     pub fn observe_hidden(&mut self, frame: &Frame) {
-        if let Some(timestamp) = frame.timestamp {
-            self.first_timestamp.get_or_insert(timestamp);
-            self.previous_captured = Some(timestamp);
-        }
+        let _ = self.clock.advance(frame.timestamp, false);
     }
 
     /// Render one displayed packet and its trailing blank line.
@@ -101,8 +100,9 @@ impl DetailWriter {
         self.link_type = frame.link_type;
         self.resolution = packet.resolution;
         self.frame_offset_width = offset_width(frame.captured.len());
+        let times = self.clock.advance(frame.timestamp, true);
         let frame_expanded = self.expand_all || self.protocols.contains("frame");
-        self.write_frame_block(frame, packet, frame_expanded);
+        self.write_frame_block(frame, packet, times, frame_expanded);
         if is_raw_link(frame.link_type) {
             self.text.push_str("Raw packet data\n");
         }
@@ -144,7 +144,13 @@ impl DetailWriter {
         self.text.push('\n');
     }
 
-    fn write_frame_block(&mut self, frame: &Frame, packet: &Packet, expanded: bool) {
+    fn write_frame_block(
+        &mut self,
+        frame: &Frame,
+        packet: &Packet,
+        times: Option<FrameTimes>,
+        expanded: bool,
+    ) {
         let comments_expanded = self.expand_all || self.protocols.contains("pkt_comment");
         if !frame.comments.is_empty() {
             self.text.push_str("Packet comments\n");
@@ -184,7 +190,8 @@ impl DetailWriter {
             &format!("Encapsulation type: {encapsulation} ({number})"),
         );
 
-        if let Some(timestamp) = frame.timestamp {
+        if let Some(times) = times {
+            let timestamp = times.at;
             self.write_line(1, &format!("Arrival Time: {}", absolute_time(timestamp)));
             self.write_line(
                 1,
@@ -192,7 +199,7 @@ impl DetailWriter {
             );
             self.write_line(1, &format!("Epoch Arrival Time: {}", epoch_time(timestamp)));
             self.write_line(1, "[Time shift for this packet: 0.000000000 seconds]");
-            if let Some(previous) = self.previous_captured {
+            if let Some(previous) = times.previous_captured {
                 self.write_line(
                     1,
                     &format!(
@@ -201,7 +208,7 @@ impl DetailWriter {
                     ),
                 );
             }
-            if let Some(previous) = self.previous_displayed {
+            if let Some(previous) = times.previous_displayed {
                 self.write_line(
                     1,
                     &format!(
@@ -210,16 +217,13 @@ impl DetailWriter {
                     ),
                 );
             }
-            let first = *self.first_timestamp.get_or_insert(timestamp);
             self.write_line(
                 1,
                 &format!(
                     "[Time since reference or first frame: {}]",
-                    delta(first, timestamp)
+                    delta(times.first, timestamp)
                 ),
             );
-            self.previous_captured = Some(timestamp);
-            self.previous_displayed = Some(timestamp);
         }
 
         self.write_line(1, &format!("Frame Number: {}", frame.number));
@@ -2309,6 +2313,59 @@ mod tests {
         assert_eq!(hex_width(&flow), 5);
         let identification = packetfin_core::fields::IP_ID;
         assert_eq!(hex_width(&identification), 4);
+    }
+
+    /// Render frames at the given seconds, hiding the ones marked false,
+    /// and return each displayed frame's time lines.
+    fn time_lines(frames: &[(Option<i64>, bool)]) -> Vec<Vec<String>> {
+        let mut writer = DetailWriter::new(&DetailOptions::default(), b"", false);
+        let packet = crate::test_support::packet(crate::test_support::ip_tree(|_| {}));
+        let mut shown = Vec::new();
+        for (index, (seconds, displayed)) in frames.iter().enumerate() {
+            let mut frame = crate::test_support::frame();
+            frame.number = index as u64 + 1;
+            frame.timestamp = seconds.map(|seconds| Timestamp { seconds, nanos: 0 });
+            if !displayed {
+                writer.observe_hidden(&frame);
+                continue;
+            }
+            let mut output = Vec::new();
+            assert!(writer.write_packet(&mut output, &frame, &packet).is_ok());
+            let text = String::from_utf8(output).unwrap_or_default();
+            shown.push(
+                text.lines()
+                    .map(str::trim)
+                    .filter(|line| {
+                        line.starts_with("[Time delta") || line.starts_with("[Time since reference")
+                    })
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
+        shown
+    }
+
+    #[test]
+    fn a_displayed_frame_without_a_timestamp_ends_both_delta_chains() {
+        let shown = time_lines(&[(Some(1), true), (None, true), (Some(3), true)]);
+        assert_eq!(
+            shown.last(),
+            Some(&vec![
+                "[Time since reference or first frame: 2 seconds]".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn a_hidden_frame_without_a_timestamp_ends_only_the_captured_chain() {
+        let shown = time_lines(&[(Some(1), true), (None, false), (Some(3), true)]);
+        assert_eq!(
+            shown.last(),
+            Some(&vec![
+                "[Time delta from previous displayed frame: 2 seconds]".to_string(),
+                "[Time since reference or first frame: 2 seconds]".to_string(),
+            ])
+        );
     }
 
     fn render(tree: packetfin_core::Tree) -> String {

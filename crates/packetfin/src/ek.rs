@@ -14,10 +14,11 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use packetfin_core::tree::Bytes;
-use packetfin_core::{Display, Field, FieldDef, Frame, Node, Packet, Timestamp, Value};
+use packetfin_core::{Display, Field, FieldDef, Frame, Node, Packet, Value};
 
 use crate::detail::{self, Scope, child_scope};
-use crate::json::{self, ProtocolFilter};
+use crate::frame_clock::FrameClock;
+use crate::json::{self, ProtocolFilter, TimeText};
 use crate::mask;
 use crate::pdml;
 use crate::render_context::RenderContext;
@@ -52,9 +53,7 @@ pub struct EkWriter<'a> {
     fields: &'a [&'static FieldDef],
     print_hex: bool,
     summary: Option<SummaryWriter>,
-    first_timestamp: Option<Timestamp>,
-    previous_captured: Option<Timestamp>,
-    previous_displayed: Option<Timestamp>,
+    clock: FrameClock,
 }
 
 impl<'a> EkWriter<'a> {
@@ -78,9 +77,16 @@ impl<'a> EkWriter<'a> {
             fields,
             print_hex,
             summary: summary.then(|| SummaryWriter::new(time)),
-            first_timestamp: None,
-            previous_captured: None,
-            previous_displayed: None,
+            clock: FrameClock::default(),
+        }
+    }
+
+    /// Record a frame that the read filter skipped.
+    pub fn observe_skipped(&mut self, frame: &Frame) {
+        if let Some(summary) = &mut self.summary {
+            summary.observe_skipped(frame);
+        } else {
+            self.clock.skip(frame.timestamp);
         }
     }
 
@@ -89,7 +95,7 @@ impl<'a> EkWriter<'a> {
         if let Some(summary) = &mut self.summary {
             summary.observe_hidden(frame, packet, true);
         } else {
-            self.advance(frame.timestamp, false);
+            let _ = self.clock.advance(frame.timestamp, false);
         }
     }
 
@@ -122,7 +128,10 @@ impl<'a> EkWriter<'a> {
                 ("info".to_string(), Ek::string(columns.info)),
             ])
         } else {
-            let times = self.advance(frame.timestamp, true);
+            let times = self
+                .clock
+                .advance(frame.timestamp, true)
+                .map(json::time_text);
             let layers = if self.fields.is_empty() {
                 self.tree_layers(frame, packet, times.as_ref())
             } else {
@@ -162,7 +171,7 @@ impl<'a> EkWriter<'a> {
         Ek::Object(entries)
     }
 
-    fn tree_layers(&self, frame: &Frame, packet: &Packet, times: Option<&FrameTimes>) -> Ek {
+    fn tree_layers(&self, frame: &Frame, packet: &Packet, times: Option<&TimeText>) -> Ek {
         let state = match self.filter {
             Some(filter) => ChildState::Active(filter),
             None => ChildState::Off,
@@ -803,7 +812,7 @@ impl<'a> EkWriter<'a> {
         push_layer(layers, "pkt_comment".to_string(), Ek::Object(entries));
     }
 
-    fn frame_layer(&self, frame: &Frame, packet: &Packet, times: Option<&FrameTimes>) -> Ek {
+    fn frame_layer(&self, frame: &Frame, packet: &Packet, times: Option<&TimeText>) -> Ek {
         let mut entries: Vec<(String, Ek)> = Vec::new();
         if let Some(section) = frame.section_number {
             entries.push((
@@ -914,39 +923,6 @@ impl<'a> EkWriter<'a> {
         push_layer(layers, "data".to_string(), Ek::Object(entries));
     }
 
-    fn advance(&mut self, timestamp: Option<Timestamp>, displayed: bool) -> Option<FrameTimes> {
-        let Some(timestamp) = timestamp else {
-            self.previous_captured = None;
-            self.previous_displayed = None;
-            return None;
-        };
-        let relative = match self.first_timestamp {
-            Some(first) => json::relative_time(timestamp, first),
-            None => {
-                self.first_timestamp = Some(timestamp);
-                "0.000000000".to_string()
-            }
-        };
-        let delta = self
-            .previous_captured
-            .map(|previous| json::relative_time(timestamp, previous));
-        let delta_displayed = if displayed {
-            self.previous_displayed
-                .map(|previous| json::relative_time(timestamp, previous))
-        } else {
-            None
-        };
-        self.previous_captured = Some(timestamp);
-        if displayed {
-            self.previous_displayed = Some(timestamp);
-        }
-        Some(FrameTimes {
-            relative,
-            delta,
-            delta_displayed,
-        })
-    }
-
     /// Flags fields a protocol filter hides.
     ///
     /// The decoder stores a flags field's bits as its siblings; the other
@@ -976,12 +952,6 @@ impl<'a> EkWriter<'a> {
             },
         }
     }
-}
-
-struct FrameTimes {
-    relative: String,
-    delta: Option<String>,
-    delta_displayed: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

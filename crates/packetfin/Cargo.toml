@@ -19,7 +19,7 @@ packetfin-pcap = { path = "../packetfin-pcap" }
 # need an unsafe block, which the workspace forbids outside the live-capture
 # crate. jiff reads the system tz database without unsafe. It replaces
 # chrono, reported unmaintained by RUSTSEC-2026-0543.
-jiff = "0.2.45"
+jiff = "1.1.1"
 
 [target.'cfg(windows)'.dependencies]
 # Standard input is a handle, not a path, so `-r -` plus a `-w` naming the

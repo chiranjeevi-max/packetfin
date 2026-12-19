@@ -324,23 +324,6 @@ pub fn load(fixture: &str, case: &str) -> Result<Golden, String> {
     })
 }
 
-/// Compare a run against the stored golden output for one fixture case.
-///
-/// The returned error names the fixture, the case and the first byte offset
-/// that differs.
-pub fn compare_golden(
-    fixture: &str,
-    case: &str,
-    stdout: &[u8],
-    stderr: &[u8],
-    status: i32,
-) -> Result<(), String> {
-    let expected = load(fixture, case)?;
-    compare_stream(fixture, case, "stdout", &expected.stdout, stdout)?;
-    compare_stream(fixture, case, "stderr", &expected.stderr, stderr)?;
-    compare_status(fixture, case, expected.status, status)
-}
-
 fn compare_status(fixture: &str, case: &str, expected: i32, status: i32) -> Result<(), String> {
     if expected != status {
         return Err(format!(

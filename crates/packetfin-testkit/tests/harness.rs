@@ -186,58 +186,6 @@ fn read_dir(directory: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 #[test]
-fn compare_golden_accepts_matching_output() -> Result<(), String> {
-    let (fixture, case, stored) = sample()?;
-    golden::compare_golden(
-        fixture.name,
-        case.id,
-        &stored.stdout,
-        &stored.stderr,
-        stored.status,
-    )
-}
-
-#[test]
-fn compare_golden_rejects_changed_stdout() -> Result<(), String> {
-    let (fixture, case, stored) = sample()?;
-    let mut stdout = stored.stdout.clone();
-    stdout.push(b'!');
-    let message = expect_mismatch(fixture, &case, &stdout, &stored.stderr, stored.status)?;
-    if !message.contains("stdout") {
-        return Err(format!("message does not name stdout: {message}"));
-    }
-    Ok(())
-}
-
-#[test]
-fn compare_golden_rejects_changed_stderr() -> Result<(), String> {
-    let (fixture, case, stored) = sample()?;
-    let mut stderr = stored.stderr.clone();
-    stderr.push(b'!');
-    let message = expect_mismatch(fixture, &case, &stored.stdout, &stderr, stored.status)?;
-    if !message.contains("stderr") {
-        return Err(format!("message does not name stderr: {message}"));
-    }
-    Ok(())
-}
-
-#[test]
-fn compare_golden_rejects_changed_status() -> Result<(), String> {
-    let (fixture, case, stored) = sample()?;
-    let message = expect_mismatch(
-        fixture,
-        &case,
-        &stored.stdout,
-        &stored.stderr,
-        stored.status.wrapping_add(1),
-    )?;
-    if !message.contains("status") {
-        return Err(format!("message does not name status: {message}"));
-    }
-    Ok(())
-}
-
-#[test]
 fn fixture_building_is_deterministic() -> Result<(), String> {
     for fixture in fixtures::all() {
         let first = fixture.build()?;
@@ -360,30 +308,6 @@ fn expect_case_mismatch(
     match golden::compare_case(fixture.name, case, stdout, status) {
         Ok(()) => Err(format!(
             "changed stdout or status for {}/{} was accepted",
-            fixture.name, case.id
-        )),
-        Err(message) => {
-            if !message.contains(fixture.name) {
-                return Err(format!("message does not name the fixture: {message}"));
-            }
-            if !message.contains(case.id) {
-                return Err(format!("message does not name the case: {message}"));
-            }
-            Ok(message)
-        }
-    }
-}
-
-fn expect_mismatch(
-    fixture: &Fixture,
-    case: &GoldenCase,
-    stdout: &[u8],
-    stderr: &[u8],
-    status: i32,
-) -> Result<String, String> {
-    match golden::compare_golden(fixture.name, case.id, stdout, stderr, status) {
-        Ok(()) => Err(format!(
-            "changed output for {}/{} was accepted",
             fixture.name, case.id
         )),
         Err(message) => {

@@ -110,9 +110,10 @@ impl GoldenCase {
             })
             .collect();
         Self {
+            id: self.id,
+            suite: self.suite,
             args,
             capture,
-            ..self.clone()
         }
     }
 }

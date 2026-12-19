@@ -331,6 +331,7 @@ impl<'a> PdmlWriter<'a> {
         } else {
             let children_expanded = self.filter.is_none() || flag == Flag::Expand;
             self.frame_fields(frame, packet, times, children_expanded);
+            self.write_node_experts(&packet.tree.frame, 4);
         }
         self.text.push_str("  </proto>\n");
     }

@@ -1146,6 +1146,7 @@ impl<'a> JsonWriter<'a> {
             26,
         );
         self.frame_field(&mut frame_entries, "frame.encoding", "0".to_string(), 7);
+        self.expert_entries_for(&mut frame_entries, &packet.tree.frame.experts, child_state);
         entries.push((
             "frame".to_string(),
             Json::object(frame_entries, self.merge_keys),

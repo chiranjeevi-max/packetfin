@@ -232,6 +232,36 @@ fn state_budget_changes_stream_retention() {
     assert_eq!(String::from_utf8_lossy(&disabled.stdout), expected);
 }
 
+/// A frame whose own state the budget cannot keep carries the loss expert
+/// in every tree output; disabling retention is not a loss.
+#[test]
+fn state_loss_expert_renders_in_every_tree_output() {
+    const LOSS: &str = "state budget exhausted; state dropped";
+    let capture = fixture_path("udp-streams.pcap");
+    // Raw JSON carries an expert's keys but never its text.
+    let formats: [(&[&str], &str); 5] = [
+        (&["-V"], LOSS),
+        (&["-T", "pdml"], LOSS),
+        (&["-T", "json"], LOSS),
+        (&["-T", "jsonraw"], "\"_ws.expert.message_raw\""),
+        (&["-T", "ek"], LOSS),
+    ];
+    for (format, marker) in formats {
+        for (budget, lost) in [("1", true), ("0", false)] {
+            let mut args = vec!["-n", "-c", "1", "--pf-state-budget", budget, "-r", &capture];
+            args.extend_from_slice(format);
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(0), "{format:?} budget {budget}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                stdout.contains(marker),
+                lost,
+                "{format:?} budget {budget}:\n{stdout}"
+            );
+        }
+    }
+}
+
 /// Replace the PDML `<pdml ... time="...">` wall-clock attribute with a
 /// fixed placeholder. Two invocations can straddle a second boundary even
 /// when their packet output is identical; this test compares packet limits,

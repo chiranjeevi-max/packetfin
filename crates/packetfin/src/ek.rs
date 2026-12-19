@@ -185,14 +185,22 @@ impl<'a> EkWriter<'a> {
                 Ek::string(hex_lower(&frame.captured)),
             );
         }
-        if self.flag(state, "frame") == Flag::Filtered {
-            push_layer(&mut layers, "frame".to_string(), Ek::filtered("frame"));
-        } else {
-            push_layer(
-                &mut layers,
-                "frame".to_string(),
-                self.frame_layer(frame, packet, times),
-            );
+        match self.flag(state, "frame") {
+            Flag::Filtered => {
+                push_layer(&mut layers, "frame".to_string(), Ek::filtered("frame"));
+            }
+            flag => {
+                let child_state = if matches!(flag, Flag::All | Flag::Expand) {
+                    ChildState::Off
+                } else {
+                    state
+                };
+                push_layer(
+                    &mut layers,
+                    "frame".to_string(),
+                    self.frame_layer(frame, packet, times, child_state),
+                );
+            }
         }
         for child in &packet.tree.frame.children {
             let context = FieldContext {
@@ -812,7 +820,13 @@ impl<'a> EkWriter<'a> {
         push_layer(layers, "pkt_comment".to_string(), Ek::Object(entries));
     }
 
-    fn frame_layer(&self, frame: &Frame, packet: &Packet, times: Option<&TimeText>) -> Ek {
+    fn frame_layer(
+        &self,
+        frame: &Frame,
+        packet: &Packet,
+        times: Option<&TimeText>,
+        state: ChildState<'_>,
+    ) -> Ek {
         let mut entries: Vec<(String, Ek)> = Vec::new();
         if let Some(section) = frame.section_number {
             entries.push((
@@ -882,6 +896,7 @@ impl<'a> EkWriter<'a> {
             Ek::string(detail::protocols_in_frame(packet, frame)),
         ));
         entries.push(("frame_frame_encoding".to_string(), Ek::string("0")));
+        self.append_experts(&mut entries, &packet.tree.frame.experts, None, state);
         Ek::Object(entries)
     }
 

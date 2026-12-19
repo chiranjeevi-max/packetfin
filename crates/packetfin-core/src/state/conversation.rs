@@ -501,11 +501,13 @@ impl SessionState {
     /// gone, when a SYN opens a new one there.
     ///
     /// Eviction can remove the conversation and keep its application state,
-    /// and without the conversation no restart is detected. A SYN opens a
-    /// new connection either way, so nothing the tuple holds belongs to it.
-    /// Other segments continue the connection and keep their state.
+    /// and without the conversation no restart is detected. An opening SYN
+    /// (SYN without ACK) starts a new connection either way, so nothing the
+    /// tuple holds belongs to it. A SYN-ACK may answer the current
+    /// handshake, and other segments continue the connection, so they keep
+    /// their state.
     fn end_evicted_connection(&mut self, key: ConversationKey, segment: TcpSegment) {
-        if segment.syn {
+        if segment.syn && !segment.ack {
             self.end_tcp_connection(key);
         }
     }
@@ -778,8 +780,19 @@ mod tests {
             state
                 .conversations
                 .take_for_conversation(&mut state.budget, &store_key);
-            // A later segment of the same connection keeps what it left.
+            // A later segment of the same connection keeps what it left, and
+            // so does a SYN-ACK, which may still belong to its handshake.
             open(&mut state, key, plain(direction, 1_001), analyzed);
+            assert!(state.http.contains_key(&key), "analyzed {analyzed}");
+            state
+                .conversations
+                .take_for_conversation(&mut state.budget, &store_key);
+            open(
+                &mut state,
+                key,
+                syn_ack(1 - direction, 9_000, 1_001),
+                analyzed,
+            );
             assert!(state.http.contains_key(&key), "analyzed {analyzed}");
             state
                 .conversations

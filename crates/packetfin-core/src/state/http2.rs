@@ -776,6 +776,25 @@ pub(super) fn forget_conversation(
     streams.take_for_conversation(budget, &conversation);
 }
 
+/// Take one direction's state, or start it from what `streams`, its
+/// conversation's stream table, still holds for it; see
+/// [`SessionState::http2_take_direction`]. A caller that has taken the table
+/// out of the store passes it here, since the store no longer shows it.
+fn take_direction(
+    http2: &mut StateStore<Http2Direction>,
+    budget: &mut Budget,
+    key: Http2Key,
+    streams: Option<&Http2Streams>,
+) -> Http2Direction {
+    if let Some(direction) = http2.take_with(budget, &key) {
+        return direction;
+    }
+    Http2Direction {
+        stored_bodies: streams.is_some_and(|streams| streams.holds_bodies(key.direction)),
+        ..Http2Direction::default()
+    }
+}
+
 impl SessionState {
     /// Take a conversation's stream table, or start an empty one.
     ///
@@ -814,17 +833,13 @@ impl SessionState {
     /// marker from the bodies the table still holds for it, so losing the
     /// table later still fails them.
     fn http2_take_direction(&mut self, key: Http2Key) -> Http2Direction {
-        if let Some(direction) = self.http2.take_with(&mut self.budget, &key) {
-            return direction;
-        }
-        let stored_bodies = self
-            .http2_streams
-            .peek(&key.conversation)
-            .is_some_and(|streams| streams.holds_bodies(key.direction));
-        Http2Direction {
-            stored_bodies,
-            ..Http2Direction::default()
-        }
+        let Self {
+            http2,
+            http2_streams,
+            budget,
+            ..
+        } = self;
+        take_direction(http2, budget, key, http2_streams.peek(&key.conversation))
     }
 
     /// Whether either direction of a conversation has HTTP/2 state.
@@ -1100,7 +1115,7 @@ impl SessionState {
         let mut streams = self.http2_take_streams(key.conversation);
         // The failed body is stored state too: losing the table must not
         // let the stream's later DATA complete from a suffix.
-        let mut direction = self.http2_take_direction(key);
+        let mut direction = take_direction(&mut self.http2, &mut self.budget, key, Some(&streams));
         direction.stored_bodies = true;
         self.put(key, direction);
         if let (Some(stream), _) = streams.find_or_insert(stream_id)
@@ -1251,7 +1266,7 @@ impl SessionState {
         // Taken first, so a lost table has failed this direction's bodies
         // before `body_lost` is read below.
         let mut streams = self.http2_take_streams(key.conversation);
-        let mut direction = self.http2_take_direction(key);
+        let mut direction = take_direction(&mut self.http2, &mut self.budget, key, Some(&streams));
         direction.windows.begin_frame(file);
         let connection_before = direction.windows.snapshot_connection;
         let stream_before = direction.windows.snapshot_stream(stream_id);
@@ -2333,6 +2348,23 @@ mod tests {
         );
         assert!(!answer.dropped);
         assert_eq!(answer.data.as_deref(), Some(&b"ok"[..]));
+    }
+
+    #[test]
+    fn an_empty_data_frame_keeps_the_marker_of_an_evicted_direction() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, _) = keys();
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        let _ = state.http2.take_with(&mut state.budget, &client);
+        // An empty DATA frame recreates the direction while its stream
+        // table is out of the store, then the table is evicted.
+        let _ = state.http2_data(client, data_input(b"", 0, false, 2));
+        let _ = state
+            .http2_streams
+            .take_with(&mut state.budget, &client.conversation);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 3));
+        assert!(tail.dropped, "the lost prefix fails the body");
+        assert!(tail.data.is_none());
     }
 
     #[test]

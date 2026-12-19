@@ -66,38 +66,116 @@ fn every_case_has_stored_golden_files() -> Result<(), String> {
     Ok(())
 }
 
-/// A suite no test names would leave the cases that declare it uncompared.
+/// A suite no enabled test names would leave the cases that declare it
+/// uncompared.
 #[test]
 fn every_declared_suite_is_named_by_a_test() -> Result<(), String> {
-    let mut sources = String::new();
+    let mut bodies = Vec::new();
     for path in read_dir(&golden::repo_root().join("crates/packetfin/tests"))? {
         if path.extension().is_some_and(|extension| extension == "rs") {
-            sources.push_str(
-                &fs::read_to_string(&path)
-                    .map_err(|error| format!("cannot read {}: {error}", path.display()))?,
-            );
+            let source = fs::read_to_string(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            bodies.extend(enabled_test_bodies(&source));
         }
     }
     let unnamed: BTreeSet<_> = golden::cases_of(Some)
         .map(|(_, _, suite)| suite.name())
-        .filter(|name| !names_variant(&sources, name))
+        .filter(|name| !bodies.iter().any(|body| names_variant(body, name)))
         .collect();
     if unnamed.is_empty() {
         Ok(())
     } else {
-        Err(format!("no test names these declared suites: {unnamed:?}"))
+        Err(format!(
+            "no enabled test names these declared suites: {unnamed:?}"
+        ))
     }
 }
 
-/// Whether `sources` mention `Suite::name` as a whole path segment.
-fn names_variant(sources: &str, name: &str) -> bool {
+/// The bodies of the `#[test]` functions in `source` that are not
+/// `#[ignore]`d, without their line comments.
+///
+/// Test files declare their tests at the top level, so a function runs
+/// from its unindented `fn` line to its unindented closing brace.
+fn enabled_test_bodies(source: &str) -> Vec<String> {
+    let mut bodies = Vec::new();
+    let mut attributes: Vec<&str> = Vec::new();
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#[") || trimmed.starts_with("///") {
+            attributes.push(trimmed);
+            continue;
+        }
+        let test = attributes.contains(&"#[test]");
+        let ignored = attributes
+            .iter()
+            .any(|attribute| attribute.starts_with("#[ignore"));
+        attributes.clear();
+        if !line.starts_with("fn ") || !test {
+            continue;
+        }
+        let mut body = String::new();
+        for line in std::iter::once(line).chain(lines.by_ref()) {
+            body.push_str(line.split("//").next().unwrap_or_default());
+            body.push('\n');
+            if line == "}" {
+                break;
+            }
+        }
+        if !ignored {
+            bodies.push(body);
+        }
+    }
+    bodies
+}
+
+/// Whether `code` names `Suite::name` as a whole path.
+fn names_variant(code: &str, name: &str) -> bool {
     let path = format!("Suite::{name}");
-    sources.match_indices(&path).any(|(start, _)| {
-        !sources
+    let identifier = |character: char| character.is_alphanumeric() || character == '_';
+    code.match_indices(&path).any(|(start, _)| {
+        let before = code.get(..start).and_then(|head| head.chars().next_back());
+        let after = code
             .get(start + path.len()..)
-            .and_then(|rest| rest.chars().next())
-            .is_some_and(|next| next.is_alphanumeric() || next == '_')
+            .and_then(|rest| rest.chars().next());
+        !before.is_some_and(identifier) && !after.is_some_and(identifier)
     })
+}
+
+#[test]
+fn only_enabled_tests_and_whole_paths_name_a_suite() {
+    let source = "\
+#[test]
+fn compared() {
+    golden::compare_owned_cases(Suite::Detail, BIN).ok();
+    // Suite::Stats is only mentioned here.
+}
+
+#[test]
+#[ignore = \"slow\"]
+fn skipped() {
+    golden::owned_cases(Suite::Hexdump);
+}
+
+fn helper() {
+    golden::owned_cases(Suite::Print);
+}
+
+#[test]
+fn other() {
+    MySuite::Json;
+    Suite::PdmlLines(&[]);
+}
+";
+    let bodies = enabled_test_bodies(source);
+    let named = |name| bodies.iter().any(|body| names_variant(body, name));
+    assert!(named("Detail"));
+    assert!(named("PdmlLines"));
+    assert!(!named("Stats"), "a comment does not compare");
+    assert!(!named("Hexdump"), "an ignored test does not run");
+    assert!(!named("Print"), "a helper alone is not a test");
+    assert!(!named("Json"), "another type's variant is not a suite");
+    assert!(!named("Pdml"), "a longer variant is not this one");
 }
 
 /// Only the write suite compares a written capture, so only its cases may

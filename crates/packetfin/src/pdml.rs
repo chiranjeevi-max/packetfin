@@ -331,7 +331,9 @@ impl<'a> PdmlWriter<'a> {
         } else {
             let children_expanded = self.filter.is_none() || flag == Flag::Expand;
             self.frame_fields(frame, packet, times, children_expanded);
-            self.write_node_experts(&packet.tree.frame, 4);
+            // The frame's experts are its children, so they take its filter.
+            let children = (!children_expanded).then(|| self.state());
+            self.write_node_experts(&packet.tree.frame, 4, children);
         }
         self.text.push_str("  </proto>\n");
     }
@@ -712,7 +714,7 @@ impl<'a> PdmlWriter<'a> {
         if malformed.is_some() {
             self.write_malformed(node, indent, state);
         } else if flag != Flag::Filtered && !node.experts.is_empty() {
-            self.write_node_experts(node, indent + 2);
+            self.write_node_experts(node, indent + 2, None);
         }
         if !scope.nested {
             let mut scoped = node
@@ -1469,7 +1471,7 @@ impl<'a> PdmlWriter<'a> {
         }
         if let Some(expert) = tree.expert {
             let child_name = crate::json::checksum_bad_abbrev(field.def.abbrev);
-            self.write_expert(expert, indent + 2, field.range.offset, &child_name);
+            self.write_expert_block(expert, indent + 2, field.range.offset, &child_name, None);
         }
         if let Some(calculated) = tree.calculated
             && let Some(value) = integer_value(&calculated.value)
@@ -1747,7 +1749,7 @@ impl<'a> PdmlWriter<'a> {
         self.text.push_str("</field>\n");
     }
 
-    fn write_node_experts(&mut self, node: &Node, indent: usize) {
+    fn write_node_experts(&mut self, node: &Node, indent: usize, state: Option<ChildState<'_>>) {
         let has_checksum_field = node
             .fields
             .iter()
@@ -1766,18 +1768,8 @@ impl<'a> PdmlWriter<'a> {
                 } else {
                     format!("{}.expert", node.protocol.filter_name)
                 };
-            self.write_expert(expert, indent, node.range.offset, &child);
+            self.write_expert_block(expert, indent, node.range.offset, &child, state);
         }
-    }
-
-    fn write_expert(
-        &mut self,
-        expert: &packetfin_core::tree::ExpertInfo,
-        indent: usize,
-        pos: usize,
-        child_name: &str,
-    ) {
-        self.write_expert_block(expert, indent, pos, child_name, None);
     }
 
     fn write_field_expert(

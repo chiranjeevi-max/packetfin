@@ -88,8 +88,16 @@ fn stderr_text(run: &Run) -> String {
 /// PDML and PSML cases, compared after their suite's normalization.
 #[test]
 fn golden_xml_cases_match() -> Result<(), String> {
-    golden::compare_owned_cases(Suite::Pdml, BIN)?;
-    golden::compare_owned_cases(Suite::Psml, BIN)
+    // Both suites run, so a PDML difference does not hide a PSML one.
+    let failures: Vec<String> = [Suite::Pdml, Suite::Psml]
+        .into_iter()
+        .filter_map(|suite| golden::compare_owned_cases(suite, BIN).err())
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
+    }
 }
 
 /// Cases that compare only the PDML lines of the fields they name.

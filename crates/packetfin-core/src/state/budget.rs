@@ -193,7 +193,6 @@ impl<V: Retained> Default for StateStore<V> {
 
 impl<V: Retained> StateStore<V> {
     /// Read a retained value without touching its recency.
-    #[cfg(test)]
     pub(super) fn peek(&self, key: &V::Key) -> Option<&V> {
         self.entries.get(key).map(|entry| &entry.value)
     }

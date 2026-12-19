@@ -262,6 +262,55 @@ fn state_loss_expert_renders_in_every_tree_output() {
     }
 }
 
+/// The frame's experts are frame children, so `-j frame` filters them and
+/// `-J frame` expands them in every format that takes a child filter.
+#[test]
+fn frame_experts_follow_the_frame_child_filter() {
+    let capture = fixture_path("udp-streams.pcap");
+    // Each format's marker for a filtered expert and for its expanded message.
+    let formats: [(&str, &str, &str); 3] = [
+        (
+            "pdml",
+            "<field name=\"filtered\" value=\"_ws.expert\" />",
+            "name=\"_ws.expert.message\"",
+        ),
+        (
+            "json",
+            "\"filtered\": \"_ws.expert\"",
+            "\"_ws.expert.message\"",
+        ),
+        (
+            "ek",
+            "\"filtered\":\"_ws.expert\"",
+            "\"_ws_expert__ws_expert_message\"",
+        ),
+    ];
+    for (format, filtered, expanded) in formats {
+        for (option, hidden) in [("-j", true), ("-J", false)] {
+            let output = run(&[
+                "-n",
+                "-c",
+                "1",
+                "--pf-state-budget",
+                "1",
+                "-T",
+                format,
+                option,
+                "frame",
+                "-r",
+                &capture,
+            ]);
+            assert_eq!(output.status.code(), Some(0), "{format} {option}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                (stdout.contains(filtered), stdout.contains(expanded)),
+                (hidden, !hidden),
+                "{format} {option} frame:\n{stdout}"
+            );
+        }
+    }
+}
+
 /// Each frame that evicts older state to make room carries one note, and
 /// a budget with room to spare evicts nothing.
 #[test]

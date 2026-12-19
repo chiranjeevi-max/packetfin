@@ -376,7 +376,10 @@ impl SessionState {
                 self.end_tcp_connection(key);
                 true
             }
-            _ => false,
+            _ => {
+                self.end_evicted_connection(key, segment);
+                false
+            }
         };
 
         let mut conversation = TcpConversation::new(next_stream(&mut self.next_tcp_stream));
@@ -479,6 +482,8 @@ impl SessionState {
                 };
             }
             self.end_tcp_connection(key);
+        } else {
+            self.end_evicted_connection(key, segment);
         }
 
         let mut conversation = TcpConversation::new(next_stream(&mut self.next_tcp_stream));
@@ -490,6 +495,19 @@ impl SessionState {
         };
         self.put_conversation(store_key, ConversationState::Tcp(conversation));
         assignment
+    }
+
+    /// End what an earlier connection left on a tuple whose conversation is
+    /// gone, when a SYN opens a new one there.
+    ///
+    /// Eviction can remove the conversation and keep its application state,
+    /// and without the conversation no restart is detected. A SYN opens a
+    /// new connection either way, so nothing the tuple holds belongs to it.
+    /// Other segments continue the connection and keep their state.
+    fn end_evicted_connection(&mut self, key: ConversationKey, segment: TcpSegment) {
+        if segment.syn {
+            self.end_tcp_connection(key);
+        }
     }
 
     /// End a TCP connection whose endpoints a new SYN reuses.
@@ -583,6 +601,7 @@ fn next_stream(counter: &mut u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::stream::{DnsConversation, HttpConversation};
     use crate::state::{DEFAULT_STATE_BUDGET, SessionState, StateStore};
 
     const SOURCE: [u8; 4] = [192, 0, 2, 1];
@@ -710,6 +729,67 @@ mod tests {
                 packet_number: 3
             }
         );
+    }
+
+    /// Record one segment through the stream-only or the analysis path.
+    fn open(state: &mut SessionState, key: ConversationKey, segment: TcpSegment, analyzed: bool) {
+        if !analyzed {
+            state.tcp_stream(key, segment, false);
+            return;
+        }
+        let observation = TcpObservation {
+            direction: segment.direction,
+            sequence: segment.sequence,
+            acknowledgement: segment.acknowledgement,
+            window: 65_535,
+            payload_len: 0,
+            syn: segment.syn,
+            ack: segment.ack,
+            fin: segment.fin,
+            rst: segment.rst,
+            psh: false,
+            wscale: None,
+            has_sack: false,
+            sack_delivered: 0,
+            frame: 1,
+            timestamp: None,
+            ulp: None,
+            payload: Vec::new(),
+        };
+        let options = TcpAnalysisOptions {
+            analyze: true,
+            relative: true,
+            track_bytes_in_flight: true,
+            default_window_scaling: -1,
+            fastrt_supersedes_ooo: true,
+        };
+        state.tcp_observe(key, observation, options, 1, false);
+    }
+
+    #[test]
+    fn a_syn_whose_conversation_was_evicted_ends_the_old_connection() {
+        let (key, direction) = tcp_key(40_000, 443);
+        let store_key = ConversationStateKey::Tcp(key);
+        for analyzed in [false, true] {
+            let mut state = SessionState::new(1 << 20);
+            open(&mut state, key, syn(direction, 1_000), analyzed);
+            assert!(state.put(key, HttpConversation::default()));
+            assert!(state.put(key, DnsConversation::default()));
+            state
+                .conversations
+                .take_for_conversation(&mut state.budget, &store_key);
+            // A later segment of the same connection keeps what it left.
+            open(&mut state, key, plain(direction, 1_001), analyzed);
+            assert!(state.http.contains_key(&key), "analyzed {analyzed}");
+            state
+                .conversations
+                .take_for_conversation(&mut state.budget, &store_key);
+            // A SYN opens a new connection (RFC 9293 section 3.5), which
+            // must not inherit the evicted one's requests or tunnel.
+            open(&mut state, key, syn(direction, 2_000), analyzed);
+            assert!(!state.http.contains_key(&key), "analyzed {analyzed}");
+            assert!(!state.dns_tcp.contains_key(&key), "analyzed {analyzed}");
+        }
     }
 
     #[test]

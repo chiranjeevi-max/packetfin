@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/app-icon/icon-master-dark.svg">
+  <img align="right" src="assets/app-icon/icon-master-light.svg" width="96" height="96" alt="">
+</picture>
+
 # Packetfin
 
 [![CI](https://github.com/chiranjeevi-max/packetfin/actions/workflows/ci.yml/badge.svg)](https://github.com/chiranjeevi-max/packetfin/actions/workflows/ci.yml)
@@ -167,6 +172,7 @@ packetfin/
 ├── .github/
 │   ├── ISSUE_TEMPLATE/
 │   └── workflows/
+├── assets/app-icon/
 ├── crates/
 │   ├── packetfin/
 │   │   ├── src/

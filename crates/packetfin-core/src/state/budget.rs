@@ -54,6 +54,7 @@ pub(super) struct Budget {
     clock: u64,
     suspended: bool,
     dropped: bool,
+    evicted: bool,
     /// Every retained entry's stamp, oldest first, with the table holding it.
     order: BTreeMap<u64, Table>,
 }
@@ -71,6 +72,7 @@ impl Budget {
             clock: 0,
             suspended: false,
             dropped: false,
+            evicted: false,
             order: BTreeMap::new(),
         }
     }
@@ -96,6 +98,15 @@ impl Budget {
     /// loss as an expert item on that frame.
     pub(super) fn take_dropped(&mut self) -> bool {
         std::mem::take(&mut self.dropped)
+    }
+
+    /// Whether older state has been evicted to make room since the last
+    /// check.
+    ///
+    /// Like [`Budget::take_dropped`], the frame being decoded consumes this
+    /// once, so one expert covers every eviction that frame caused.
+    pub(super) fn take_evicted(&mut self) -> bool {
+        std::mem::take(&mut self.evicted)
     }
 
     /// Suspend or resume state retention, returning the previous setting.
@@ -138,6 +149,19 @@ pub(crate) fn state_dropped_expert() -> ExpertInfo {
         severity: Severity::Warning,
         group: Group::Sequence,
         message: "state budget exhausted; state dropped".to_string(),
+    }
+}
+
+/// The expert item reported when older state is evicted to make room.
+///
+/// The evicted state belonged to other conversations or datagrams, which
+/// may later decode without it, so its loss is reported on the frame whose
+/// state needed the room.
+pub(crate) fn state_evicted_expert() -> ExpertInfo {
+    ExpertInfo {
+        severity: Severity::Note,
+        group: Group::Sequence,
+        message: "state budget exhausted; older state evicted".to_string(),
     }
 }
 
@@ -410,13 +434,14 @@ impl SessionState {
     }
 
     /// Evict the least recently used entries, whichever tables hold them,
-    /// until the ledger fits.
+    /// until the ledger fits, and record that the current frame evicted.
     fn settle(&mut self) {
         while self.budget.used > self.budget.limit {
             let Some((stamp, table)) = self.budget.order.pop_first() else {
                 break;
             };
             self.evict(table, stamp);
+            self.budget.evicted = true;
         }
     }
 }
@@ -538,6 +563,8 @@ mod tests {
         assert!(state.sequences.peek(&sequence_key(1)).is_none());
         assert!(state.sequences.peek(&sequence_key(2)).is_some());
         assert!(!state.take_dropped(), "evicting older state is not a loss");
+        assert!(state.take_evicted());
+        assert!(!state.take_evicted(), "a frame consumes the note once");
         assert_consistent(&state);
     }
 
@@ -623,6 +650,7 @@ mod tests {
         );
         assert_eq!(state.used(), sequence_charge());
         assert!(state.take_dropped());
+        assert!(!state.take_evicted());
         assert_consistent(&state);
     }
 
@@ -637,6 +665,7 @@ mod tests {
         );
         assert!(state.templates.is_empty());
         assert!(state.take_dropped());
+        assert!(!state.take_evicted());
         assert_consistent(&state);
         let expert = state_dropped_expert();
         assert_eq!(expert.severity, Severity::Warning);
@@ -654,6 +683,7 @@ mod tests {
             !state.take_dropped(),
             "disabled retention is not a state loss"
         );
+        assert!(!state.take_evicted());
         assert_consistent(&state);
     }
 

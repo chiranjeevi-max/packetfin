@@ -221,6 +221,10 @@ mod tests {
         state.store_template(key(MAX_TEMPLATES as u16), entry(9_999, 1));
         assert_eq!(state.templates.len(), MAX_TEMPLATES);
         assert_eq!(state.lookup_template(&key(0)), None);
+        assert!(
+            !state.take_evicted(),
+            "the template cap is not the state budget"
+        );
         assert!(state.lookup_template(&key(MAX_TEMPLATES as u16)).is_some());
     }
 

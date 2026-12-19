@@ -262,6 +262,22 @@ fn state_loss_expert_renders_in_every_tree_output() {
     }
 }
 
+/// Each frame that evicts older state to make room carries one note, and
+/// a budget with room to spare evicts nothing.
+#[test]
+fn state_eviction_note_marks_each_evicting_frame() {
+    const NOTE: &str = "[Expert Info (Note/Sequence): state budget exhausted; older state evicted]";
+    let capture = fixture_path("udp-streams.pcap");
+    // Room for one 784-byte UDP conversation: frames 3 to 8 each start a
+    // conversation that evicts the previous one.
+    for (budget, notes) in [("800", 6), ("268435456", 0)] {
+        let output = run(&["-n", "-V", "--pf-state-budget", budget, "-r", &capture]);
+        assert_eq!(output.status.code(), Some(0), "budget {budget}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.matches(NOTE).count(), notes, "budget {budget}");
+    }
+}
+
 /// Replace the PDML `<pdml ... time="...">` wall-clock attribute with a
 /// fixed placeholder. Two invocations can straddle a second boundary even
 /// when their packet output is identical; this test compares packet limits,

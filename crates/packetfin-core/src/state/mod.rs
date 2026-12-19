@@ -392,6 +392,13 @@ impl SessionState {
         self.budget.take_dropped()
     }
 
+    /// Whether older state has been evicted to make room since the last
+    /// check; the decoder consumes this once per frame, like
+    /// [`SessionState::take_dropped`].
+    pub(crate) fn take_evicted(&mut self) -> bool {
+        self.budget.take_evicted()
+    }
+
     /// Install the loaded TLS key log for this session.
     ///
     /// The CLI reads the file once at startup; the decoder only receives the
@@ -816,8 +823,10 @@ impl DecodeSession {
             observe_only,
         );
         if self.state.take_dropped() {
-            let expert = budget::state_dropped_expert();
-            packet.tree.frame.add_expert(expert);
+            packet.tree.frame.add_expert(budget::state_dropped_expert());
+        }
+        if self.state.take_evicted() {
+            packet.tree.frame.add_expert(budget::state_evicted_expert());
         }
         packet
     }

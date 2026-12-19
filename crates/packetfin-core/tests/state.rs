@@ -287,6 +287,9 @@ fn retained_by<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> usize {
     session.budget_used()
 }
 
+/// The note on a frame that evicted older state to make room.
+const EVICTED: &str = "state budget exhausted; older state evicted";
+
 #[test]
 fn a_growing_tcp_stream_evicts_older_state_of_another_table() -> Result<(), String> {
     let fragment = frames("ipv4-fragments")?;
@@ -303,13 +306,18 @@ fn a_growing_tcp_stream_evicts_older_state_of_another_table() -> Result<(), Stri
     let budget = before + (after - before) / 2;
     let mut session = DecodeSession::with_budget(DecodeOptions::default(), budget);
     session.decode(fragment);
-    for frame in tcp {
+    // The growth evicts the fragment, which the second frame notes; the
+    // conversation itself is never lost.
+    for (frame, expected) in tcp.iter().zip([&[][..], &[EVICTED]]) {
         let packet = session.decode(frame);
-        assert!(
-            packet.tree.frame.experts.is_empty(),
-            "frame {} lost state the budget could keep",
-            frame.number
-        );
+        let experts: Vec<&str> = packet
+            .tree
+            .frame
+            .experts
+            .iter()
+            .map(|expert| expert.message.as_str())
+            .collect();
+        assert_eq!(experts, expected, "frame {}", frame.number);
         assert_eq!(u32_values(&packet, "tcp.stream"), vec![0]);
     }
     assert_eq!(session.budget_used(), grown, "only the older fragment went");

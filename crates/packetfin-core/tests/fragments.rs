@@ -507,6 +507,25 @@ fn retained_by(frames: &[Vec<u8>]) -> usize {
     session.budget_used()
 }
 
+/// Each frame's own expert messages, in frame order.
+fn frame_experts(packets: &[Packet]) -> Vec<Vec<&str>> {
+    packets
+        .iter()
+        .map(|packet| {
+            packet
+                .tree
+                .frame
+                .experts
+                .iter()
+                .map(|expert| expert.message.as_str())
+                .collect()
+        })
+        .collect()
+}
+
+/// The note on a frame that evicted older state to make room.
+const EVICTED: &str = "state budget exhausted; older state evicted";
+
 #[test]
 fn the_least_recently_used_state_is_evicted_across_tables() {
     let segment = udp(&[0x77; 92]);
@@ -521,11 +540,7 @@ fn the_least_recently_used_state_is_evicted_across_tables() {
     // The older conversation makes room for the newer fragment buffer.
     let mut session = DecodeSession::with_budget(DecodeOptions::default(), budget);
     let packets = decode(&mut session, &[plain.clone(), first.clone(), last.clone()]);
-    assert!(
-        packets
-            .iter()
-            .all(|packet| packet.tree.frame.experts.is_empty())
-    );
+    assert_eq!(frame_experts(&packets), [vec![], vec![EVICTED], vec![]]);
     let completed = packets
         .get(2)
         .and_then(|packet| fragment_container(packet, "ip.fragments"));
@@ -539,10 +554,10 @@ fn the_least_recently_used_state_is_evicted_across_tables() {
     // The older fragment buffer makes room for the newer conversation.
     let mut session = DecodeSession::with_budget(DecodeOptions::default(), budget);
     let packets = decode(&mut session, &[first, plain, last]);
-    assert!(
-        packets
-            .iter()
-            .all(|packet| packet.tree.frame.experts.is_empty())
+    // The last fragment then buffers alone and evicts the conversation.
+    assert_eq!(
+        frame_experts(&packets),
+        [vec![], vec![EVICTED], vec![EVICTED]]
     );
     assert!(
         packets

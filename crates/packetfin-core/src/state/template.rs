@@ -137,20 +137,15 @@ pub(super) fn make_room(
         // the hard limit independent of that constant.
         return false;
     }
-    let mut evict_oldest = |templates: &mut StateStore<TemplateEntry>| {
-        templates
-            .oldest()
-            .is_some_and(|stamp| templates.evict(budget, stamp))
-    };
     if !templates.contains_key(key) {
         while templates.len() >= MAX_TEMPLATES {
-            if !evict_oldest(templates) {
+            if !templates.evict_oldest(budget) {
                 break;
             }
         }
     }
     while templates.used().saturating_add(charge) > MAX_TEMPLATE_BYTES {
-        if !evict_oldest(templates) {
+        if !templates.evict_oldest(budget) {
             break;
         }
     }

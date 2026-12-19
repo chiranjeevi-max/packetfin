@@ -40,9 +40,8 @@ macro_rules! session_tables {
         )*
 
         impl SessionState {
-            /// Evict the entry stamped `stamp` from `table`, returning
-            /// whether one was removed.
-            pub(super) fn evict(&mut self, table: Table, stamp: u64) -> bool {
+            /// Evict the entry stamped `stamp` from `table`.
+            pub(super) fn evict(&mut self, table: Table, stamp: u64) {
                 match table {
                     $(Table::$variant => self.$field.evict(&mut self.budget, stamp),)*
                 }

@@ -248,16 +248,26 @@ impl<V: Retained> StateStore<V> {
         self.restamp(budget, key).map(|entry| &mut entry.value)
     }
 
-    /// Recompute an entry's charge after mutating its value in place,
-    /// returning the entry's stamp; [`SessionState::recharge`] settles the
-    /// ledger next.
-    fn recharge(&mut self, budget: &mut Budget, key: &V::Key) -> Option<u64> {
-        let entry = self.entries.get_mut(key)?;
+    /// Recompute an entry's charge after mutating its value in place;
+    /// [`SessionState::recharge`] settles the ledger next.
+    ///
+    /// An entry that has grown past the limit can never be kept, so it is
+    /// released at once rather than after every older entry of the session
+    /// has been evicted for it, and [`SessionState::take_dropped`] becomes
+    /// true.
+    fn recharge(&mut self, budget: &mut Budget, key: &V::Key) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
         let old = entry.bytes;
         let new = Self::charge_for(&entry.value);
+        if new > budget.limit {
+            self.take_value(budget, key);
+            budget.dropped = true;
+            return;
+        }
         entry.bytes = new;
         budget.used = budget.used.saturating_sub(old).saturating_add(new);
-        Some(entry.stamp)
     }
 
     /// Remove and return the value for `key`.
@@ -301,20 +311,23 @@ impl<V: Retained> StateStore<V> {
         self.keys.clear();
     }
 
-    /// Evict the entry stamped `stamp`, returning whether one was removed.
-    pub(super) fn evict(&mut self, budget: &mut Budget, stamp: u64) -> bool {
-        let Some(key) = self.keys.get(&stamp).copied() else {
+    /// Evict the entry stamped `stamp`, if this table holds it.
+    pub(super) fn evict(&mut self, budget: &mut Budget, stamp: u64) {
+        if let Some(key) = self.keys.get(&stamp).copied() {
+            self.take_value(budget, &key);
+        }
+    }
+
+    /// Evict this table's least recently used entry, returning whether it
+    /// held one.
+    ///
+    /// Only a table with caps of its own evicts this way; the session budget
+    /// evicts across tables.
+    pub(super) fn evict_oldest(&mut self, budget: &mut Budget) -> bool {
+        let Some((_, &key)) = self.keys.first_key_value() else {
             return false;
         };
         self.take_value(budget, &key).is_some()
-    }
-
-    /// The stamp of this table's least recently used entry.
-    ///
-    /// Only a table with caps of its own evicts by this; the session budget
-    /// evicts across tables.
-    pub(super) fn oldest(&self) -> Option<u64> {
-        self.keys.first_key_value().map(|(&stamp, _)| stamp)
     }
 
     /// Insert or replace the value for `key` without settling the ledger,
@@ -357,16 +370,16 @@ impl SessionState {
     /// Store `value` in its table, then evict the least recently used state
     /// of any table until the budget fits; returns whether it was retained.
     ///
-    /// The value is the newest entry, so it is evicted only when it alone
-    /// exceeds the limit, and then it is not stored at all. Nothing is
-    /// retained while state is suspended.
+    /// A value that alone exceeds the limit is not stored, and evicts
+    /// nothing; otherwise it is the newest entry and survives the eviction.
+    /// Nothing is retained while state is suspended.
     pub(super) fn put<V: Retained>(&mut self, key: V::Key, value: V) -> bool {
         let (store, budget) = V::table(self);
         if budget.suspended {
             return false;
         }
         let retained = store.put_value(budget, key, value);
-        self.settle(None);
+        self.settle();
         retained
     }
 
@@ -381,39 +394,29 @@ impl SessionState {
     pub(super) fn put_conversation<V: Retained>(&mut self, key: V::Key, value: V) {
         let (store, budget) = V::table(self);
         store.put_value(budget, key, value);
-        self.settle(None);
+        self.settle();
     }
 
     /// Recharge an entry whose value grew or shrank in place, then settle
     /// the budget, suspended or not.
     ///
     /// The entry is the most recently used one after the borrow that
-    /// changed it. If it alone exceeds the limit it is evicted last, and the
-    /// current frame reports the loss.
+    /// changed it, so it survives the eviction unless it alone exceeds the
+    /// limit; then it is released and the current frame reports the loss.
     pub(super) fn recharge<V: Retained>(&mut self, key: &V::Key) {
         let (store, budget) = V::table(self);
-        let grown = store.recharge(budget, key);
-        self.settle(grown);
+        store.recharge(budget, key);
+        self.settle();
     }
 
     /// Evict the least recently used entries, whichever tables hold them,
     /// until the ledger fits.
-    ///
-    /// `grown` is the stamp of an entry whose growth needed the room; losing
-    /// it is reported on the current frame.
-    fn settle(&mut self, grown: Option<u64>) {
+    fn settle(&mut self) {
         while self.budget.used > self.budget.limit {
-            let Some((&stamp, &table)) = self.budget.order.first_key_value() else {
+            let Some((stamp, table)) = self.budget.order.pop_first() else {
                 break;
             };
-            if !self.evict(table, stamp) {
-                // Every stamp in the order names a retained entry, so this
-                // is unreachable; removing the stamp keeps the loop finite
-                // if that ever stops holding.
-                self.budget.order.remove(&stamp);
-            } else if grown == Some(stamp) {
-                self.budget.dropped = true;
-            }
+            self.evict(table, stamp);
         }
     }
 }
@@ -596,6 +599,29 @@ mod tests {
 
         assert_eq!(state.used(), 0);
         assert!(state.templates.is_empty());
+        assert!(state.take_dropped());
+        assert_consistent(&state);
+    }
+
+    #[test]
+    fn an_entry_that_outgrows_the_limit_evicts_nothing_else() {
+        let mut state = SessionState::new(template_charge(1) + sequence_charge());
+        state.put(sequence_key(1), sequence(1));
+        state.put(template_key(1), template(1));
+        if let Some(entry) = state
+            .templates
+            .get_mut_for_conversation(&mut state.budget, &template_key(1))
+        {
+            entry.fields = template(64).fields;
+        }
+        state.recharge::<TemplateEntry>(&template_key(1));
+
+        assert!(state.templates.is_empty());
+        assert!(
+            state.sequences.peek(&sequence_key(1)).is_some(),
+            "older state that fits stays"
+        );
+        assert_eq!(state.used(), sequence_charge());
         assert!(state.take_dropped());
         assert_consistent(&state);
     }

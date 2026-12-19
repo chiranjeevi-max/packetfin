@@ -245,6 +245,9 @@ impl DetailWriter {
             ),
         );
         self.write_line(1, "Character encoding: ASCII (0)");
+        for expert in &packet.tree.frame.experts {
+            self.write_expert(expert, 1);
+        }
     }
 
     /// Render one `pkt_comment` body.

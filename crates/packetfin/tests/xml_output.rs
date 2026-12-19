@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use packetfin_testkit::fixtures::{self, Fixture, GoldenCase};
-use packetfin_testkit::golden::{self, Suite};
+use packetfin_testkit::golden::{self, Normalization, Suite};
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
 
@@ -85,137 +85,30 @@ fn stderr_text(run: &Run) -> String {
     String::from_utf8_lossy(&run.stderr).into_owned()
 }
 
+/// PDML and PSML cases, compared after their suite's normalization.
 #[test]
-fn golden_xml_cases_match() {
-    let mut compared = 0_usize;
-    for (fixture, case) in golden::owned_cases(Suite::Xml) {
-        let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
-        let run = run(&args);
-        let expected = match golden::load(fixture.name, case.id) {
-            Ok(expected) => expected,
-            Err(message) => {
-                eprintln!("{message}");
-                std::process::exit(1);
-            }
-        };
-        let observed = golden::normalize_volatile(case.id, &run.stdout);
-        let stored = golden::normalize_volatile(case.id, &expected.stdout);
-        assert_eq!(
-            status_code(run.status),
-            Some(expected.status),
-            "{}/{}: status; stderr: {}",
-            fixture.name,
-            case.id,
-            stderr_text(&run)
-        );
-        assert_eq!(
-            observed,
-            stored,
-            "{}/{}: stdout differs; stderr: {}",
-            fixture.name,
-            case.id,
-            stderr_text(&run)
-        );
-        compared += 1;
+fn golden_xml_cases_match() -> Result<(), String> {
+    // Both suites run, so a PDML difference does not hide a PSML one.
+    let failures: Vec<String> = [Suite::Pdml, Suite::Psml]
+        .into_iter()
+        .filter_map(|suite| golden::compare_owned_cases(suite, BIN).err())
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
     }
-    assert!(compared > 0, "no PDML/PSML golden cases were compared");
 }
 
+/// Cases that compare only the PDML lines of the fields they name.
 #[test]
-fn pdml_mask_families_match_golden_lines() -> Result<(), String> {
-    let masks = [
-        (
-            "ipv6-basic",
-            "pdml-mask-ipv6",
-            vec![
-                "ipv6.version",
-                "ipv6.tclass",
-                "ipv6.tclass.dscp",
-                "ipv6.tclass.ecn",
-                "ipv6.flow",
-                "ip.hdr_len",
-                "ip.flags",
-                "ip.flags.rb",
-                "ip.flags.df",
-                "ip.flags.mf",
-                "ip.frag_offset",
-            ],
-        ),
-        (
-            "ipv4-basic",
-            "pdml-mask-ipv4",
-            vec![
-                "ip.version",
-                "ip.hdr_len",
-                "ip.dsfield",
-                "ip.dsfield.dscp",
-                "ip.dsfield.ecn",
-                "ip.flags",
-                "ip.flags.rb",
-                "ip.flags.df",
-                "ip.flags.mf",
-                "ip.frag_offset",
-            ],
-        ),
-        (
-            "dns-compression",
-            "pdml-mask-flags",
-            vec![
-                "dns.flags",
-                "dns.flags.recavail",
-                "dns.flags.z",
-                "dns.flags.authenticated",
-                "dns.flags.checkdisable",
-                "dns.flags.rcode",
-            ],
-        ),
-        (
-            "dns-query-response",
-            "pdml-mask-flags",
-            vec![
-                "dns.flags",
-                "dns.flags.response",
-                "dns.flags.opcode",
-                "dns.flags.truncated",
-                "dns.flags.recdesired",
-                "dns.flags.recavail",
-                "dns.flags.z",
-                "dns.flags.checkdisable",
-                "dns.flags.rcode",
-            ],
-        ),
-        (
-            "dns-update",
-            "pdml-mask-flags",
-            vec!["dns.flags", "dns.flags.opcode", "dns.flags.recdesired"],
-        ),
-        (
-            "dns-mdns-llmnr",
-            "pdml-mask-flags",
-            vec!["dns.flags", "dns.flags.conflict", "dns.flags.recdesired"],
-        ),
-        (
-            "dns-malformed",
-            "pdml-mask-flags",
-            vec![
-                "dns.flags",
-                "dns.flags.response",
-                "dns.flags.opcode",
-                "dns.flags.truncated",
-                "dns.flags.recdesired",
-                "dns.flags.z",
-                "dns.flags.checkdisable",
-            ],
-        ),
-        ("tcp-handshake", "pdml-mask-tcpflags", vec!["tcp.flags"]),
-    ];
+fn pdml_named_field_lines_match_golden_lines() {
     let mut compared = 0_usize;
-    for (fixture, case) in golden::owned_cases(Suite::PdmlMask) {
-        let names = masks
-            .iter()
-            .find(|(name, id, _)| *name == fixture.name && *id == case.id)
-            .map(|(_, _, names)| names)
-            .ok_or_else(|| format!("no mask fields listed for {}/{}", fixture.name, case.id))?;
+    let cases = golden::cases_of(|suite| match suite {
+        Suite::PdmlLines(names) => Some(names),
+        _ => None,
+    });
+    for (fixture, case, names) in cases {
         let (observed, stored) = golden_case(fixture, &case);
         assert_eq!(
             named_lines(&observed, names),
@@ -226,8 +119,7 @@ fn pdml_mask_families_match_golden_lines() -> Result<(), String> {
         );
         compared += 1;
     }
-    assert_eq!(compared, masks.len(), "a mask entry names no owned case");
-    Ok(())
+    assert!(compared > 0, "no PDML named-line case was compared");
 }
 
 /// Run one owned case and return its stdout with the stored stdout.
@@ -261,24 +153,6 @@ fn named_lines(text: &str, names: &[&str]) -> Vec<String> {
         .filter(|line| attribute(line, "name").is_some_and(|name| names.contains(&name.as_str())))
         .map(|line| line.trim_start().to_string())
         .collect()
-}
-
-#[test]
-fn pdml_escape_golden_matches_full_string_lines() {
-    let names = ["dns.qry.name", "dns.txt"];
-    let mut compared = 0_usize;
-    for (fixture, case) in golden::owned_cases(Suite::PdmlEscape) {
-        let (observed, stored) = golden_case(fixture, &case);
-        assert_eq!(
-            named_lines(&observed, &names),
-            named_lines(&stored, &names),
-            "{}/{}: PDML string lines differ",
-            fixture.name,
-            case.id
-        );
-        compared += 1;
-    }
-    assert!(compared > 0, "no PDML escape case was compared");
 }
 
 #[test]
@@ -487,8 +361,8 @@ fn specified_fields_ignore_the_protocol_filter() {
     // The PDML root carries a wall-clock generation time; compare after
     // normalizing it so two runs in different seconds still agree.
     assert_eq!(
-        golden::normalize_volatile("pdml", &plain.stdout),
-        golden::normalize_volatile("pdml", &filtered.stdout)
+        Normalization::Pdml.apply(&plain.stdout),
+        Normalization::Pdml.apply(&filtered.stdout)
     );
     let text = String::from_utf8_lossy(&plain.stdout);
     assert!(text.contains("<field name=\"arp.opcode\" value=\"1\"/>"));

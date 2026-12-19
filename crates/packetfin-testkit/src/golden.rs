@@ -39,11 +39,12 @@ pub fn golden_dir() -> PathBuf {
 
 /// The test that compares a registered golden case with its stored output.
 ///
-/// [`owner`] gives every case exactly one suite. A suite's test takes its
-/// cases from [`owned_cases`] and compares every one of them, so a new case
-/// can be neither skipped nor claimed by two tests. Unless a variant says
-/// otherwise, the comparison covers stdout and the exit status; stderr is
-/// left out because diagnostics use Packetfin's own wording.
+/// Every case declares its suite where it is registered. A suite's test
+/// takes its cases from [`owned_cases`], or from [`cases_of`] when the suite
+/// carries data, and compares every one of them, so a case can be neither
+/// skipped nor claimed by two tests. Unless a variant says otherwise, the
+/// comparison covers stdout and the exit status; stderr is left out because
+/// diagnostics use Packetfin's own wording.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Suite {
     /// `-T fields` output.
@@ -60,14 +61,13 @@ pub enum Suite {
     Print,
     /// `-T json` and `-T jsonraw`.
     Json,
-    /// PDML and PSML, with the producer identity and generation time
-    /// normalized.
-    Xml,
-    /// PDML lines of the named flag fields; the rest of the tree has
-    /// recorded output-model differences.
-    PdmlMask,
-    /// PDML lines of the named string fields.
-    PdmlEscape,
+    /// PDML, with the producer identity and generation time normalized.
+    Pdml,
+    /// PSML, with the producer identity normalized.
+    Psml,
+    /// PDML lines of the named fields; the rest of the tree has recorded
+    /// output-model differences.
+    PdmlLines(&'static [&'static str]),
     /// PDML protocol nesting around IPv6 extension headers.
     PdmlPlacement,
     /// `-T tabs`, and EK limited by `-e` or `-P`: stdout and status, byte
@@ -76,10 +76,10 @@ pub enum Suite {
     /// EK documents compared one by one after parsing, because the stored
     /// documents keep hash key order.
     EkTree,
-    /// The layer set and named layers of one EK document.
-    EkLayers,
-    /// The `_raw` protocol extents of one EK document.
-    EkExtents,
+    /// The layer set and the named layer of one EK document.
+    EkLayer(&'static str),
+    /// The named `_raw` protocol extents, in octets, of one EK document.
+    EkExtents(&'static [(&'static str, usize)]),
     /// The layer set of an EK document with a quoted header, and the
     /// header's nesting inside the ICMP layer; the layers themselves carry
     /// recorded output-model differences.
@@ -92,60 +92,147 @@ pub enum Suite {
     /// `-z` statistics and follow streams.
     Stats,
     /// Capture writing: stdout and status, and the written capture after
-    /// normalizing writer identity.
-    Write,
+    /// normalizing writer identity. The bytes are what Packetfin writes
+    /// after the stored capture, usually none.
+    Write(&'static [u8]),
 }
 
-/// The suite that owns a case, or `None` for a case id no suite expects.
-pub fn owner(case: &str) -> Option<Suite> {
-    let suite = match case {
-        "pdml-escape" => Suite::PdmlEscape,
-        "pdml-placement" | "pdml-j-udp" | "pdml-expand-udp" => Suite::PdmlPlacement,
-        "ek-p" | "ek-empty" | "ek-link-fields-two-pass" => Suite::TabsEk,
-        "ek-comments-mask" | "ek-comments-expand" | "ek-x-data" => Suite::EkLayers,
-        "ek-x-extents" => Suite::EkExtents,
-        "ek-quoted" => Suite::EkQuoted,
-        "ek-placement" => Suite::EkPlacement,
-        "ek-j-udp" | "ek-expand-udp" => Suite::EkTree,
-        "ps" => Suite::Ps,
-        "tls-streams" => Suite::Stats,
-        _ if case.starts_with("ps-") => Suite::Ps,
-        _ if case.starts_with("pdml-mask-") => Suite::PdmlMask,
-        _ if case.starts_with("pdml") || case.starts_with("psml") => Suite::Xml,
-        _ if case.starts_with("ek-tree") => Suite::EkTree,
-        _ if case.starts_with("ek-e-") || case.starts_with("tabs") => Suite::TabsEk,
-        _ if case.starts_with("json") => Suite::Json,
-        _ if case.starts_with("summary") => Suite::Summary,
-        _ if case.starts_with("filter") => Suite::Filter,
-        _ if case.starts_with("detail") => Suite::Detail,
-        _ if case.starts_with("hexdump") => Suite::Hexdump,
-        _ if case.starts_with("print-") || case.starts_with("sep-") => Suite::Print,
-        _ if ["stats", "follow", "dns-tree", "http-tree"]
-            .iter()
-            .any(|prefix| case.starts_with(prefix)) =>
-        {
-            Suite::Stats
+impl Suite {
+    /// How this suite's stored and observed stdout are normalized.
+    pub fn normalization(self) -> Normalization {
+        match self {
+            Self::Pdml | Self::PdmlLines(_) | Self::PdmlPlacement => Normalization::Pdml,
+            Self::Psml => Normalization::Psml,
+            Self::Ps => Normalization::PsRecords,
+            Self::Write(_) => Normalization::Capture,
+            Self::Fields
+            | Self::Summary
+            | Self::Filter
+            | Self::Detail
+            | Self::Hexdump
+            | Self::Print
+            | Self::Json
+            | Self::TabsEk
+            | Self::EkTree
+            | Self::EkLayer(_)
+            | Self::EkExtents(_)
+            | Self::EkQuoted
+            | Self::EkPlacement
+            | Self::Stats => Normalization::Exact,
         }
-        _ if case.starts_with("write-") => Suite::Write,
-        _ if FIELD_CASES.contains(&case) => Suite::Fields,
-        _ => return None,
-    };
-    Some(suite)
+    }
+
+    /// The variant's name, without the data it carries.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fields => "Fields",
+            Self::Summary => "Summary",
+            Self::Filter => "Filter",
+            Self::Detail => "Detail",
+            Self::Hexdump => "Hexdump",
+            Self::Print => "Print",
+            Self::Json => "Json",
+            Self::Pdml => "Pdml",
+            Self::Psml => "Psml",
+            Self::PdmlLines(_) => "PdmlLines",
+            Self::PdmlPlacement => "PdmlPlacement",
+            Self::TabsEk => "TabsEk",
+            Self::EkTree => "EkTree",
+            Self::EkLayer(_) => "EkLayer",
+            Self::EkExtents(_) => "EkExtents",
+            Self::EkQuoted => "EkQuoted",
+            Self::EkPlacement => "EkPlacement",
+            Self::Ps => "Ps",
+            Self::Stats => "Stats",
+            Self::Write(_) => "Write",
+        }
+    }
 }
 
-/// Every registered case `suite` owns, with its fixture.
+/// The parts of stdout that are identity, wall-clock or encoder state.
+///
+/// Both the stored golden and the observed output pass through the same
+/// normalization, so every other byte stays exact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Normalization {
+    /// Every byte is compared.
+    Exact,
+    /// PDML's root `creator` and `time` attributes and its stylesheet
+    /// comment carry the producing program's identity and generation time.
+    Pdml,
+    /// PSML's root carries the producing program's identity.
+    Psml,
+    /// Only the PostScript `putline` text records are kept.
+    PsRecords,
+    /// A written capture, normalized by [`normalize_capture`].
+    Capture,
+}
+
+impl Normalization {
+    /// Normalize `stdout` for comparison.
+    pub fn apply(self, stdout: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Exact => stdout.to_vec(),
+            Self::Capture => normalize_capture(stdout),
+            Self::PsRecords => {
+                let text = String::from_utf8_lossy(stdout);
+                let mut out = String::with_capacity(text.len());
+                for line in text.lines() {
+                    if is_putline_record(line) {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+                out.into_bytes()
+            }
+            Self::Pdml | Self::Psml => self.normalize_xml(stdout),
+        }
+    }
+
+    /// Replace the identity, and for PDML the generation time, in XML output.
+    fn normalize_xml(self, stdout: &[u8]) -> Vec<u8> {
+        let pdml = self == Self::Pdml;
+        let text = String::from_utf8_lossy(stdout);
+        let mut out = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            if pdml && line.starts_with("<!--") {
+                out.push_str("<!-- normalized -->\n");
+            } else if line.starts_with("<pdml ") || line.starts_with("<psml ") {
+                let mut normalized = replace_attribute(line, "creator", "creator");
+                if pdml {
+                    normalized = replace_attribute(&normalized, "time", "time");
+                }
+                out.push_str(&normalized);
+            } else {
+                out.push_str(line);
+            }
+        }
+        out.into_bytes()
+    }
+}
+
+/// Every registered case whose suite `select` maps to a value, with its
+/// fixture and that value, in registry order.
+///
+/// A suite that carries data hands it to its test this way:
+/// `cases_of(|suite| match suite { Suite::EkLayer(layer) => Some(layer), _ => None })`.
+pub fn cases_of<T>(
+    select: impl Fn(Suite) -> Option<T>,
+) -> impl Iterator<Item = (&'static Fixture, GoldenCase, T)> {
+    fixtures::all()
+        .iter()
+        .flat_map(|fixture| fixture.cases().into_iter().map(move |case| (fixture, case)))
+        .filter_map(move |(fixture, case)| select(case.suite).map(|value| (fixture, case, value)))
+}
+
+/// Every registered case that declares exactly `suite`, with its fixture.
 pub fn owned_cases(suite: Suite) -> impl Iterator<Item = (&'static Fixture, GoldenCase)> {
-    fixtures::all().iter().flat_map(move |fixture| {
-        fixture
-            .cases()
-            .into_iter()
-            .filter(move |case| owner(case.id) == Some(suite))
-            .map(move |case| (fixture, case))
-    })
+    cases_of(move |declared| (declared == suite).then_some(()))
+        .map(|(fixture, case, ())| (fixture, case))
 }
 
-/// Run every case `suite` owns with `program`, and compare its stdout and
-/// exit status with the stored output.
+/// Run every case that declares `suite` with `program`, and compare it with
+/// [`compare_case`].
 ///
 /// This is the whole check for a suite whose [`Suite`] variant names no
 /// other policy. The program runs from [`repo_root`], where the cases'
@@ -166,9 +253,7 @@ pub fn compare_owned_cases(suite: Suite, program: &str) -> Result<(), String> {
             .output()
             .map_err(|error| format!("cannot run {program}: {error}"))?;
         let status = output.status.code().unwrap_or(-1);
-        if let Err(message) =
-            compare_golden_stdout_status(fixture.name, case.id, &output.stdout, status)
-        {
+        if let Err(message) = compare_case(fixture.name, case, &output.stdout, status) {
             let stderr = String::from_utf8_lossy(&output.stderr);
             failures.push(format!("{message}\n  stderr: {}", stderr.trim_end()));
         }
@@ -186,170 +271,27 @@ pub fn compare_owned_cases(suite: Suite, program: &str) -> Result<(), String> {
     ))
 }
 
-/// `-T fields` case ids, listed so a new case id must choose its suite.
-const FIELD_CASES: &[&str] = &[
-    "frame-fields",
-    "lldp-8023-fields",
-    "interface-fields",
-    "eth-fields",
-    "link-fields",
-    "arp-fields",
-    "ip-fields",
-    "ip-option-fields",
-    "ip-checksum-fields",
-    "tso-fields",
-    "tso-checksum",
-    "tso-truncated-fields",
-    "tso-truncated-checksum",
-    "ipv6-fields",
-    "fragment-fields",
-    "ipv6-fragment-fields",
-    "fragment-fields-defragment-off",
-    "ipv6-fragment-fields-defragment-off",
-    "udp-fields",
-    "udp-time-fields",
-    "udp-checksum-fields",
-    "dns-fields",
-    "dns-link-fields",
-    "dns-link-fields-two-pass",
-    "dns-link-fields-r-queries",
-    "dns-link-fields-r-responses",
-    "dns-link-fields-r-c2",
-    "dns-link-fields-c1",
-    "dns-link-fields-c2",
-    "dns-link-fields-c3",
-    "dns-link-fields-m1",
-    "dns-link-fields-m2",
-    "dns-link-fields-m3",
-    "dns-link-r-literal",
-    "dns-link-r-literal-rejected",
-    "dns-link-r-retrans-literal",
-    "dns-link-missing-two-pass",
-    "dns-link-truncated-one-pass",
-    "dns-link-truncated-two-pass",
-    "dns-tcp-fields",
-    "http-fields",
-    "tls-fields",
-    "bgp-fields",
-    "tls-edge-fields",
-    "http-edge-fields",
-    "bgp-overlong-fields",
-    "http2-fields",
-    "http2-links",
-    "decode-as",
-    "decode-as-summary",
-    "syslog-fields",
-    "sflow-fields",
-    "cflow-fields",
-    "cflow-fields-before-refresh",
-    "cflow-fields-before-withdrawal-data",
-    "snmp-fields",
-    "dhcp-fields",
-    "dhcpv6-fields",
-    "ntp-fields",
-    "tcp-fields",
-    "tcp-option-fields",
-    "tcp-checksum-fields",
-    "sack-relative",
-    "stream-fields",
-    "analysis-fields",
-    "analysis-absolute",
-    "analysis-disabled",
-    "analysis-no-tracking",
-    "analysis-no-timestamps",
-    "desegment-disabled",
-    "window-fields",
-    "window-default-scaling",
-    "syn-option-absent",
-    "relative-false",
-    "reassembly-fields",
-    "split-fields",
-    "fin-fields",
-    "dns-split-fields",
-    "http-split-fields",
-    "tls-split-fields",
-    "bgp-split-fields",
-    "link-fields-two-pass",
-    "link-fields-two-pass-r",
-    "link-fields-two-pass-json",
-    "link-fields-two-pass-r-requests",
-    "link-fields-two-pass-c2",
-    "icmp-fields",
-    "icmp-quoted-fields",
-    "icmpv6-fields",
-    "icmpv6-nd-fields",
-    "icmpv6-quoted-fields",
-    "icmpv6-options-fields",
-    "lldp-fields",
-    "stp-fields",
-    "lacp-fields",
-    "marker-fields",
-    "slow-fields",
-    "llc-fields",
-    "gre-fields",
-    "erspan-fields",
-    "vxlan-fields",
-    "geneve-fields",
-    "mpls-fields",
-    "ip-tunnel-fields",
-    "ospf-fields",
-    "ospf3-fields",
-    "vrrp-fields",
-    "bfd-fields",
-    "header-bom",
-    "field-defaults",
-    "field-escape-off",
-    "field-quote-double",
-    "field-quote-single",
-    "field-separator-comma",
-    "field-separator-space",
-    "field-aggregator-space",
-    "field-occurrence-first",
-    "field-occurrence-last",
-    "field-header",
-    "field-bom",
-    "field-header-bom",
-    "field-escape-off-quote-double",
-    "field-escape-off-quote-single",
-    "field-aggregator-tab",
-    "field-backslash-aggregator",
-    "field-backslash-separator",
-    "field-duplicates",
-    "field-count-one",
-    "field-count-two",
-    "field-count-over",
-    "field-flush",
-    "field-quiet",
-    "field-only-errors",
-    "field-quiet-flush",
-    "field-invalid-option",
-    "field-invalid-value",
-    "field-invalid-separator",
-    "field-count-zero",
-    "field-count-negative",
-    "field-count-text",
-    "eth-names-fields",
-    "eth-names-fields-n",
-    "udp-names-ports-fields",
-    "ip-names-nrb-fields",
-    "ip-names-hosts-fields",
-    "ip-names-dns-fields",
-    "ip-names-sni-fields",
-    "decode-as-tcp-dns-fields",
-    "decode-as-range-fields",
-    "decode-as-length-fields",
-    "decode-as-data-fields",
-    "decode-as-last-wins-fields",
-    "decode-as-reject-fields",
-    "decode-as-heuristic-off-fields",
-    "decode-as-heuristic-on-fields",
-    "cflow-prefs-fields",
-    "cflow-default-fields",
-    "ipv6-ext-forced-data-fields",
-    "ipv6-ext-forced-hopopts-fields",
-    "decode-as-overlap-fields",
-    "http-body",
-];
+/// Compare a run of `case` with its stored stdout and exit status.
+///
+/// Both stdouts pass through the case's [`Suite::normalization`]; stderr is
+/// left out because diagnostics use Packetfin's own wording.
+pub fn compare_case(
+    fixture: &str,
+    case: &GoldenCase,
+    stdout: &[u8],
+    status: i32,
+) -> Result<(), String> {
+    let expected = load(fixture, case.id)?;
+    let normalization = case.suite.normalization();
+    compare_stream(
+        fixture,
+        case.id,
+        "stdout",
+        &normalization.apply(&expected.stdout),
+        &normalization.apply(stdout),
+    )?;
+    compare_status(fixture, case.id, expected.status, status)
+}
 
 /// Load the stored stdout, stderr and exit status for one fixture case.
 pub fn load(fixture: &str, case: &str) -> Result<Golden, String> {
@@ -380,39 +322,6 @@ pub fn load(fixture: &str, case: &str) -> Result<Golden, String> {
         stderr,
         status,
     })
-}
-
-/// Compare a run against the stored golden output for one fixture case.
-///
-/// The returned error names the fixture, the case and the first byte offset
-/// that differs.
-pub fn compare_golden(
-    fixture: &str,
-    case: &str,
-    stdout: &[u8],
-    stderr: &[u8],
-    status: i32,
-) -> Result<(), String> {
-    let expected = load(fixture, case)?;
-    compare_stream(fixture, case, "stdout", &expected.stdout, stdout)?;
-    compare_stream(fixture, case, "stderr", &expected.stderr, stderr)?;
-    compare_status(fixture, case, expected.status, status)
-}
-
-/// Compare a run against the stored stdout and exit status, ignoring stderr.
-///
-/// Error messages use Packetfin's own wording, so a case whose expected
-/// stderr has different text uses this policy while its stdout and exit
-/// status still have to match exactly.
-pub fn compare_golden_stdout_status(
-    fixture: &str,
-    case: &str,
-    stdout: &[u8],
-    status: i32,
-) -> Result<(), String> {
-    let expected = load(fixture, case)?;
-    compare_stream(fixture, case, "stdout", &expected.stdout, stdout)?;
-    compare_status(fixture, case, expected.status, status)
 }
 
 fn compare_status(fixture: &str, case: &str, expected: i32, status: i32) -> Result<(), String> {
@@ -467,52 +376,6 @@ fn compare_stream(
         expected.len(),
         observed.len()
     ))
-}
-
-/// Normalize the parts of XML output that are identity or wall-clock state.
-///
-/// PDML's root `creator` and `time` attributes and its stylesheet comment
-/// carry the producing program's identity and generation time; PSML's root
-/// carries only `creator`. Packetfin writes its own identity and cannot
-/// reproduce the stored generation time, so both the stored golden and the
-/// observed output pass through this function. Every other byte stays exact.
-pub fn normalize_volatile(case: &str, stdout: &[u8]) -> Vec<u8> {
-    if case.starts_with("write-") {
-        return normalize_capture(stdout);
-    }
-    let pdml = case.starts_with("pdml");
-    let psml = case.starts_with("psml");
-    let ps = case == "ps" || case.starts_with("ps-");
-    if ps {
-        let text = String::from_utf8_lossy(stdout);
-        let mut out = String::with_capacity(text.len());
-        for line in text.lines() {
-            if is_putline_record(line) {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        return out.into_bytes();
-    }
-    if !pdml && !psml {
-        return stdout.to_vec();
-    }
-    let text = String::from_utf8_lossy(stdout);
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        if pdml && line.starts_with("<!--") {
-            out.push_str("<!-- normalized -->\n");
-        } else if line.starts_with("<pdml ") || line.starts_with("<psml ") {
-            let mut normalized = replace_attribute(line, "creator", "creator");
-            if pdml {
-                normalized = replace_attribute(&normalized, "time", "time");
-            }
-            out.push_str(&normalized);
-        } else {
-            out.push_str(line);
-        }
-    }
-    out.into_bytes()
 }
 
 /// Decompress a capture stream and normalise implementation-specific bytes.
@@ -657,26 +520,4 @@ fn replace_attribute(line: &str, name: &str, value: &str) -> String {
     replaced.push_str(value);
     replaced.push_str(&line[value_end..]);
     replaced
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{FIELD_CASES, Fixture, Suite, fixtures, owner};
-
-    #[test]
-    fn every_listed_field_case_is_registered_and_reaches_the_fields_suite_once() {
-        let registered: Vec<_> = fixtures::all()
-            .iter()
-            .flat_map(Fixture::cases)
-            .map(|case| case.id)
-            .collect();
-        for (index, case) in FIELD_CASES.iter().enumerate() {
-            assert!(registered.contains(case), "{case} is not a registered case");
-            assert_eq!(owner(case), Some(Suite::Fields), "{case}");
-            assert!(
-                !FIELD_CASES.get(..index).unwrap_or_default().contains(case),
-                "{case} is listed twice"
-            );
-        }
-    }
 }

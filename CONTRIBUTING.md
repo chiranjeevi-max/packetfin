@@ -44,7 +44,7 @@ Two more scripts help when you change parsers or memory handling:
   ```
 
 - The files in `tests/golden/` hold the expected output of each test case and are never edited by hand. If your change needs new or updated expected output, say so in the pull request and a maintainer will regenerate it.
-- Each test case belongs to one test suite, chosen by `owner` in [`golden.rs`](crates/packetfin-testkit/src/golden.rs). The tests fail for a case that no suite owns and for an expected-output file that no case produces.
+- Each test case declares its test suite where it is registered in [`fixtures.rs`](crates/packetfin-testkit/src/fixtures.rs); the [`Suite`](crates/packetfin-testkit/src/golden.rs) variant decides how the case is compared and normalized. The tests fail for a declared suite that no test compares and for an expected-output file that no case produces.
 - `crates/packetfin/tests/reference/fields.tsv` is the expected `packetfin -G fields` output. When you add a field, add its row at the same position as in the field registry.
 - A new parser needs a fuzz target in `fuzz/fuzz_targets/`, with seed inputs in the target's own input format, and must run for at least five minutes without findings. Every crash becomes a regression test.
 

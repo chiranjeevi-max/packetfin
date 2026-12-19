@@ -278,6 +278,52 @@ fn an_unfittable_conversation_reports_a_frame_expert() -> Result<(), String> {
     Ok(())
 }
 
+/// Bytes the session retains after decoding `frames` with room to spare.
+fn retained_by<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> usize {
+    let mut session = DecodeSession::new(DecodeOptions::default());
+    for frame in frames {
+        session.decode(frame);
+    }
+    session.budget_used()
+}
+
+/// The note on a frame that evicted older state to make room.
+const EVICTED: &str = "state budget exhausted; older state evicted";
+
+#[test]
+fn a_growing_tcp_stream_evicts_older_state_of_another_table() -> Result<(), String> {
+    let fragment = frames("ipv4-fragments")?;
+    let fragment = fragment.first().ok_or("ipv4-fragments has no frames")?;
+    let tcp = frames("follow-tcp")?;
+    let tcp = tcp.get(..2).ok_or("follow-tcp has fewer than two frames")?;
+    let before = retained_by([fragment].into_iter().chain(tcp.first()));
+    let after = retained_by([fragment].into_iter().chain(tcp));
+    let grown = retained_by(tcp);
+    assert!(before < after, "the second segment grows the conversation");
+    assert!(grown < before, "the grown conversation fits alone");
+
+    // Room for the fragment and the new conversation, not for its growth.
+    let budget = before + (after - before) / 2;
+    let mut session = DecodeSession::with_budget(DecodeOptions::default(), budget);
+    session.decode(fragment);
+    // The growth evicts the fragment, which the second frame notes; the
+    // conversation itself is never lost.
+    for (frame, expected) in tcp.iter().zip([&[][..], &[EVICTED]]) {
+        let packet = session.decode(frame);
+        let experts: Vec<&str> = packet
+            .tree
+            .frame
+            .experts
+            .iter()
+            .map(|expert| expert.message.as_str())
+            .collect();
+        assert_eq!(experts, expected, "frame {}", frame.number);
+        assert_eq!(u32_values(&packet, "tcp.stream"), vec![0]);
+    }
+    assert_eq!(session.budget_used(), grown, "only the older fragment went");
+    Ok(())
+}
+
 #[test]
 fn udp_stream_fields_follow_the_checksum_with_zero_length_ranges() -> Result<(), String> {
     let frame = frames("udp-streams")?

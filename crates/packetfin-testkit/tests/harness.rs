@@ -1,11 +1,12 @@
 //! Harness tests: committed fixtures and goldens must match the registry, and
 //! golden comparison must report differences clearly.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use packetfin_testkit::fixtures::{self, Fixture, GoldenCase};
+use packetfin_testkit::golden::Suite;
 use packetfin_testkit::{export, golden};
 
 #[test]
@@ -46,7 +47,8 @@ fn committed_fixtures_match_generated_bytes() -> Result<(), String> {
 fn every_case_has_stored_golden_files() -> Result<(), String> {
     let directory = golden::golden_dir();
     for fixture in fixtures::all() {
-        for case in fixture.cases_with_paths(Path::new("output"), Path::new("scratch")) {
+        for case in fixture.cases() {
+            let case = case.with_paths(Path::new("output"), Path::new("scratch"));
             let capture = case.capture.as_ref().map(|_| "file");
             for extension in ["stdout", "stderr", "status"].into_iter().chain(capture) {
                 let path = directory
@@ -64,16 +66,139 @@ fn every_case_has_stored_golden_files() -> Result<(), String> {
     Ok(())
 }
 
+/// A suite no enabled test names would leave the cases that declare it
+/// uncompared.
 #[test]
-fn every_case_has_one_owning_suite() {
-    for fixture in fixtures::all() {
-        for case in fixture.cases() {
-            assert!(
-                golden::owner(case.id).is_some(),
-                "golden case {}/{} has no owning suite; add it to golden::owner",
+fn every_declared_suite_is_named_by_a_test() -> Result<(), String> {
+    let mut bodies = Vec::new();
+    for path in read_dir(&golden::repo_root().join("crates/packetfin/tests"))? {
+        if path.extension().is_some_and(|extension| extension == "rs") {
+            let source = fs::read_to_string(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            bodies.extend(enabled_test_bodies(&source));
+        }
+    }
+    let unnamed: BTreeSet<_> = golden::cases_of(Some)
+        .map(|(_, _, suite)| suite.name())
+        .filter(|name| !bodies.iter().any(|body| names_variant(body, name)))
+        .collect();
+    if unnamed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "no enabled test names these declared suites: {unnamed:?}"
+        ))
+    }
+}
+
+/// The bodies of the `#[test]` functions in `source` that are not
+/// `#[ignore]`d, without their line comments.
+///
+/// Test files declare their tests at the top level, so a function runs
+/// from its unindented `fn` line to its unindented closing brace.
+fn enabled_test_bodies(source: &str) -> Vec<String> {
+    let mut bodies = Vec::new();
+    let mut attributes: Vec<&str> = Vec::new();
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#[") || trimmed.starts_with("///") {
+            attributes.push(trimmed);
+            continue;
+        }
+        let test = attributes.contains(&"#[test]");
+        let ignored = attributes
+            .iter()
+            .any(|attribute| attribute.starts_with("#[ignore"));
+        attributes.clear();
+        if !line.starts_with("fn ") || !test {
+            continue;
+        }
+        let mut body = String::new();
+        for line in std::iter::once(line).chain(lines.by_ref()) {
+            body.push_str(line.split("//").next().unwrap_or_default());
+            body.push('\n');
+            if line == "}" {
+                break;
+            }
+        }
+        if !ignored {
+            bodies.push(body);
+        }
+    }
+    bodies
+}
+
+/// Whether `code` names `Suite::name` as a whole path.
+fn names_variant(code: &str, name: &str) -> bool {
+    let path = format!("Suite::{name}");
+    let identifier = |character: char| character.is_alphanumeric() || character == '_';
+    code.match_indices(&path).any(|(start, _)| {
+        let before = code.get(..start).and_then(|head| head.chars().next_back());
+        let after = code
+            .get(start + path.len()..)
+            .and_then(|rest| rest.chars().next());
+        !before.is_some_and(identifier) && !after.is_some_and(identifier)
+    })
+}
+
+#[test]
+fn only_enabled_tests_and_whole_paths_name_a_suite() {
+    let source = "\
+#[test]
+fn compared() {
+    golden::compare_owned_cases(Suite::Detail, BIN).ok();
+    // Suite::Stats is only mentioned here.
+}
+
+#[test]
+#[ignore = \"slow\"]
+fn skipped() {
+    golden::owned_cases(Suite::Hexdump);
+}
+
+fn helper() {
+    golden::owned_cases(Suite::Print);
+}
+
+#[test]
+fn other() {
+    MySuite::Json;
+    Suite::PdmlLines(&[]);
+}
+";
+    let bodies = enabled_test_bodies(source);
+    let named = |name| bodies.iter().any(|body| names_variant(body, name));
+    assert!(named("Detail"));
+    assert!(named("PdmlLines"));
+    assert!(!named("Stats"), "a comment does not compare");
+    assert!(!named("Hexdump"), "an ignored test does not run");
+    assert!(!named("Print"), "a helper alone is not a test");
+    assert!(!named("Json"), "another type's variant is not a suite");
+    assert!(!named("Pdml"), "a longer variant is not this one");
+}
+
+/// Only the write suite compares a written capture, so only its cases may
+/// name an `{output}` file, and bytes beyond the stored capture need one.
+#[test]
+fn only_write_cases_produce_a_compared_capture() {
+    for (fixture, case, _) in golden::cases_of(Some) {
+        let writes = case
+            .with_paths(Path::new("output"), Path::new("scratch"))
+            .capture
+            .is_some();
+        match case.suite {
+            Suite::Write(unstored) => assert!(
+                writes || unstored.is_empty(),
+                "{}/{}: declares unstored capture bytes but writes no capture",
                 fixture.name,
                 case.id
-            );
+            ),
+            _ => assert!(
+                !writes,
+                "{}/{}: writes a capture that its {:?} suite does not compare",
+                fixture.name, case.id, case.suite
+            ),
         }
     }
 }
@@ -84,7 +209,8 @@ fn every_case_has_one_owning_suite() {
 fn every_stored_golden_file_belongs_to_a_case() -> Result<(), String> {
     let mut expected = HashSet::new();
     for fixture in fixtures::all() {
-        for case in fixture.cases_with_paths(Path::new("output"), Path::new("scratch")) {
+        for case in fixture.cases() {
+            let case = case.with_paths(Path::new("output"), Path::new("scratch"));
             for extension in ["stdout", "stderr", "status"] {
                 expected.insert(format!("{}/{}.{extension}", fixture.name, case.id));
             }
@@ -138,58 +264,6 @@ fn read_dir(directory: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 #[test]
-fn compare_golden_accepts_matching_output() -> Result<(), String> {
-    let (fixture, case, stored) = sample()?;
-    golden::compare_golden(
-        fixture.name,
-        case.id,
-        &stored.stdout,
-        &stored.stderr,
-        stored.status,
-    )
-}
-
-#[test]
-fn compare_golden_rejects_changed_stdout() -> Result<(), String> {
-    let (fixture, case, stored) = sample()?;
-    let mut stdout = stored.stdout.clone();
-    stdout.push(b'!');
-    let message = expect_mismatch(fixture, &case, &stdout, &stored.stderr, stored.status)?;
-    if !message.contains("stdout") {
-        return Err(format!("message does not name stdout: {message}"));
-    }
-    Ok(())
-}
-
-#[test]
-fn compare_golden_rejects_changed_stderr() -> Result<(), String> {
-    let (fixture, case, stored) = sample()?;
-    let mut stderr = stored.stderr.clone();
-    stderr.push(b'!');
-    let message = expect_mismatch(fixture, &case, &stored.stdout, &stderr, stored.status)?;
-    if !message.contains("stderr") {
-        return Err(format!("message does not name stderr: {message}"));
-    }
-    Ok(())
-}
-
-#[test]
-fn compare_golden_rejects_changed_status() -> Result<(), String> {
-    let (fixture, case, stored) = sample()?;
-    let message = expect_mismatch(
-        fixture,
-        &case,
-        &stored.stdout,
-        &stored.stderr,
-        stored.status.wrapping_add(1),
-    )?;
-    if !message.contains("status") {
-        return Err(format!("message does not name status: {message}"));
-    }
-    Ok(())
-}
-
-#[test]
 fn fixture_building_is_deterministic() -> Result<(), String> {
     for fixture in fixtures::all() {
         let first = fixture.build()?;
@@ -218,7 +292,7 @@ fn pcap_rejects_fraction_beyond_resolution() -> Result<(), String> {
 }
 
 #[test]
-fn compare_golden_stdout_status_accepts_matching_output_and_ignores_stderr() -> Result<(), String> {
+fn compare_case_accepts_matching_output_and_ignores_stderr() -> Result<(), String> {
     let fixture = fixture_named("garbage")?;
     let case = fixture
         .cases()
@@ -229,15 +303,15 @@ fn compare_golden_stdout_status_accepts_matching_output_and_ignores_stderr() -> 
     if stored.stderr.is_empty() {
         return Err("garbage golden should carry the expected stderr".to_string());
     }
-    golden::compare_golden_stdout_status(fixture.name, case.id, &stored.stdout, stored.status)
+    golden::compare_case(fixture.name, &case, &stored.stdout, stored.status)
 }
 
 #[test]
-fn compare_golden_stdout_status_rejects_changed_stdout() -> Result<(), String> {
+fn compare_case_rejects_changed_stdout() -> Result<(), String> {
     let (fixture, case, stored) = sample()?;
     let mut stdout = stored.stdout.clone();
     stdout.push(b'!');
-    let message = expect_stdout_status_mismatch(fixture, &case, &stdout, stored.status)?;
+    let message = expect_case_mismatch(fixture, &case, &stdout, stored.status)?;
     if !message.contains("stdout") {
         return Err(format!("message does not name stdout: {message}"));
     }
@@ -245,9 +319,9 @@ fn compare_golden_stdout_status_rejects_changed_stdout() -> Result<(), String> {
 }
 
 #[test]
-fn compare_golden_stdout_status_rejects_changed_status() -> Result<(), String> {
+fn compare_case_rejects_changed_status() -> Result<(), String> {
     let (fixture, case, stored) = sample()?;
-    let message = expect_stdout_status_mismatch(
+    let message = expect_case_mismatch(
         fixture,
         &case,
         &stored.stdout,
@@ -255,6 +329,32 @@ fn compare_golden_stdout_status_rejects_changed_status() -> Result<(), String> {
     )?;
     if !message.contains("status") {
         return Err(format!("message does not name status: {message}"));
+    }
+    Ok(())
+}
+
+/// A PDML case compares after its suite's normalization: a different
+/// generation time is accepted, while any other changed byte is not.
+#[test]
+fn compare_case_normalizes_by_the_declared_suite() -> Result<(), String> {
+    let (fixture, case, ()) = golden::cases_of(|suite| (suite == Suite::Pdml).then_some(()))
+        .next()
+        .ok_or("no PDML case is registered")?;
+    let stored = golden::load(fixture.name, case.id)?;
+    let text = String::from_utf8_lossy(&stored.stdout);
+    if !text.contains(" time=\"time\"") {
+        return Err(format!(
+            "{}/{}: stored PDML has no normalized time",
+            fixture.name, case.id
+        ));
+    }
+    let retimed = text.replacen(" time=\"time\"", " time=\"Thu Jan  1 00:00:00 1970\"", 1);
+    golden::compare_case(fixture.name, &case, retimed.as_bytes(), stored.status)?;
+    let mut changed = retimed.into_bytes();
+    changed.push(b'!');
+    let message = expect_case_mismatch(fixture, &case, &changed, stored.status)?;
+    if !message.contains("stdout") {
+        return Err(format!("message does not name stdout: {message}"));
     }
     Ok(())
 }
@@ -277,39 +377,15 @@ fn sample() -> Result<(&'static Fixture, GoldenCase, golden::Golden), String> {
     Ok((fixture, case, stored))
 }
 
-fn expect_stdout_status_mismatch(
+fn expect_case_mismatch(
     fixture: &Fixture,
     case: &GoldenCase,
     stdout: &[u8],
     status: i32,
 ) -> Result<String, String> {
-    match golden::compare_golden_stdout_status(fixture.name, case.id, stdout, status) {
+    match golden::compare_case(fixture.name, case, stdout, status) {
         Ok(()) => Err(format!(
             "changed stdout or status for {}/{} was accepted",
-            fixture.name, case.id
-        )),
-        Err(message) => {
-            if !message.contains(fixture.name) {
-                return Err(format!("message does not name the fixture: {message}"));
-            }
-            if !message.contains(case.id) {
-                return Err(format!("message does not name the case: {message}"));
-            }
-            Ok(message)
-        }
-    }
-}
-
-fn expect_mismatch(
-    fixture: &Fixture,
-    case: &GoldenCase,
-    stdout: &[u8],
-    stderr: &[u8],
-    status: i32,
-) -> Result<String, String> {
-    match golden::compare_golden(fixture.name, case.id, stdout, stderr, status) {
-        Ok(()) => Err(format!(
-            "changed output for {}/{} was accepted",
             fixture.name, case.id
         )),
         Err(message) => {

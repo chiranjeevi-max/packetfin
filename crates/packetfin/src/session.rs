@@ -582,13 +582,13 @@ fn print_name_bytes(path: &Path) -> Vec<u8> {
 const RING_TIMESTAMP_FORMAT: &str = "%Y%m%d%H%M%S";
 
 /// Format one zoned instant as a ring member timestamp.
-fn format_ring_timestamp(zoned: &jiff::Zoned) -> String {
+fn format_ring_timestamp(zoned: &jiff::ZonedDateTime) -> String {
     zoned.strftime(RING_TIMESTAMP_FORMAT).to_string()
 }
 
 /// Current wall-clock time in the local zone, used in ring member names.
 fn local_timestamp() -> String {
-    format_ring_timestamp(&jiff::Zoned::now())
+    format_ring_timestamp(&jiff::ZonedDateTime::now())
 }
 
 #[cfg(test)]
@@ -774,7 +774,7 @@ mod tests {
             minute: i8,
             second: i8,
             zone: TimeZone,
-        ) -> Result<jiff::Zoned, String> {
+        ) -> Result<jiff::ZonedDateTime, String> {
             let utc = jiff::civil::date(year, month, day)
                 .at(hour, minute, second, 0)
                 .in_tz("UTC")

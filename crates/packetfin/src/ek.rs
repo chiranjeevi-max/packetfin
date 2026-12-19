@@ -189,18 +189,11 @@ impl<'a> EkWriter<'a> {
             Flag::Filtered => {
                 push_layer(&mut layers, "frame".to_string(), Ek::filtered("frame"));
             }
-            flag => {
-                let child_state = if matches!(flag, Flag::All | Flag::Expand) {
-                    ChildState::Off
-                } else {
-                    state
-                };
-                push_layer(
-                    &mut layers,
-                    "frame".to_string(),
-                    self.frame_layer(frame, packet, times, child_state),
-                );
-            }
+            flag => push_layer(
+                &mut layers,
+                "frame".to_string(),
+                self.frame_layer(frame, packet, times, protocol_children(flag, state)),
+            ),
         }
         for child in &packet.tree.frame.children {
             let context = FieldContext {
@@ -352,11 +345,7 @@ impl<'a> EkWriter<'a> {
                 push_layer(out, format!("{key}_raw"), Ek::string(hex_lower(bytes)));
             }
         }
-        let child_state = if matches!(flag, Flag::All | Flag::Expand) {
-            ChildState::Off
-        } else {
-            context.filter
-        };
+        let child_state = protocol_children(flag, context.filter);
         let fields_context = FieldContext {
             filter: child_state,
             ..*context
@@ -966,6 +955,16 @@ impl<'a> EkWriter<'a> {
                 Some(false) => Flag::Open,
             },
         }
+    }
+}
+
+/// The filter state a protocol's fields and experts inherit: a protocol
+/// shown in full or expanded by the filter shows all of them.
+fn protocol_children(flag: Flag, state: ChildState<'_>) -> ChildState<'_> {
+    if matches!(flag, Flag::All | Flag::Expand) {
+        ChildState::Off
+    } else {
+        state
     }
 }
 

@@ -7,12 +7,13 @@
 //!
 //! The cache keeps at most 4096 templates and 8 MiB of metadata. Both limits
 //! are independent of the session budget: the session ledger still accounts
-//! every byte, while this table evicts its own least-recently-used entries
-//! when either limit would be exceeded.
+//! every byte and may evict templates for other state, while this table
+//! evicts its own least-recently-used entries when either limit would be
+//! exceeded.
 
 use std::mem::size_of;
 
-use super::budget::{Budget, PutOutcome, StateStore, StateValue};
+use super::budget::{Budget, StateStore, StateValue};
 
 /// Most templates the cache retains.
 pub(crate) const MAX_TEMPLATES: usize = 4096;
@@ -114,82 +115,52 @@ impl StateValue for TemplateEntry {
     }
 }
 
-/// The session's template table.
-#[derive(Debug)]
-pub(crate) struct TemplateCache {
-    store: StateStore<TemplateKey, TemplateEntry>,
-}
-
-impl TemplateCache {
-    /// Create an empty cache.
-    pub fn new() -> Self {
-        Self {
-            store: StateStore::new(),
-        }
+/// Evict least-recently-used templates until `entry` fits both the entry
+/// count and metadata caps, returning whether it may be stored.
+///
+/// The session then stores it under the session budget, which may evict
+/// templates for other state too.
+pub(super) fn make_room(
+    templates: &mut StateStore<TemplateEntry>,
+    budget: &mut Budget,
+    key: &TemplateKey,
+    entry: &TemplateEntry,
+) -> bool {
+    if budget.suspended() {
+        // A quoted header retains nothing, so it must not evict templates to
+        // make room either.
+        return false;
     }
-
-    /// Look up a template and mark it most recently used.
-    pub fn lookup(&mut self, budget: &mut Budget, key: &TemplateKey) -> Option<TemplateEntry> {
-        self.store.get_with(budget, key).cloned()
+    let charge = StateStore::<TemplateEntry>::charge_for(entry);
+    if charge > MAX_TEMPLATE_BYTES {
+        // Unreachable while MAX_TEMPLATE_FIELDS bounds the vector, but keep
+        // the hard limit independent of that constant.
+        return false;
     }
-
-    /// Number of retained templates.
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.store.len()
-    }
-
-    /// Insert or replace a template, evicting least-recently-used entries
-    /// until both the entry count and metadata limits fit.
-    pub fn insert(
-        &mut self,
-        budget: &mut Budget,
-        key: TemplateKey,
-        entry: TemplateEntry,
-    ) -> PutOutcome {
-        if budget.limit() == 0 {
-            // Zero disables retention; a template in the same datagram is
-            // decoded from the per-message map instead.
-            return PutOutcome {
-                evicted: 0,
-                dropped: true,
-                charged: 0,
-            };
-        }
-        let charge = StateStore::<TemplateKey, TemplateEntry>::charge_for(&entry);
-        if charge > MAX_TEMPLATE_BYTES {
-            // Unreachable while MAX_TEMPLATE_FIELDS bounds the vector, but
-            // keep the hard limit independent of that constant.
-            return PutOutcome {
-                evicted: 0,
-                dropped: true,
-                charged: 0,
-            };
-        }
-        if !self.store.contains_key(&key) {
-            while self.store.len() >= MAX_TEMPLATES {
-                if !self.store.evict_oldest_with(budget) {
-                    break;
-                }
-            }
-        }
-        while self.store.used().saturating_add(charge) > MAX_TEMPLATE_BYTES {
-            if !self.store.evict_oldest_with(budget) {
+    let mut evict_oldest = |templates: &mut StateStore<TemplateEntry>| {
+        templates
+            .oldest()
+            .is_some_and(|stamp| templates.evict(budget, stamp))
+    };
+    if !templates.contains_key(key) {
+        while templates.len() >= MAX_TEMPLATES {
+            if !evict_oldest(templates) {
                 break;
             }
         }
-        self.store.put_with(budget, key, entry)
     }
-
-    /// Remove a withdrawn template.
-    pub fn remove(&mut self, budget: &mut Budget, key: &TemplateKey) -> bool {
-        self.store.take_with(budget, key).is_some()
+    while templates.used().saturating_add(charge) > MAX_TEMPLATE_BYTES {
+        if !evict_oldest(templates) {
+            break;
+        }
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::SessionState;
 
     fn key(id: u16) -> TemplateKey {
         TemplateKey {
@@ -219,87 +190,76 @@ mod tests {
 
     #[test]
     fn a_template_is_visible_only_under_its_full_key() {
-        let mut budget = Budget::new(1 << 20);
-        let mut cache = TemplateCache::new();
-        cache.insert(&mut budget, key(256), entry(1, 2));
+        let mut state = SessionState::new(1 << 20);
+        state.store_template(key(256), entry(1, 2));
 
-        assert_eq!(cache.lookup(&mut budget, &key(256)), Some(entry(1, 2)));
-        assert_eq!(cache.lookup(&mut budget, &key(257)), None);
+        assert_eq!(state.lookup_template(&key(256)), Some(entry(1, 2)));
+        assert_eq!(state.lookup_template(&key(257)), None);
         let mut other = key(256);
         other.port = 40001;
-        assert_eq!(cache.lookup(&mut budget, &other), None);
+        assert_eq!(state.lookup_template(&other), None);
         other = key(256);
         other.domain = 8;
-        assert_eq!(cache.lookup(&mut budget, &other), None);
+        assert_eq!(state.lookup_template(&other), None);
         other = key(256);
         other.exporter = ExporterAddress::V4([192, 0, 2, 9]);
-        assert_eq!(cache.lookup(&mut budget, &other), None);
+        assert_eq!(state.lookup_template(&other), None);
     }
 
     #[test]
     fn refresh_replaces_the_previous_definition() {
-        let mut budget = Budget::new(1 << 20);
-        let mut cache = TemplateCache::new();
-        cache.insert(&mut budget, key(256), entry(1, 2));
-        cache.insert(&mut budget, key(256), entry(2, 3));
-        assert_eq!(cache.lookup(&mut budget, &key(256)), Some(entry(2, 3)));
-        assert_eq!(cache.len(), 1);
+        let mut state = SessionState::new(1 << 20);
+        state.store_template(key(256), entry(1, 2));
+        state.store_template(key(256), entry(2, 3));
+        assert_eq!(state.lookup_template(&key(256)), Some(entry(2, 3)));
+        assert_eq!(state.templates.len(), 1);
     }
 
     #[test]
     fn eviction_removes_templates_before_the_entry_cap() {
-        let mut budget = Budget::new(1 << 24);
-        let mut cache = TemplateCache::new();
+        let mut state = SessionState::new(1 << 24);
         for id in 0..MAX_TEMPLATES {
             let id = u16::try_from(id).unwrap_or(u16::MAX);
-            cache.insert(&mut budget, key(id), entry(u64::from(id), 1));
+            state.store_template(key(id), entry(u64::from(id), 1));
         }
-        assert_eq!(cache.len(), MAX_TEMPLATES);
-        cache.insert(&mut budget, key(MAX_TEMPLATES as u16), entry(9_999, 1));
-        assert_eq!(cache.len(), MAX_TEMPLATES);
-        assert_eq!(cache.lookup(&mut budget, &key(0)), None);
-        assert!(
-            cache
-                .lookup(&mut budget, &key(MAX_TEMPLATES as u16))
-                .is_some()
-        );
+        assert_eq!(state.templates.len(), MAX_TEMPLATES);
+        state.store_template(key(MAX_TEMPLATES as u16), entry(9_999, 1));
+        assert_eq!(state.templates.len(), MAX_TEMPLATES);
+        assert_eq!(state.lookup_template(&key(0)), None);
+        assert!(state.lookup_template(&key(MAX_TEMPLATES as u16)).is_some());
     }
 
     #[test]
     fn the_metadata_guard_holds_for_a_full_cache() {
-        let mut budget = Budget::new(1 << 30);
-        let mut cache = TemplateCache::new();
+        let mut state = SessionState::new(1 << 30);
         for id in 0..MAX_TEMPLATES {
             let id = u16::try_from(id).unwrap_or(u16::MAX);
-            cache.insert(&mut budget, key(id), entry(u64::from(id), 64));
+            state.store_template(key(id), entry(u64::from(id), 64));
         }
-        assert_eq!(cache.len(), MAX_TEMPLATES);
-        assert!(cache.store.used() <= MAX_TEMPLATE_BYTES);
+        assert_eq!(state.templates.len(), MAX_TEMPLATES);
+        assert!(state.templates.used() <= MAX_TEMPLATE_BYTES);
         // The 4096-entry cap binds first for 64-field templates; the 8 MiB
         // guard is a hard upper bound for a future larger field bound.
-        cache.insert(&mut budget, key(MAX_TEMPLATES as u16), entry(1, 64));
-        assert_eq!(cache.len(), MAX_TEMPLATES);
-        assert!(cache.store.used() <= MAX_TEMPLATE_BYTES);
-        assert_eq!(cache.lookup(&mut budget, &key(0)), None);
+        state.store_template(key(MAX_TEMPLATES as u16), entry(1, 64));
+        assert_eq!(state.templates.len(), MAX_TEMPLATES);
+        assert!(state.templates.used() <= MAX_TEMPLATE_BYTES);
+        assert_eq!(state.lookup_template(&key(0)), None);
     }
 
     #[test]
     fn removal_makes_a_later_lookup_miss() {
-        let mut budget = Budget::new(1 << 20);
-        let mut cache = TemplateCache::new();
-        cache.insert(&mut budget, key(256), entry(1, 2));
-        assert!(cache.remove(&mut budget, &key(256)));
-        assert!(!cache.remove(&mut budget, &key(256)));
-        assert_eq!(cache.lookup(&mut budget, &key(256)), None);
+        let mut state = SessionState::new(1 << 20);
+        state.store_template(key(256), entry(1, 2));
+        assert!(state.remove_template(&key(256)));
+        assert!(!state.remove_template(&key(256)));
+        assert_eq!(state.lookup_template(&key(256)), None);
     }
 
     #[test]
     fn zero_budget_retains_no_templates() {
-        let mut budget = Budget::new(0);
-        let mut cache = TemplateCache::new();
-        let outcome = cache.insert(&mut budget, key(256), entry(1, 2));
-        assert!(outcome.dropped);
-        assert_eq!(cache.lookup(&mut budget, &key(256)), None);
-        assert_eq!(budget.used(), 0);
+        let mut state = SessionState::new(0);
+        state.store_template(key(256), entry(1, 2));
+        assert_eq!(state.lookup_template(&key(256)), None);
+        assert_eq!(state.used(), 0);
     }
 }

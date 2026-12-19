@@ -34,7 +34,9 @@
 //! more than its protocol's contributing-segment cap, and retained segment
 //! bytes stay within twice its PDU cap; exceeding a limit refuses the PDU
 //! rather than aborting. The whole window is charged to the global state
-//! ledger, which remains the real ceiling and evicts with an expert.
+//! ledger, which remains the real ceiling: growth evicts the session's least
+//! recently used state, and a window that alone outgrows the ledger is
+//! dropped with an expert.
 
 mod http1;
 
@@ -544,7 +546,7 @@ impl SessionState {
             self.next_tls_stream = self.next_tls_stream.saturating_add(1);
             stream
         });
-        self.tls.put_with(&mut self.budget, key, conversation);
+        self.put(key, conversation);
         Some(stream)
     }
 
@@ -554,7 +556,7 @@ impl SessionState {
         }
         let conversation = self.tls.take_with(&mut self.budget, &key)?;
         let version = conversation.version;
-        self.tls.put_with(&mut self.budget, key, conversation);
+        self.put(key, conversation);
         version
     }
 
@@ -600,8 +602,7 @@ impl SessionState {
             conversation,
             direction,
         };
-        self.tls_handshake.put_with(
-            &mut self.budget,
+        self.put(
             key,
             TlsHandshake {
                 bytes,
@@ -700,8 +701,7 @@ impl SessionState {
             };
             let Some(selected) = selected else {
                 plaintext.retain_undecided(direction, frame, bytes);
-                self.tls_plaintext
-                    .put_with(&mut self.budget, key, plaintext);
+                self.put(key, plaintext);
                 return (ReassemblyReport::default(), false);
             };
             if selected == Ulp::Http2 {
@@ -725,8 +725,7 @@ impl SessionState {
             *slot = http;
         }
         plaintext.withhold_unproven_continuations(&mut report);
-        self.tls_plaintext
-            .put_with(&mut self.budget, key, plaintext);
+        self.put(key, plaintext);
         (report, http)
     }
 
@@ -756,7 +755,7 @@ impl SessionState {
             && http.tunnel
         {
             http.pending = PendingRequest::default();
-            self.http.put_with(&mut self.budget, conversation, http);
+            self.put(conversation, http);
         }
     }
 
@@ -782,8 +781,7 @@ impl SessionState {
         // protocol the direction already selected.
         plaintext.decide(direction, Ulp::Http, frame, &[], true, &mut report);
         plaintext.withhold_unproven_continuations(&mut report);
-        self.tls_plaintext
-            .put_with(&mut self.budget, key, plaintext);
+        self.put(key, plaintext);
         report
     }
 
@@ -803,7 +801,7 @@ impl SessionState {
             conversation.version = Some(version);
         }
         conversation.final_version = Some(version);
-        self.tls.put_with(&mut self.budget, key, conversation);
+        self.put(key, conversation);
     }
 
     /// Remember that a capture frame carried this TLS conversation.
@@ -821,7 +819,7 @@ impl SessionState {
         {
             conversation.frames.push(file);
         }
-        self.tls.put_with(&mut self.budget, key, conversation);
+        self.put(key, conversation);
     }
 
     /// Record a DNS query and report whether it repeats the pending one.
@@ -876,7 +874,7 @@ impl SessionState {
                 DnsRequestOutcome::New
             }
         };
-        self.dns_tcp.put_with(&mut self.budget, key, conversation);
+        self.put(key, conversation);
         outcome
     }
 
@@ -935,7 +933,7 @@ impl SessionState {
                 response_frame: transaction.response_frame,
             },
         };
-        self.dns_tcp.put_with(&mut self.budget, key, conversation);
+        self.put(key, conversation);
         outcome
     }
 
@@ -960,7 +958,7 @@ impl SessionState {
         let answered = conversation.pending.apply(event, request);
         conversation.tunnel |= event.opens_tunnel();
         if conversation.tunnel || conversation.pending.is_outstanding() {
-            self.http.put_with(&mut self.budget, key, conversation);
+            self.put(key, conversation);
         }
         answered
     }
@@ -2839,11 +2837,7 @@ mod tests {
     }
 
     fn restore_plaintext(session: &mut SessionState, key: ConversationKey, state: TlsPlaintext) {
-        session.tls_plaintext.put_with(
-            &mut session.budget,
-            TlsPlaintextKey { conversation: key },
-            state,
-        );
+        session.put(TlsPlaintextKey { conversation: key }, state);
     }
 
     /// An HTTP/2 SETTINGS frame carrying one setting (RFC 9113 section 6.5).

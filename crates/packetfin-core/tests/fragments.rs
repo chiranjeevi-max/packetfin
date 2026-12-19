@@ -500,6 +500,65 @@ fn a_fragment_flood_cannot_exceed_the_state_budget() {
     }
 }
 
+/// Bytes the session retains after decoding `frames` with room to spare.
+fn retained_by(frames: &[Vec<u8>]) -> usize {
+    let mut session = DecodeSession::new(DecodeOptions::default());
+    decode(&mut session, frames);
+    session.budget_used()
+}
+
+#[test]
+fn the_least_recently_used_state_is_evicted_across_tables() {
+    let segment = udp(&[0x77; 92]);
+    let plain = ethernet(0x0800, &ipv4(0x0001, 0, &udp(&[0x66; 8])));
+    let first = ethernet(0x0800, &ipv4(0x1234, 0x2000, head(&segment)));
+    let last = ethernet(0x0800, &ipv4(0x1234, 10, from(&segment, 80)));
+    // Room for the fragment buffer or the UDP conversation, not both.
+    let budget = retained_by(std::slice::from_ref(&first));
+    assert!(retained_by(std::slice::from_ref(&plain)) <= budget);
+    assert!(retained_by(&[plain.clone(), first.clone()]) > budget);
+
+    // The older conversation makes room for the newer fragment buffer.
+    let mut session = DecodeSession::with_budget(DecodeOptions::default(), budget);
+    let packets = decode(&mut session, &[plain.clone(), first.clone(), last.clone()]);
+    assert!(
+        packets
+            .iter()
+            .all(|packet| packet.tree.frame.experts.is_empty())
+    );
+    let completed = packets
+        .get(2)
+        .and_then(|packet| fragment_container(packet, "ip.fragments"));
+    assert_eq!(
+        completed
+            .and_then(|container| child(container, "ip.reassembled.length"))
+            .map(field_u32),
+        Some(100)
+    );
+
+    // The older fragment buffer makes room for the newer conversation.
+    let mut session = DecodeSession::with_budget(DecodeOptions::default(), budget);
+    let packets = decode(&mut session, &[first, plain, last]);
+    assert!(
+        packets
+            .iter()
+            .all(|packet| packet.tree.frame.experts.is_empty())
+    );
+    assert!(
+        packets
+            .get(1)
+            .and_then(|packet| protocol(packet, "udp"))
+            .is_some()
+    );
+    assert!(
+        packets
+            .get(2)
+            .and_then(|packet| fragment_container(packet, "ip.fragments"))
+            .is_none(),
+        "the evicted first fragment cannot complete the datagram"
+    );
+}
+
 #[test]
 fn too_many_fragments_drop_the_datagram_with_an_expert() {
     let mut session = DecodeSession::new(DecodeOptions::default());

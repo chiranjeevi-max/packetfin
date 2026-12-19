@@ -370,10 +370,7 @@ impl SessionState {
                         file,
                         quoted,
                     );
-                    self.conversations
-                        .recharge_for_conversation(&mut self.budget, &store_key);
-                    self.conversations
-                        .shrink_to_fit(&mut self.budget, &store_key);
+                    self.recharge::<ConversationState>(&store_key);
                     return state;
                 }
                 self.end_tcp_connection(key);
@@ -396,11 +393,7 @@ impl SessionState {
             file,
             quoted,
         );
-        self.conversations.put_for_conversation(
-            &mut self.budget,
-            store_key,
-            ConversationState::Tcp(conversation),
-        );
+        self.put_conversation(store_key, ConversationState::Tcp(conversation));
         state
     }
 
@@ -495,11 +488,7 @@ impl SessionState {
             index: conversation.stream,
             packet_number: conversation.packets,
         };
-        self.conversations.put_for_conversation(
-            &mut self.budget,
-            store_key,
-            ConversationState::Tcp(conversation),
-        );
+        self.put_conversation(store_key, ConversationState::Tcp(conversation));
         assignment
     }
 
@@ -550,15 +539,10 @@ impl SessionState {
         } else {
             timestamp.and_then(timestamp_nanos)
         };
-        let Self {
-            budget,
-            conversations,
-            next_udp_stream,
-            ..
-        } = self;
         let store_key = ConversationStateKey::Udp(key);
-        if let Some(ConversationState::Udp(conversation)) =
-            conversations.get_mut_for_conversation(budget, &store_key)
+        if let Some(ConversationState::Udp(conversation)) = self
+            .conversations
+            .get_mut_for_conversation(&mut self.budget, &store_key)
         {
             if !quoted {
                 conversation.packets = conversation.packets.saturating_add(1);
@@ -574,7 +558,7 @@ impl SessionState {
         }
 
         let mut conversation = UdpConversation {
-            stream: next_stream(next_udp_stream),
+            stream: next_stream(&mut self.next_udp_stream),
             packets: u32::from(!quoted),
             first_time: NO_UDP_TIME,
             last_time: NO_UDP_TIME,
@@ -584,7 +568,7 @@ impl SessionState {
             index: conversation.stream,
             packet_number: conversation.packets,
         };
-        conversations.put_for_conversation(budget, store_key, ConversationState::Udp(conversation));
+        self.put_conversation(store_key, ConversationState::Udp(conversation));
         (assignment, times)
     }
 }
@@ -1160,17 +1144,16 @@ mod tests {
 
     #[test]
     fn a_tcp_put_evicts_an_older_udp_conversation() {
-        let udp_charge = StateStore::<ConversationStateKey, ConversationState>::charge_for(
-            &ConversationState::Udp(UdpConversation {
+        let udp_charge =
+            StateStore::<ConversationState>::charge_for(&ConversationState::Udp(UdpConversation {
                 stream: 0,
                 packets: 0,
                 first_time: NO_UDP_TIME,
                 last_time: NO_UDP_TIME,
-            }),
-        );
-        let tcp_charge = StateStore::<ConversationStateKey, ConversationState>::charge_for(
-            &ConversationState::Tcp(TcpConversation::new(0)),
-        );
+            }));
+        let tcp_charge = StateStore::<ConversationState>::charge_for(&ConversationState::Tcp(
+            TcpConversation::new(0),
+        ));
         let budget = udp_charge
             .saturating_mul(2)
             .saturating_add(tcp_charge)
@@ -1264,16 +1247,15 @@ mod tests {
 
     #[test]
     fn a_million_conversations_exceed_the_default_budget() {
-        let udp_charge = StateStore::<ConversationStateKey, ConversationState>::charge_for(
-            &ConversationState::Udp(UdpConversation {
+        let udp_charge =
+            StateStore::<ConversationState>::charge_for(&ConversationState::Udp(UdpConversation {
                 stream: 0,
                 packets: 0,
                 first_time: NO_UDP_TIME,
                 last_time: NO_UDP_TIME,
-            }),
-        );
+            }));
         assert_eq!(
-            udp_charge, 768,
+            udp_charge, 784,
             "recalibrate MAP_ENTRY_OVERHEAD and the flood benchmark when sizes change"
         );
         assert!(

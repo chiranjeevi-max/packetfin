@@ -748,8 +748,8 @@ pub(crate) struct Http2RequestInfo {
 /// so nothing kept for the old one may decode its frames.
 pub(super) fn forget_conversation(
     budget: &mut Budget,
-    directions: &mut StateStore<Http2Key, Http2Direction>,
-    streams: &mut StateStore<ConversationKey, Http2Streams>,
+    directions: &mut StateStore<Http2Direction>,
+    streams: &mut StateStore<Http2Streams>,
     conversation: ConversationKey,
 ) {
     for direction in 0..=1 {
@@ -788,7 +788,7 @@ impl SessionState {
             };
             if let Some(mut state) = self.http2.take_with(&mut self.budget, &key) {
                 state.body_lost |= state.stored_bodies;
-                self.http2.put_with(&mut self.budget, key, state);
+                self.put(key, state);
             }
         }
         Http2Streams::default()
@@ -818,8 +818,7 @@ impl SessionState {
             return;
         }
         if !self.http2.contains_key(&key) {
-            self.http2
-                .put_with(&mut self.budget, key, Http2Direction::default());
+            self.put(key, Http2Direction::default());
         }
     }
 
@@ -863,7 +862,7 @@ impl SessionState {
                 }
                 _ => unexpected = true,
             }
-            self.http2.put_with(&mut self.budget, key, direction);
+            self.put(key, direction);
             return FragmentResult {
                 block: None,
                 unexpected,
@@ -885,7 +884,7 @@ impl SessionState {
                 if !open {
                     direction.pending = None;
                     direction.table.mark_lost();
-                    self.http2.put_with(&mut self.budget, key, direction);
+                    self.put(key, direction);
                     return FragmentResult {
                         block: None,
                         unexpected: true,
@@ -988,7 +987,7 @@ impl SessionState {
             // decoder; later dynamic references cannot be trusted.
             direction.table.mark_lost();
         }
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.put(key, direction);
         FragmentResult {
             block,
             unexpected,
@@ -1009,7 +1008,7 @@ impl SessionState {
             .take_with(&mut self.budget, &key)
             .unwrap_or_default();
         direction.last_settings_discarded = !direction.push_pending_settings();
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.put(key, direction);
     }
 
     /// Mark a direction's HPACK table out of step after a skipped frame.
@@ -1024,7 +1023,7 @@ impl SessionState {
             .unwrap_or_default();
         direction.table.mark_lost();
         direction.pending = None;
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.put(key, direction);
     }
 
     /// Abandon a direction's open header block after its frames were lost.
@@ -1040,13 +1039,13 @@ impl SessionState {
             .take_with(&mut self.budget, &key)
             .unwrap_or_default();
         if direction.pending.is_none() && direction.discarding.is_none() {
-            self.http2.put_with(&mut self.budget, key, direction);
+            self.put(key, direction);
             return false;
         }
         direction.pending = None;
         direction.discarding = None;
         direction.table.mark_lost();
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.put(key, direction);
         true
     }
 
@@ -1063,7 +1062,7 @@ impl SessionState {
             .take_with(&mut self.budget, &key)
             .unwrap_or_default();
         direction.body_lost = true;
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.put(key, direction);
         let mut streams = self.http2_take_streams(key.conversation);
         for stream in &mut streams.streams {
             let Some(body) = stream.bodies.get_mut(usize::from(key.direction & 1)) else {
@@ -1071,8 +1070,7 @@ impl SessionState {
             };
             body.mark_lost();
         }
-        self.http2_streams
-            .put_with(&mut self.budget, key.conversation, streams);
+        self.put(key.conversation, streams);
     }
 
     /// Fail one stream's body in one direction after its DATA frame was cut.
@@ -1088,14 +1086,13 @@ impl SessionState {
             .take_with(&mut self.budget, &key)
             .unwrap_or_default();
         direction.stored_bodies = true;
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.put(key, direction);
         if let (Some(stream), _) = streams.find_or_insert(stream_id)
             && let Some(body) = stream.bodies.get_mut(usize::from(key.direction & 1))
         {
             body.mark_lost();
         }
-        self.http2_streams
-            .put_with(&mut self.budget, key.conversation, streams);
+        self.put(key.conversation, streams);
     }
 
     /// Apply the values of the acknowledged SETTINGS frame.
@@ -1121,7 +1118,7 @@ impl SessionState {
             // count and applies nothing.
             settings.discarded_settings = settings.discarded_settings.saturating_sub(1);
         }
-        self.http2.put_with(&mut self.budget, peer, settings);
+        self.put(peer, settings);
         let Some(acknowledged) = acknowledged else {
             return;
         };
@@ -1151,7 +1148,7 @@ impl SessionState {
         {
             direction.peer_max_frame_size = value;
         }
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.put(key, direction);
     }
 
     /// Record one SETTINGS value.
@@ -1191,7 +1188,7 @@ impl SessionState {
                         pending.header_table_size = Some(capped);
                     }
                 }
-                self.http2.put_with(&mut self.budget, key, direction);
+                self.put(key, direction);
             }
             4 => {
                 let mut direction = self
@@ -1200,7 +1197,7 @@ impl SessionState {
                     .unwrap_or_default();
                 let window = i32::try_from(value).unwrap_or(i32::MAX);
                 direction.windows.set_initial_stream_window(window);
-                self.http2.put_with(&mut self.budget, peer, direction);
+                self.put(peer, direction);
             }
             5 => {
                 // RFC 9113 section 6.5.2: a value outside 16384..=16777215 is
@@ -1218,7 +1215,7 @@ impl SessionState {
                         pending.max_frame_size = Some(value);
                     }
                 }
-                self.http2.put_with(&mut self.budget, key, direction);
+                self.put(key, direction);
             }
             _ => {}
         }
@@ -1267,7 +1264,7 @@ impl SessionState {
         let stream_after = stream_before.saturating_sub(length);
         let body_lost = direction.body_lost;
         direction.stored_bodies |= !data.is_empty();
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.put(key, direction);
 
         let (stream, evicted) = streams.find_or_insert(stream_id);
         let mut outcome = DataOutcome {
@@ -1346,8 +1343,7 @@ impl SessionState {
                 }
             }
         }
-        self.http2_streams
-            .put_with(&mut self.budget, key.conversation, streams);
+        self.put(key.conversation, streams);
         outcome
     }
 
@@ -1384,7 +1380,7 @@ impl SessionState {
             let before = direction.windows.snapshot_stream(stream_id);
             (before, before.saturating_add(delta))
         };
-        self.http2.put_with(&mut self.budget, peer, direction);
+        self.put(peer, direction);
         (before, after)
     }
 
@@ -1406,8 +1402,7 @@ impl SessionState {
             stream.request_time = time;
             stream.request_uri = uri;
         }
-        self.http2_streams
-            .put_with(&mut self.budget, conversation, streams);
+        self.put(conversation, streams);
     }
 
     /// Record the first response frame of a stream and return its request.
@@ -1432,8 +1427,7 @@ impl SessionState {
         if let Some(stream) = stream {
             stream.response_frame = frame;
         }
-        self.http2_streams
-            .put_with(&mut self.budget, conversation, streams);
+        self.put(conversation, streams);
         info
     }
 
@@ -1460,8 +1454,7 @@ impl SessionState {
                 }
             }
         }
-        self.http2_streams
-            .put_with(&mut self.budget, conversation, streams);
+        self.put(conversation, streams);
     }
 
     /// The request URI associated with a stream, for response frames.
@@ -1474,8 +1467,7 @@ impl SessionState {
         let uri = streams
             .find(stream_id)
             .and_then(|stream| stream.request_uri.clone());
-        self.http2_streams
-            .put_with(&mut self.budget, conversation, streams);
+        self.put(conversation, streams);
         uri
     }
 }

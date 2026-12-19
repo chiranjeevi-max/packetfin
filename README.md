@@ -151,7 +151,7 @@ Run `packetfin --help` to see every option.
 
 ## Notable techniques
 
-- **One memory budget for all cross-packet state.** Conversations, IP fragments, TCP reassembly buffers and NetFlow/IPFIX templates share one store with a byte limit and a single least-recently-used clock ([`budget.rs`](crates/packetfin-core/src/state/budget.rs)). Each stored value reports the heap memory it owns, so the limit counts real bytes. When the store is full, Packetfin evicts the oldest entries and records an expert note instead of failing.
+- **One memory budget for all cross-packet state.** Conversations, IP fragments, TCP reassembly buffers and NetFlow/IPFIX templates share one byte limit and a single least-recently-used order ([`budget.rs`](crates/packetfin-core/src/state/budget.rs)). Each stored value reports the heap memory it owns, so the limit counts real bytes. When the limit is reached, Packetfin evicts the least recently used entries, whichever kind of state they hold, instead of failing; a packet whose own state cannot be kept gets an expert note.
 - **One HTTP/1.x framer and one exchange per connection.** The stream framer
   ([`http1.rs`](crates/packetfin-core/src/state/stream/http1.rs)) finds where each message in a
   reassembled TCP or decrypted TLS stream ends, once, and hands that framing to the HTTP decoder

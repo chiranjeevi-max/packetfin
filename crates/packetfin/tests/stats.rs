@@ -1,6 +1,6 @@
 //! End-to-end tests for `-z` statistics.
 //!
-//! Golden cases whose id starts with `stats` run the built binary and compare
+//! Golden cases that declare the stats suite run the built binary and compare
 //! stdout and the exit status against the golden output. Packetfin's own
 //! statistics validation, name list and table order are checked with direct
 //! assertions instead.
@@ -83,9 +83,7 @@ fn stats_cases_match_stored_goldens() -> Result<(), String> {
             .collect();
         let run = run(&args);
         let status = run.status.code().unwrap_or(-1);
-        if let Err(message) =
-            golden::compare_golden_stdout_status(fixture.name, case.id, &run.stdout, status)
-        {
+        if let Err(message) = golden::compare_case(fixture.name, &case, &run.stdout, status) {
             failures.push(message);
         }
     }

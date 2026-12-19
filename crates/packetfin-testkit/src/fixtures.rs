@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::compress;
+use crate::golden::Suite;
 use crate::pcap;
 use crate::pcapng;
 use crate::tls;
@@ -20,7 +21,8 @@ pub struct Fixture {
     /// File extension, without the leading dot.
     pub extension: &'static str,
     builder: fn() -> Result<Vec<u8>, String>,
-    case_specs: &'static [CaseSpec],
+    /// The fixture's case lists, in order; a list may be shared by fixtures.
+    case_specs: &'static [&'static [CaseSpec]],
 }
 
 impl Fixture {
@@ -39,17 +41,21 @@ impl Fixture {
         (self.builder)()
     }
 
-    /// The golden cases for this fixture, with the fixture path substituted
-    /// into each argument vector.
+    /// The golden cases for this fixture, with the fixture and hosts paths
+    /// substituted into each argument vector.
+    ///
+    /// `{output}` and `{scratch}` stay in place until
+    /// [`GoldenCase::with_paths`] resolves them.
     pub fn cases(&self) -> Vec<GoldenCase> {
         let path = self.relative_path();
         let hosts = crate::golden::fixtures_dir().join("names-hosts.txt");
         let hosts = hosts.to_string_lossy().into_owned();
         self.case_specs
             .iter()
-            .chain(extra_case_specs(self.name).iter())
+            .flat_map(|specs| specs.iter())
             .map(|spec| GoldenCase {
                 id: spec.id,
+                suite: spec.suite,
                 args: spec
                     .args
                     .iter()
@@ -63,63 +69,58 @@ impl Fixture {
             })
             .collect()
     }
+}
 
-    /// The golden cases with paths for `{output}` and `{scratch}` substituted.
+/// One golden case: its name, the suite that compares it and the exact
+/// command-line arguments that produce it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoldenCase {
+    /// Case id, used as the golden file stem.
+    pub id: &'static str,
+    /// The suite that compares this case with its stored output.
+    pub suite: Suite,
+    /// Command-line arguments, with the fixture path already resolved.
+    pub args: Vec<String>,
+    /// Capture file this case must produce, once [`GoldenCase::with_paths`]
+    /// has resolved an `{output}` argument.
+    pub capture: Option<PathBuf>,
+}
+
+impl GoldenCase {
+    /// The case with paths for `{output}` and `{scratch}` substituted.
     ///
     /// `{output}` marks a capture file the case must produce; the resolved
     /// path is returned in [`GoldenCase::capture`]. `{scratch}` is a path the
     /// case may write but whose bytes are not compared, used by failure cases
     /// that still need a write target.
-    pub fn cases_with_paths(&self, output: &Path, scratch: &Path) -> Vec<GoldenCase> {
-        let path = self.relative_path();
-        let hosts = crate::golden::fixtures_dir().join("names-hosts.txt");
-        let hosts = hosts.to_string_lossy().into_owned();
+    pub fn with_paths(&self, output: &Path, scratch: &Path) -> Self {
         let output = output.to_string_lossy();
         let scratch = scratch.to_string_lossy();
-        self.case_specs
+        let mut capture = None;
+        let args = self
+            .args
             .iter()
-            .chain(extra_case_specs(self.name).iter())
-            .map(|spec| {
-                let mut capture = None;
-                let args = spec
-                    .args
-                    .iter()
-                    .map(|argument| {
-                        let mut resolved = argument
-                            .replace("{fixture}", &path)
-                            .replace("{hosts}", &hosts);
-                        if resolved.contains("{output}") {
-                            resolved = resolved.replace("{output}", &output);
-                            capture = Some(PathBuf::from(&resolved));
-                        }
-                        resolved.replace("{scratch}", &scratch)
-                    })
-                    .collect();
-                GoldenCase {
-                    id: spec.id,
-                    args,
-                    capture,
+            .map(|argument| {
+                let mut resolved = argument.clone();
+                if resolved.contains("{output}") {
+                    resolved = resolved.replace("{output}", &output);
+                    capture = Some(PathBuf::from(&resolved));
                 }
+                resolved.replace("{scratch}", &scratch)
             })
-            .collect()
+            .collect();
+        Self {
+            args,
+            capture,
+            ..self.clone()
+        }
     }
-}
-
-/// One golden case: its name and the exact command-line arguments that produce it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GoldenCase {
-    /// Case id, used as the golden file stem.
-    pub id: &'static str,
-    /// Command-line arguments, with the fixture path already resolved.
-    pub args: Vec<String>,
-    /// Capture file this case must produce, when its arguments contain
-    /// `{output}`.
-    pub capture: Option<PathBuf>,
 }
 
 #[derive(Debug)]
 struct CaseSpec {
     id: &'static str,
+    suite: Suite,
     args: &'static [&'static str],
 }
 
@@ -850,28 +851,34 @@ const LINK_IP_FIELDS_ARGS: &[&str] = &[
 
 const XML_ESCAPE_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "pdml-escape",
+    suite: Suite::PdmlLines(&["dns.qry.name", "dns.txt"]),
     args: &["-n", "-T", "pdml", "-r", "{fixture}"],
 }];
 
 const DETAIL_HOSTILE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "detail-hostile-comments",
+        suite: Suite::Detail,
         args: &["-n", "-V", "-O", "pkt_comment", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-hostile-frame",
+        suite: Suite::Detail,
         args: &["-n", "-O", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-arp",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-j", "arp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "jsonraw-arp",
+        suite: Suite::Json,
         args: &["-n", "-T", "jsonraw", "-j", "arp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-comment",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -886,6 +893,7 @@ const DETAIL_HOSTILE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "jsonraw-comment",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -900,6 +908,7 @@ const DETAIL_HOSTILE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-j-pkt-comment",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -914,6 +923,7 @@ const DETAIL_HOSTILE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-expand-pkt-comment",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -928,6 +938,7 @@ const DETAIL_HOSTILE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-j-frame",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -942,14 +953,17 @@ const DETAIL_HOSTILE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-arp",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -964,10 +978,12 @@ const DETAIL_HOSTILE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-comments-mask",
+        suite: Suite::EkLayer("pkt_comment"),
         args: &[
             "-n",
             "-T",
@@ -982,6 +998,7 @@ const DETAIL_HOSTILE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-comments-expand",
+        suite: Suite::EkLayer("pkt_comment"),
         args: &[
             "-n",
             "-T",
@@ -996,6 +1013,7 @@ const DETAIL_HOSTILE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-escape",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -1013,18 +1031,22 @@ const DETAIL_HOSTILE_CASE_SPECS: &[CaseSpec] = &[
 const CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-time",
+        suite: Suite::Hexdump,
         args: &["-n", "--hexdump", "time", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "frame-fields",
+        suite: Suite::Fields,
         args: FRAME_FIELDS_ARGS,
     },
 ];
@@ -1034,18 +1056,22 @@ const CASE_SPECS: &[CaseSpec] = &[
 const EMPTY_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "frame-fields",
+        suite: Suite::Fields,
         args: FRAME_FIELDS_ARGS,
     },
     CaseSpec {
         id: "header-bom",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -1062,6 +1088,7 @@ const EMPTY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-valid",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1076,34 +1103,42 @@ const EMPTY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid",
+        suite: Suite::Filter,
         args: &["-n", "-Y", "ip.nope", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-empty",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "jsonraw-empty",
+        suite: Suite::Json,
         args: &["-n", "-T", "jsonraw", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-empty",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "psml-empty",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-empty",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "ek", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ps-empty",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs-empty",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-r", "{fixture}"],
     },
 ];
@@ -1133,134 +1168,167 @@ const FIELD_OUTPUT_DUPLICATES_ARGS: &[&str] = &[
 const FIELD_OUTPUT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "field-defaults",
+        suite: Suite::Fields,
         args: field_output_args!(),
     },
     CaseSpec {
         id: "field-escape-off",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "escape=n"),
     },
     CaseSpec {
         id: "field-quote-double",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "quote=d"),
     },
     CaseSpec {
         id: "field-quote-single",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "quote=s"),
     },
     CaseSpec {
         id: "field-separator-comma",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "separator=,"),
     },
     CaseSpec {
         id: "field-separator-space",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "separator=/s"),
     },
     CaseSpec {
         id: "field-aggregator-space",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "aggregator=/s"),
     },
     CaseSpec {
         id: "field-occurrence-first",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "occurrence=f"),
     },
     CaseSpec {
         id: "field-occurrence-last",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "occurrence=l"),
     },
     CaseSpec {
         id: "field-header",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "header=y"),
     },
     CaseSpec {
         id: "field-bom",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "bom=y"),
     },
     CaseSpec {
         id: "field-header-bom",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "header=y", "-E", "bom=y"),
     },
     CaseSpec {
         id: "field-escape-off-quote-double",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "escape=n", "-E", "quote=d"),
     },
     CaseSpec {
         id: "field-escape-off-quote-single",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "escape=n", "-E", "quote=s"),
     },
     CaseSpec {
         id: "field-aggregator-tab",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "aggregator=/t"),
     },
     CaseSpec {
         id: "field-backslash-aggregator",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "escape=n", "-E", "quote=d", "-E", "aggregator=\\"),
     },
     CaseSpec {
         id: "field-backslash-separator",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "escape=n", "-E", "quote=d", "-E", "separator=\\"),
     },
     CaseSpec {
         id: "field-duplicates",
+        suite: Suite::Fields,
         args: FIELD_OUTPUT_DUPLICATES_ARGS,
     },
     CaseSpec {
         id: "field-count-one",
+        suite: Suite::Fields,
         args: field_output_args!("-c", "1"),
     },
     CaseSpec {
         id: "field-count-two",
+        suite: Suite::Fields,
         args: field_output_args!("-c", "2"),
     },
     CaseSpec {
         id: "field-count-over",
+        suite: Suite::Fields,
         args: field_output_args!("-c", "9"),
     },
     CaseSpec {
         id: "field-flush",
+        suite: Suite::Fields,
         args: field_output_args!("-l"),
     },
     CaseSpec {
         id: "field-quiet",
+        suite: Suite::Fields,
         args: field_output_args!("-q"),
     },
     CaseSpec {
         id: "field-only-errors",
+        suite: Suite::Fields,
         args: field_output_args!("-Q"),
     },
     CaseSpec {
         id: "field-quiet-flush",
+        suite: Suite::Fields,
         args: field_output_args!("-q", "-Q", "-l", "-E", "header=y"),
     },
     CaseSpec {
         id: "field-invalid-option",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "bogus=y"),
     },
     CaseSpec {
         id: "field-invalid-value",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "quote=x"),
     },
     CaseSpec {
         id: "field-invalid-separator",
+        suite: Suite::Fields,
         args: field_output_args!("-E", "separator="),
     },
     CaseSpec {
         id: "field-count-zero",
+        suite: Suite::Fields,
         args: field_output_args!("-c", "0"),
     },
     CaseSpec {
         id: "field-count-negative",
+        suite: Suite::Fields,
         args: field_output_args!("-c", "-1"),
     },
     CaseSpec {
         id: "field-count-text",
+        suite: Suite::Fields,
         args: field_output_args!("-c", "abc"),
     },
     CaseSpec {
         id: "filter-fields-mac",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1275,6 +1343,7 @@ const FIELD_OUTPUT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-mac-empty",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1292,30 +1361,37 @@ const FIELD_OUTPUT_CASE_SPECS: &[CaseSpec] = &[
 const ETHERNET_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "frame-fields",
+        suite: Suite::Fields,
         args: FRAME_FIELDS_ARGS,
     },
     CaseSpec {
         id: "eth-fields",
+        suite: Suite::Fields,
         args: ETH_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-o-frame",
+        suite: Suite::Detail,
         args: &["-n", "-O", "frame", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-o-bogus",
+        suite: Suite::Detail,
         args: &["-n", "-O", "bogus", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-o-icmp",
+        suite: Suite::Detail,
         args: &["-n", "-O", "icmp", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-o-udp",
+        suite: Suite::Detail,
         args: &["-n", "-O", "udp", "-V", "-r", "{fixture}"],
     },
 ];
@@ -1323,26 +1399,32 @@ const ETHERNET_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
 const ICMP_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "icmp-fields",
+        suite: Suite::Fields,
         args: ICMP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "icmp-quoted-fields",
+        suite: Suite::Fields,
         args: ICMP_QUOTED_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-o-frame",
+        suite: Suite::Detail,
         args: &["-n", "-O", "frame", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-o-bogus",
+        suite: Suite::Detail,
         args: &["-n", "-O", "bogus", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-o-udp",
+        suite: Suite::Detail,
         args: &["-n", "-O", "udp", "-V", "-r", "{fixture}"],
     },
 ];
@@ -1350,26 +1432,32 @@ const ICMP_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
 const UDP_PREFIXES_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "udp-fields",
+        suite: Suite::Fields,
         args: UDP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "udp-checksum-fields",
+        suite: Suite::Fields,
         args: UDP_CHECKSUM_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-o-frame",
+        suite: Suite::Detail,
         args: &["-n", "-O", "frame", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-o-bogus",
+        suite: Suite::Detail,
         args: &["-n", "-O", "bogus", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-o-icmp",
+        suite: Suite::Detail,
         args: &["-n", "-O", "icmp", "-V", "-r", "{fixture}"],
     },
 ];
@@ -1377,39 +1465,47 @@ const UDP_PREFIXES_CASE_SPECS: &[CaseSpec] = &[
 const ICMP_QUOTE_IPV6_EXT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "detail-udp-hidden",
+        suite: Suite::Detail,
         args: &["-n", "-O", "udp", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-hopopts-hidden",
+        suite: Suite::Detail,
         args: &["-n", "-O", "ipv6.hopopts", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-bogus",
+        suite: Suite::Detail,
         args: &["-n", "-O", "bogus", "-V", "-r", "{fixture}"],
     },
 ];
 
 const ICMP_LARGE_DATA_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "detail-icmp",
+    suite: Suite::Detail,
     args: &["-n", "-O", "icmp", "-V", "-r", "{fixture}"],
 }];
 
 const HEXDUMP_LARGE_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "hexdump",
+    suite: Suite::Hexdump,
     args: &["-n", "-x", "-r", "{fixture}"],
 }];
 
 const ETHERNET_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "frame-fields",
+        suite: Suite::Fields,
         args: FRAME_FIELDS_ARGS,
     },
     CaseSpec {
         id: "eth-fields",
+        suite: Suite::Fields,
         args: ETH_FIELDS_ARGS,
     },
 ];
@@ -1417,50 +1513,62 @@ const ETHERNET_CASE_SPECS: &[CaseSpec] = &[
 const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "summary-text",
+        suite: Suite::Summary,
         args: &["-n", "-T", "text", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-quiet",
+        suite: Suite::Summary,
         args: &["-n", "-q", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-only-errors",
+        suite: Suite::Summary,
         args: &["-n", "-Q", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-quiet-text",
+        suite: Suite::Summary,
         args: &["-n", "-q", "-T", "text", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-flush",
+        suite: Suite::Summary,
         args: &["-n", "-l", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-count",
+        suite: Suite::Summary,
         args: &["-n", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "frame-fields",
+        suite: Suite::Fields,
         args: FRAME_FIELDS_ARGS,
     },
     CaseSpec {
         id: "eth-fields",
+        suite: Suite::Fields,
         args: ETH_FIELDS_ARGS,
     },
     CaseSpec {
         id: "udp-fields",
+        suite: Suite::Fields,
         args: UDP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "udp-checksum-fields",
+        suite: Suite::Fields,
         args: UDP_CHECKSUM_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-summary",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1471,6 +1579,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-summary-time",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1481,6 +1590,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-attached",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Yip.src == 192.0.2.1",
@@ -1494,6 +1604,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-long",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "--display-filter=udp.srcport == 12345",
@@ -1507,6 +1618,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-field",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1521,6 +1633,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-syntax",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1535,6 +1648,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-range",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1549,6 +1663,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-empty-set",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1563,6 +1678,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-mixed-set",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1577,6 +1693,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-cidr",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1591,6 +1708,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-contains",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1605,6 +1723,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-open-range",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1619,6 +1738,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-contains-dotted-mac",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1633,6 +1753,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-mac16",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1647,6 +1768,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-contains-number",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1661,6 +1783,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-contains-quoted",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1675,6 +1798,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-contains-empty-quoted",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1689,6 +1813,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-contains-overlong",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1703,6 +1828,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -1719,6 +1845,7 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-udp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -1733,14 +1860,17 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-udp",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -1755,10 +1885,12 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-x-extents",
+        suite: Suite::EkExtents(&[("eth_raw", 14), ("ip_raw", 20), ("udp_raw", 8)]),
         args: &["-n", "-x", "-T", "ek", "-c", "1", "-r", "{fixture}"],
     },
 ];
@@ -1766,14 +1898,17 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
 const UDP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "udp-fields",
+        suite: Suite::Fields,
         args: UDP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "udp-checksum-fields",
+        suite: Suite::Fields,
         args: UDP_CHECKSUM_FIELDS_ARGS,
     },
 ];
@@ -1781,14 +1916,17 @@ const UDP_CASE_SPECS: &[CaseSpec] = &[
 const TCP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "tcp-fields",
+        suite: Suite::Fields,
         args: TCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "tcp-option-fields",
+        suite: Suite::Fields,
         args: TCP_OPTION_FIELDS_ARGS,
     },
     CaseSpec {
         id: "tcp-checksum-fields",
+        suite: Suite::Fields,
         args: TCP_CHECKSUM_FIELDS_ARGS,
     },
 ];
@@ -1796,10 +1934,12 @@ const TCP_CASE_SPECS: &[CaseSpec] = &[
 const TCP_OPTION_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "tcp-fields",
+        suite: Suite::Fields,
         args: TCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "tcp-option-fields",
+        suite: Suite::Fields,
         args: TCP_OPTION_FIELDS_ARGS,
     },
 ];
@@ -1808,18 +1948,22 @@ const TCP_OPTION_CASE_SPECS: &[CaseSpec] = &[
 const TCP_SUMMARY_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "tcp-fields",
+        suite: Suite::Fields,
         args: TCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "tcp-option-fields",
+        suite: Suite::Fields,
         args: TCP_OPTION_FIELDS_ARGS,
     },
     CaseSpec {
         id: "tcp-checksum-fields",
+        suite: Suite::Fields,
         args: TCP_CHECKSUM_FIELDS_ARGS,
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
 ];
@@ -1829,14 +1973,17 @@ const TCP_SUMMARY_CASE_SPECS: &[CaseSpec] = &[
 const TCP_OPTION_LONE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "tcp-fields",
+        suite: Suite::Fields,
         args: TCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "tcp-option-fields",
+        suite: Suite::Fields,
         args: TCP_OPTION_FIELDS_ARGS,
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
 ];
@@ -1844,14 +1991,17 @@ const TCP_OPTION_LONE_CASE_SPECS: &[CaseSpec] = &[
 const TCP_OPTIONS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "tcp-fields",
+        suite: Suite::Fields,
         args: TCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "tcp-option-fields",
+        suite: Suite::Fields,
         args: TCP_OPTION_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-fields-contains",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1866,6 +2016,7 @@ const TCP_OPTIONS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-contains-quoted",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -1888,26 +2039,32 @@ const TCP_BOUNDARY_CASE_SPECS: &[CaseSpec] = TCP_CASE_SPECS;
 const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "write-pcap",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "pcap", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-pcapng",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-nsecpcap",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "nsecpcap", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-gzip",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "{output}.gz"],
     },
     CaseSpec {
         id: "write-lz4",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "{output}.lz4"],
     },
     CaseSpec {
         id: "write-explicit-gzip",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -1920,6 +2077,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-comments",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -1934,6 +2092,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-filter",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -1946,14 +2105,17 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-c",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-c", "2", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-autostop-packets",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-a", "packets:2", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-autostop-filesize",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -1966,6 +2128,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-autostop-min-c",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -1980,6 +2143,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-filter-autostop",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -1994,6 +2158,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-fields-filter",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2010,6 +2175,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-fields",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2024,18 +2190,22 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-quiet",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-q", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-stdout",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-q", "-w", "-"],
     },
     CaseSpec {
         id: "write-stdout-pcap",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "pcap", "-q", "-w", "-"],
     },
     CaseSpec {
         id: "write-stdout-gzip",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2049,6 +2219,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-stdout-lz4",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2062,6 +2233,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-two-pass",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2075,6 +2247,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-two-pass-fields",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2092,6 +2265,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-two-pass-c",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2107,10 +2281,12 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-two-pass-empty",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-2", "-R", "udp", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-two-pass-empty-pcap",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2126,6 +2302,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-two-pass-y",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2141,10 +2318,12 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-fail-F",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "bogus", "-w", "{scratch}"],
     },
     CaseSpec {
         id: "write-fail-comment-pcap",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2159,10 +2338,12 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-fail-comment-no-w",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "--capture-comment", "x"],
     },
     CaseSpec {
         id: "write-fail-stdout-fields",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2177,14 +2358,17 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-fail-stdout-print",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "-", "-P"],
     },
     CaseSpec {
         id: "write-fail-zst",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "{scratch}.zst"],
     },
     CaseSpec {
         id: "write-fail-zstd",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2197,6 +2381,7 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-fail-compress-unknown",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2209,34 +2394,42 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "write-fail-a-duration",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-a", "duration:1"],
     },
     CaseSpec {
         id: "write-fail-a-files",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-a", "files:1"],
     },
     CaseSpec {
         id: "write-fail-b",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-b", "packets:1"],
     },
     CaseSpec {
         id: "write-fail-a-zero",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-a", "packets:0"],
     },
     CaseSpec {
         id: "write-fail-b-zero",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-b", "packets:0"],
     },
     CaseSpec {
         id: "write-fail-R",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-R", "tcp.flags.syn==1"],
     },
     CaseSpec {
         id: "write-fail-R-field",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-2", "-R", "bogus.field==1"],
     },
     CaseSpec {
         id: "write-fail-path",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "/nonexistent/packetfin-t22b"],
     },
 ];
@@ -2244,18 +2437,22 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
 const REWRITE_SECTIONS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "write-sections-pcapng",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-sections-pcap",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "pcap", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-sections-nsec",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "nsecpcap", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-sections-comment",
+        suite: Suite::Write(&[]),
         args: &[
             "-n",
             "-r",
@@ -2271,14 +2468,17 @@ const REWRITE_SECTIONS_CASE_SPECS: &[CaseSpec] = &[
 const REWRITE_MIXED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "write-mixed-pcap",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "pcap", "-w", "{scratch}"],
     },
     CaseSpec {
         id: "write-mixed-pcapng",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-mixed-nsec",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "nsecpcap", "-w", "{scratch}"],
     },
 ];
@@ -2286,10 +2486,12 @@ const REWRITE_MIXED_CASE_SPECS: &[CaseSpec] = &[
 const REWRITE_COMMENTS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "write-comments-boundary",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-comments-boundary-pcap",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "pcap", "-w", "{output}"],
     },
 ];
@@ -2297,18 +2499,22 @@ const REWRITE_COMMENTS_CASE_SPECS: &[CaseSpec] = &[
 const REWRITE_BE_NS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "write-print",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-P", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-be-ns-pcap",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "pcap", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-be-ns-pcapng",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-be-ns-nsec",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "nsecpcap", "-w", "{output}"],
     },
 ];
@@ -2316,10 +2522,12 @@ const REWRITE_BE_NS_CASE_SPECS: &[CaseSpec] = &[
 const REWRITE_EMPTY_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "write-empty-pcapng",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-empty-pcap",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "pcap", "-w", "{output}"],
     },
 ];
@@ -2327,21 +2535,36 @@ const REWRITE_EMPTY_CASE_SPECS: &[CaseSpec] = &[
 const REWRITE_HEADER_ONLY_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "write-header-only",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-header-only-pcap",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "pcap", "-w", "{output}"],
     },
 ];
 
+/// The interface block `write-truncated` writes beyond its stored capture.
+///
+/// The source pcap ends inside its first record. Packetfin still writes the
+/// Ethernet interface, with the 262144-octet snapshot length, that the pcap
+/// header declares, so the output keeps the source link type; the stored
+/// capture holds only the section header.
+/// The block is a pcapng Interface Description Block (section 4.2): type 1,
+/// total length 20, link type 1 (Ethernet), reserved, snapshot length.
+const REWRITE_TRUNCATED_SOURCE_INTERFACE: [u8; 20] =
+    [1, 0, 0, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 4, 0, 20, 0, 0, 0];
+
 const REWRITE_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "write-truncated",
+        suite: Suite::Write(&REWRITE_TRUNCATED_SOURCE_INTERFACE),
         args: &["-n", "-r", "{fixture}", "-w", "{output}"],
     },
     CaseSpec {
         id: "write-truncated-pcap",
+        suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-F", "pcap", "-w", "{output}"],
     },
 ];
@@ -2349,58 +2572,72 @@ const REWRITE_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
 const ADVANCED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "summary-r3",
+        suite: Suite::Summary,
         args: &["-n", "-t", "r.3", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-e",
+        suite: Suite::Summary,
         args: &["-n", "-t", "e", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-u",
+        suite: Suite::Summary,
         args: &["-n", "-t", "u", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-ud",
+        suite: Suite::Summary,
         args: &["-n", "-t", "ud", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-ad",
+        suite: Suite::Summary,
         args: &["-n", "-t", "ad", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-adoy",
+        suite: Suite::Summary,
         args: &["-n", "-t", "adoy", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-d",
+        suite: Suite::Summary,
         args: &["-n", "-t", "d", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-dd",
+        suite: Suite::Summary,
         args: &["-n", "-t", "dd", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-hms",
+        suite: Suite::Summary,
         args: &["-n", "-t", "r", "-u", "hms", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-count-two",
+        suite: Suite::Summary,
         args: &["-n", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-flush-count-three",
+        suite: Suite::Summary,
         args: &["-n", "-l", "-c", "3", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "frame-fields",
+        suite: Suite::Fields,
         args: FRAME_FIELDS_ARGS,
     },
     CaseSpec {
         id: "interface-fields",
+        suite: Suite::Fields,
         args: INTERFACE_FIELDS_ARGS,
     },
 ];
@@ -2408,26 +2645,32 @@ const ADVANCED_CASE_SPECS: &[CaseSpec] = &[
 const LINK_VLAN_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: LINK_VLAN_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: LINK_IP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-summary-vlan",
+        suite: Suite::Filter,
         args: &["-n", "-Y", "vlan.id == 100", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-fields-vlan-range",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2442,6 +2685,7 @@ const LINK_VLAN_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-vlan",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -2456,6 +2700,7 @@ const LINK_VLAN_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "jsonraw-vlan",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -2470,6 +2715,7 @@ const LINK_VLAN_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-vlan",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -2484,14 +2730,17 @@ const LINK_VLAN_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-vlan",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -2506,6 +2755,7 @@ const LINK_VLAN_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-r", "{fixture}"],
     },
 ];
@@ -2513,14 +2763,17 @@ const LINK_VLAN_CASE_SPECS: &[CaseSpec] = &[
 const LINK_QINQ_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: LINK_QINQ_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: LINK_IP_FIELDS_ARGS,
     },
 ];
@@ -2528,18 +2781,22 @@ const LINK_QINQ_CASE_SPECS: &[CaseSpec] = &[
 const LINK_LLC_SNAP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: LINK_LLC_SNAP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: LINK_IP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-fix-snap-llc-length",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2554,6 +2811,7 @@ const LINK_LLC_SNAP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-short-llc-length",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2571,26 +2829,32 @@ const LINK_LLC_SNAP_CASE_SPECS: &[CaseSpec] = &[
 const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: LINK_SLL_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: LINK_IP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-summary-bytes",
+        suite: Suite::Filter,
         args: &["-n", "-Y", "sll.unused == 00:00", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-fields-bytes",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2605,6 +2869,7 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-in-bytes",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2619,6 +2884,7 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-contains-bytes",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2633,6 +2899,7 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-contains-plus",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2647,6 +2914,7 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-sll",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -2661,6 +2929,7 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "jsonraw-sll",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -2675,6 +2944,7 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-bytes-slice",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2689,6 +2959,7 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-bytes-contains",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2703,6 +2974,7 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-len-protocol",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2717,6 +2989,7 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-byte-truthiness",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2731,6 +3004,7 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-byte-negated",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2748,18 +3022,22 @@ const LINK_SLL_CASE_SPECS: &[CaseSpec] = &[
 const LINK_SLL2_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: LINK_SLL2_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: LINK_IP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-sll",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -2774,6 +3052,7 @@ const LINK_SLL2_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "jsonraw-sll",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -2791,18 +3070,22 @@ const LINK_SLL2_CASE_SPECS: &[CaseSpec] = &[
 const LINK_NULL_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: LINK_NULL_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: LINK_IP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-null",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -2817,6 +3100,7 @@ const LINK_NULL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "jsonraw-null",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -2834,18 +3118,22 @@ const LINK_NULL_CASE_SPECS: &[CaseSpec] = &[
 const LINK_RAWIP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: LINK_RAWIP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: LINK_IP_FIELDS_ARGS,
     },
 ];
@@ -2853,14 +3141,17 @@ const LINK_RAWIP_CASE_SPECS: &[CaseSpec] = &[
 const LINK_BOUNDARY_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: LINK_BOUNDARY_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-o-frame",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -2874,6 +3165,7 @@ const LINK_BOUNDARY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-o-bogus",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -2887,6 +3179,7 @@ const LINK_BOUNDARY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-o-frame-6",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -2900,6 +3193,7 @@ const LINK_BOUNDARY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-o-bogus-6",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -2913,6 +3207,7 @@ const LINK_BOUNDARY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-llc-8",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2927,6 +3222,7 @@ const LINK_BOUNDARY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-llc-3",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2941,6 +3237,7 @@ const LINK_BOUNDARY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-llc-1",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2955,6 +3252,7 @@ const LINK_BOUNDARY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-llc-2",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -2972,14 +3270,17 @@ const LINK_BOUNDARY_CASE_SPECS: &[CaseSpec] = &[
 const LINK_LOOP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: LINK_LOOP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: LINK_IP_FIELDS_ARGS,
     },
 ];
@@ -2987,18 +3288,22 @@ const LINK_LOOP_CASE_SPECS: &[CaseSpec] = &[
 const ARP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "print-summary",
+        suite: Suite::Print,
         args: &["-n", "-P", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-quiet",
+        suite: Suite::Print,
         args: &["-n", "-P", "-q", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-quiet2",
+        suite: Suite::Print,
         args: &["-n", "-P", "-Q", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-fields",
+        suite: Suite::Print,
         args: &[
             "-n",
             "-P",
@@ -3014,34 +3319,42 @@ const ARP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "print-count",
+        suite: Suite::Print,
         args: &["-n", "-P", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-filter",
+        suite: Suite::Print,
         args: &["-n", "-P", "-Y", "arp.opcode == 1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-detail",
+        suite: Suite::Print,
         args: &["-n", "-P", "-O", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-hexdump",
+        suite: Suite::Print,
         args: &["-n", "-P", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-detail-hexdump",
+        suite: Suite::Print,
         args: &["-n", "-P", "-O", "frame", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-detail-quiet",
+        suite: Suite::Print,
         args: &["-n", "-P", "-q", "-O", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-summary",
+        suite: Suite::Print,
         args: &["-n", "-S", "X", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-fields",
+        suite: Suite::Print,
         args: &[
             "-n",
             "-S",
@@ -3056,66 +3369,82 @@ const ARP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "sep-detail",
+        suite: Suite::Print,
         args: &["-n", "-O", "frame", "-S", "X", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-detail-empty",
+        suite: Suite::Print,
         args: &["-n", "-O", "frame", "-S", "", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-detail-literal",
+        suite: Suite::Print,
         args: &["-n", "-O", "frame", "-S", "\\n", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-detail-space",
+        suite: Suite::Print,
         args: &["-n", "-O", "frame", "-S", "a b", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-detail-bar",
+        suite: Suite::Print,
         args: &["-n", "-O", "frame", "-S", "|", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-detail-attached",
+        suite: Suite::Print,
         args: &["-n", "-O", "frame", "-SX", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-detail-equals",
+        suite: Suite::Print,
         args: &["-n", "-O", "frame", "-S=X", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-detail-multichar",
+        suite: Suite::Print,
         args: &["-n", "-O", "frame", "-S", "a\\nb", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-hexdump",
+        suite: Suite::Print,
         args: &["-n", "-x", "-S", "X", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-hexdump-empty",
+        suite: Suite::Print,
         args: &["-n", "-x", "-S", "", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-hexdump-literal",
+        suite: Suite::Print,
         args: &["-n", "-x", "-S", "\\n", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-detail-hexdump",
+        suite: Suite::Print,
         args: &["-n", "-O", "frame", "-x", "-S", "X", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "sep-detail-quiet",
+        suite: Suite::Print,
         args: &["-n", "-O", "frame", "-q", "-S", "X", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-detail-sep",
+        suite: Suite::Print,
         args: &["-n", "-P", "-O", "frame", "-S", "X", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-hexdump-sep",
+        suite: Suite::Print,
         args: &["-n", "-P", "-x", "-S", "X", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "print-detail-hexdump-sep",
+        suite: Suite::Print,
         args: &[
             "-n",
             "-P",
@@ -3130,34 +3459,42 @@ const ARP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "arp-fields",
+        suite: Suite::Fields,
         args: ARP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-arp",
+        suite: Suite::Detail,
         args: &["-n", "-V", "-O", "arp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-frame",
+        suite: Suite::Detail,
         args: &["-n", "-O", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-attached",
+        suite: Suite::Detail,
         args: &["-n", "-Oarp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-unknown",
+        suite: Suite::Detail,
         args: &["-n", "-O", "bogus", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-empty",
+        suite: Suite::Detail,
         args: &["-n", "-O", "", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-fields",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -3174,14 +3511,17 @@ const ARP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-arp-quiet",
+        suite: Suite::Detail,
         args: &["-n", "-O", "arp", "-q", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-count",
+        suite: Suite::Detail,
         args: &["-n", "-O", "arp", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-filter",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -3197,18 +3537,22 @@ const ARP_CASE_SPECS: &[CaseSpec] = &[
 const IP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: IP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -3227,6 +3571,7 @@ const IP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-j-frame",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -3241,6 +3586,7 @@ const IP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-ip",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -3259,14 +3605,17 @@ const IP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-ip",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -3285,16 +3634,19 @@ const IP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-c", "2", "-r", "{fixture}"],
     },
 ];
 const IPV4_TSO_LARGE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "tso-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -3317,6 +3669,7 @@ const IPV4_TSO_LARGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "tso-checksum",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -3335,6 +3688,7 @@ const IPV4_TSO_LARGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-ip",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-j", "ip", "-r", "{fixture}"],
     },
 ];
@@ -3342,6 +3696,7 @@ const IPV4_TSO_LARGE_CASE_SPECS: &[CaseSpec] = &[
 const IPV4_TSO_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "tso-truncated-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -3364,6 +3719,7 @@ const IPV4_TSO_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "tso-truncated-checksum",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -3378,6 +3734,7 @@ const IPV4_TSO_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "follow-tso-truncated",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,tcp,raw,0", "-r", "{fixture}"],
     },
 ];
@@ -3385,18 +3742,22 @@ const IPV4_TSO_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
 const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: IP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -3415,6 +3776,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-j-frame",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -3429,6 +3791,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-ip",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -3447,14 +3810,17 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-ip",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -3473,18 +3839,22 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-j-ip",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-j", "ip", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-j-data",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -3499,14 +3869,28 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-x-data",
+        suite: Suite::EkLayer("data"),
         args: &["-n", "-x", "-T", "ek", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-mask-ipv4",
+        suite: Suite::PdmlLines(&[
+            "ip.version",
+            "ip.hdr_len",
+            "ip.dsfield",
+            "ip.dsfield.dscp",
+            "ip.dsfield.ecn",
+            "ip.flags",
+            "ip.flags.rb",
+            "ip.flags.df",
+            "ip.flags.mf",
+            "ip.frag_offset",
+        ]),
         args: &["-n", "-T", "pdml", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-advanced-slice-byte",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3521,6 +3905,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-slice-negative",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3535,6 +3920,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-slice-omitted",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3549,6 +3935,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-arith-subtract",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3563,6 +3950,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-arith-precedence",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3577,6 +3965,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-arith-overflow",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3591,6 +3980,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-arith-divzero",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3605,6 +3995,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-bitwise",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3619,6 +4010,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-field-ref",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3633,6 +4025,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-field-ref-ne",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3647,6 +4040,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-chain",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3661,6 +4055,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-string",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3675,6 +4070,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-hex",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3689,6 +4085,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-len-field",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3703,6 +4100,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-max",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3717,6 +4115,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-abs",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3731,6 +4130,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-slice-length-past-end",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3745,6 +4145,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-slice-negative-past-start",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3759,6 +4160,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-plus-attached",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3773,6 +4175,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-protocol-order",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3787,6 +4190,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-negative-intermediate",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3801,6 +4205,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-neg-add",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3815,6 +4220,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-neg-zero-sub",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3829,6 +4235,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-neg-mul",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3843,6 +4250,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-neg-div",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3857,6 +4265,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-neg-mod",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3871,6 +4280,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-neg-literal",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3885,6 +4295,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-identity-eq",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3899,6 +4310,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-identity-ne",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3913,6 +4325,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-identity-anyne",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3927,6 +4340,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix3-lit-add",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3941,6 +4355,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix3-lit-sub",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3955,6 +4370,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix3-lit-mul",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3969,6 +4385,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix3-lit-two",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3983,6 +4400,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix3-lit-zero",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -3997,6 +4415,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix3-lit-div",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4011,6 +4430,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix3-lit-mod",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4025,6 +4445,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix3-lit-and",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4039,6 +4460,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix3-neg-right",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4053,6 +4475,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix3-neg-mid",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4067,6 +4490,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-frame-70000",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4081,6 +4505,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-frame-4b",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4095,6 +4520,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-frame-left",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4109,6 +4535,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-proto-256",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4123,6 +4550,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-ttl-256",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4137,6 +4565,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-len-max",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4151,6 +4580,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-len-over",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4165,6 +4595,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-max-frame-70000",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4179,6 +4610,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-max-frame-65536",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4193,6 +4625,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-max-frame-4b",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4207,6 +4640,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-abs-frame",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4221,6 +4655,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-count",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4235,6 +4670,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-len-name",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4249,6 +4685,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-len-ip",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4263,6 +4700,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-abs-proto",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4277,6 +4715,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-max-proto",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4291,6 +4730,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-min-ttl",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4305,6 +4745,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-max-len-ok",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4319,6 +4760,7 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix5-max-len-bad",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4336,14 +4778,17 @@ const IPV4_BASIC_CASE_SPECS: &[CaseSpec] = &[
 const IP_OPTION_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: IP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-option-fields",
+        suite: Suite::Fields,
         args: IP_OPTION_FIELDS_ARGS,
     },
 ];
@@ -4360,6 +4805,7 @@ const IPV6_TRUNCATED_STANDARD_FRAMES: &str = "frame.number != 6";
 const IPV6_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: &[
             "-n",
             "-Y",
@@ -4370,14 +4816,17 @@ const IPV6_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ipv6-fields",
+        suite: Suite::Fields,
         args: ipv6_fields_args!("-Y", IPV6_TRUNCATED_STANDARD_FRAMES),
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-o-frame",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -4393,6 +4842,7 @@ const IPV6_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
 
 const IP_PADDING_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "detail-o-frame",
+    suite: Suite::Detail,
     args: &["-n", "-O", "frame", "-V", "-r", "{fixture}"],
 }];
 
@@ -4475,14 +4925,17 @@ const IPV6_FRAGMENT_FIELDS_ARGS: &[&str] = &[
 const FRAGMENT_UNKNOWN_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "fragment-fields",
+        suite: Suite::Fields,
         args: FRAGMENT_FIELDS_ARGS,
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -4490,18 +4943,22 @@ const FRAGMENT_UNKNOWN_CASE_SPECS: &[CaseSpec] = &[
 const FRAGMENT_TRANSPORTS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "fragment-fields",
+        suite: Suite::Fields,
         args: FRAGMENT_FIELDS_ARGS,
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
 ];
@@ -4509,14 +4966,17 @@ const FRAGMENT_TRANSPORTS_CASE_SPECS: &[CaseSpec] = &[
 const FRAGMENT_TUNNEL_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "fragment-fields",
+        suite: Suite::Fields,
         args: FRAGMENT_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-ip-reassembled-length",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4531,10 +4991,12 @@ const FRAGMENT_TUNNEL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-link-placement",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-2",
@@ -4555,14 +5017,17 @@ const FRAGMENT_TUNNEL_CASE_SPECS: &[CaseSpec] = &[
 const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "fragment-fields",
+        suite: Suite::Fields,
         args: FRAGMENT_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fragment-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -4589,6 +5054,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-fragment-e",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -4615,6 +5081,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fragment-overlap",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4629,6 +5096,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fragment-error",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4643,6 +5111,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fragment-multipletails",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4657,6 +5126,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ip-reassembled-length",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4671,6 +5141,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "fragment-fields-defragment-off",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -4689,6 +5160,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -4703,6 +5175,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -4718,6 +5191,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass-r",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -4735,6 +5209,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-link-fields-two-pass",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-2",
@@ -4748,6 +5223,7 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-link-fields-two-pass",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-2",
@@ -4761,10 +5237,12 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
 ];
@@ -4772,14 +5250,17 @@ const IPV4_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
 const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ipv6-fragment-fields",
+        suite: Suite::Fields,
         args: IPV6_FRAGMENT_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fragment-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -4802,6 +5283,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-fragment-e",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -4824,6 +5306,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fragment-overlap",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4838,6 +5321,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ipv6-fragment",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4852,6 +5336,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ipv6-reassembled-length",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -4866,6 +5351,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ipv6-fragment-fields-defragment-off",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -4884,6 +5370,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -4898,6 +5385,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -4913,6 +5401,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass-r",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -4930,6 +5419,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-link-fields-two-pass",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-2",
@@ -4943,6 +5433,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-link-fields-two-pass",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-2",
@@ -4956,10 +5447,12 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-link-placement",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-2",
@@ -4975,6 +5468,7 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-link-placement",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-2",
@@ -4993,18 +5487,22 @@ const IPV6_FRAGMENT_CASE_SPECS: &[CaseSpec] = &[
 const IPV4_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: IP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-option-fields",
+        suite: Suite::Fields,
         args: IP_OPTION_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-o-frame",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -5021,14 +5519,17 @@ const IPV4_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
 const IP_CHECKSUM_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ip-fields",
+        suite: Suite::Fields,
         args: IP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "ip-checksum-fields",
+        suite: Suite::Fields,
         args: IP_CHECKSUM_FIELDS_ARGS,
     },
 ];
@@ -5036,18 +5537,22 @@ const IP_CHECKSUM_CASE_SPECS: &[CaseSpec] = &[
 const IPV6_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ipv6-fields",
+        suite: Suite::Fields,
         args: IPV6_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-advanced-ipv6-slice",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5062,6 +5567,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-ipv6-len",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5076,6 +5582,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-hopopts-length",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5090,6 +5597,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-hopopts-long",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5104,6 +5612,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-routing-3",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5118,6 +5627,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-routing-4",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5132,6 +5642,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-routing-5",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5146,6 +5657,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-routing-24",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5160,6 +5672,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-fraghdr-8",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5174,6 +5687,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-ipv6-40",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5188,6 +5702,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-ipv6-42",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5202,6 +5717,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-ipv6-48",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5216,6 +5732,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-flow-max",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5230,6 +5747,7 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-flow-over",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5247,22 +5765,27 @@ const IPV6_CASE_SPECS: &[CaseSpec] = &[
 const ICMP_BAD_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "icmp-fields",
+        suite: Suite::Fields,
         args: ICMP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "icmp-quoted-fields",
+        suite: Suite::Fields,
         args: ICMP_QUOTED_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-icmp",
+        suite: Suite::Detail,
         args: &["-n", "-O", "icmp", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-icmp-x",
+        suite: Suite::Detail,
         args: &["-n", "-O", "icmp", "-x", "-r", "{fixture}"],
     },
 ];
@@ -5270,18 +5793,22 @@ const ICMP_BAD_CASE_SPECS: &[CaseSpec] = &[
 const ICMPV6_BAD_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "icmpv6-fields",
+        suite: Suite::Fields,
         args: ICMPV6_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-icmpv6",
+        suite: Suite::Detail,
         args: &["-n", "-O", "icmpv6", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-icmpv6-checksum",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -5299,18 +5826,22 @@ const ICMPV6_BAD_CASE_SPECS: &[CaseSpec] = &[
 const IPV6_ROUTING_UNKNOWN_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ipv6-fields",
+        suite: Suite::Fields,
         args: IPV6_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-frame",
+        suite: Suite::Detail,
         args: &["-n", "-O", "frame", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-internal-malformed",
+        suite: Suite::Detail,
         args: &["-n", "-O", "ipv6.routing", "-V", "-r", "{fixture}"],
     },
 ];
@@ -5318,60 +5849,79 @@ const IPV6_ROUTING_UNKNOWN_CASE_SPECS: &[CaseSpec] = &[
 const HEXDUMP_BOUNDARY_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-noascii",
+        suite: Suite::Hexdump,
         args: &["-n", "--hexdump", "noascii", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-delimit",
+        suite: Suite::Hexdump,
         args: &["-n", "--hexdump", "delimit", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-time",
+        suite: Suite::Hexdump,
         args: &["-n", "--hexdump", "time", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-attached",
+        suite: Suite::Hexdump,
         args: &["-n", "--hexdump=frames", "-r", "{fixture}"],
     },
 ];
 const IPV6_EXT_UDP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "detail-frame",
+        suite: Suite::Detail,
         args: &["-n", "-O", "frame", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-placement",
+        suite: Suite::PdmlPlacement,
         args: &["-n", "-T", "pdml", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-j-udp",
+        suite: Suite::PdmlPlacement,
         args: &["-n", "-T", "pdml", "-j", "udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-expand-udp",
+        suite: Suite::PdmlPlacement,
         args: &["-n", "-T", "pdml", "-J", "udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-placement",
+        suite: Suite::EkPlacement,
         args: &["-n", "-T", "ek", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-j-udp",
+        suite: Suite::EkTree,
         args: &["-n", "-T", "ek", "-j", "udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-expand-udp",
+        suite: Suite::EkTree,
         args: &["-n", "-T", "ek", "-J", "udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-x-extents",
+        suite: Suite::EkExtents(&[
+            ("eth_raw", 14),
+            ("ipv6_raw", 48),
+            ("ipv6_hopopts_raw", 8),
+            ("udp_raw", 8),
+        ]),
         args: &["-n", "-x", "-T", "ek", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ipv6-ext-forced-data-fields",
+        suite: Suite::Fields,
         args: &[
             "-d",
             "ip.proto==0,data",
@@ -5387,6 +5937,7 @@ const IPV6_EXT_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ipv6-ext-forced-hopopts-fields",
+        suite: Suite::Fields,
         args: &[
             "-d",
             "ip.proto==0,ipv6.hopopts",
@@ -5405,14 +5956,17 @@ const IPV6_EXT_UDP_CASE_SPECS: &[CaseSpec] = &[
 const ARP_OPCODE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "detail-arp",
+        suite: Suite::Detail,
         args: &["-n", "-O", "arp", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-arp",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-j", "arp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "jsonraw-arp",
+        suite: Suite::Json,
         args: &["-n", "-T", "jsonraw", "-j", "arp", "-r", "{fixture}"],
     },
 ];
@@ -5420,18 +5974,22 @@ const ARP_OPCODE_CASE_SPECS: &[CaseSpec] = &[
 const ICMP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "icmp-fields",
+        suite: Suite::Fields,
         args: ICMP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "icmp-quoted-fields",
+        suite: Suite::Fields,
         args: ICMP_QUOTED_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-advanced-icmp-field-arith",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5446,6 +6004,7 @@ const ICMP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-icmp-field-ne",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5460,6 +6019,7 @@ const ICMP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-icmp-len",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5474,6 +6034,7 @@ const ICMP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-icmp-max",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5488,6 +6049,7 @@ const ICMP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-two-node-all-eq",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5502,6 +6064,7 @@ const ICMP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-two-node-any-ne",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5516,6 +6079,7 @@ const ICMP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-two-node-lt",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5530,6 +6094,7 @@ const ICMP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-two-node-gt",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5547,10 +6112,12 @@ const ICMP_CASE_SPECS: &[CaseSpec] = &[
 const ICMPV6_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "icmpv6-fields",
+        suite: Suite::Fields,
         args: ICMPV6_FIELDS_ARGS,
     },
 ];
@@ -5558,10 +6125,12 @@ const ICMPV6_CASE_SPECS: &[CaseSpec] = &[
 const ICMPV6_ND_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "icmpv6-nd-fields",
+        suite: Suite::Fields,
         args: ICMPV6_ND_FIELDS_ARGS,
     },
 ];
@@ -5569,10 +6138,12 @@ const ICMPV6_ND_CASE_SPECS: &[CaseSpec] = &[
 const ICMPV6_QUOTED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "icmpv6-quoted-fields",
+        suite: Suite::Fields,
         args: ICMPV6_QUOTED_FIELDS_ARGS,
     },
 ];
@@ -5580,14 +6151,17 @@ const ICMPV6_QUOTED_CASE_SPECS: &[CaseSpec] = &[
 const ICMPV6_OPTIONS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "icmpv6-options-fields",
+        suite: Suite::Fields,
         args: ICMPV6_OPTIONS_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-fields-eui64-dotted",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5602,6 +6176,7 @@ const ICMPV6_OPTIONS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-eui64-contains",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5616,6 +6191,7 @@ const ICMPV6_OPTIONS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-eui64-bare",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5630,6 +6206,7 @@ const ICMPV6_OPTIONS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-eui64-in",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5644,6 +6221,7 @@ const ICMPV6_OPTIONS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-eui64-contains-quoted",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5658,6 +6236,7 @@ const ICMPV6_OPTIONS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-eui64-contains-empty-quoted",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5672,6 +6251,7 @@ const ICMPV6_OPTIONS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-eui64-contains-overlong",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5689,14 +6269,17 @@ const ICMPV6_OPTIONS_CASE_SPECS: &[CaseSpec] = &[
 const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "frame-fields",
+        suite: Suite::Fields,
         args: FRAME_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-summary-string",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5707,6 +6290,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-string-case",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5721,6 +6305,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-interface",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5735,6 +6320,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-summary-contains",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5745,6 +6331,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-in-list",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5759,6 +6346,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-string-number",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5773,6 +6361,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-string-boolean",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5787,6 +6376,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-string-octal",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5801,6 +6391,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-string-octal-exponent",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5815,6 +6406,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-string-negative",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5829,6 +6421,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-string-contains-negative",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5843,6 +6436,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-string-0o",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5857,6 +6451,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-contains-plus-string",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5871,6 +6466,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-contains-plus-octal",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5885,6 +6481,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-bare-plus",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5899,6 +6496,7 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-invalid-bare-plus-in",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -5913,14 +6511,17 @@ const TWO_INTERFACES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-frame",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-j", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "jsonraw-frame",
+        suite: Suite::Json,
         args: &["-n", "-T", "jsonraw", "-j", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-comment",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -6076,14 +6677,17 @@ const TCP_ANALYSIS_FIELDS_ARGS: &[&str] = &[
 const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "analysis-fields",
+        suite: Suite::Fields,
         args: TCP_ANALYSIS_FIELDS_ARGS,
     },
     CaseSpec {
         id: "analysis-absolute",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -6108,6 +6712,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "analysis-disabled",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -6134,6 +6739,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "analysis-no-tracking",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -6152,6 +6758,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "analysis-no-timestamps",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -6170,6 +6777,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-retransmission",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6184,6 +6792,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fast-retransmission",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6198,6 +6807,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-keep-alive",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6212,6 +6822,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-zero-window",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6226,6 +6837,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-out-of-order",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6240,6 +6852,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-lost-segment",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6254,6 +6867,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-analysis",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -6272,6 +6886,7 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-analysis",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -6297,10 +6912,12 @@ const TCP_ANALYSIS_CASE_SPECS: &[CaseSpec] = &[
 const TCP_WSCALE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "window-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -6327,6 +6944,7 @@ const TCP_WSCALE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "window-default-scaling",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -6347,6 +6965,7 @@ const TCP_WSCALE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "relative-false",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -6371,6 +6990,7 @@ const TCP_WSCALE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "syn-option-absent",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -6387,6 +7007,7 @@ const TCP_WSCALE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-relative-time",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6401,6 +7022,7 @@ const TCP_WSCALE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-scalefactor",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6418,10 +7040,12 @@ const TCP_WSCALE_CASE_SPECS: &[CaseSpec] = &[
 const TCP_REASSEMBLY_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary-dns",
+        suite: Suite::Summary,
         args: &["-n", "-Y", "tcp.stream <= 4", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "reassembly-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-Y",
@@ -6456,6 +7080,7 @@ const TCP_REASSEMBLY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "desegment-disabled",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -6478,6 +7103,7 @@ const TCP_REASSEMBLY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-retransmission",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6492,6 +7118,7 @@ const TCP_REASSEMBLY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-overlap",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6506,6 +7133,7 @@ const TCP_REASSEMBLY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-reassembled-length",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6522,6 +7150,7 @@ const TCP_REASSEMBLY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-pdu-size",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6536,6 +7165,7 @@ const TCP_REASSEMBLY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-reassembly",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-Y",
@@ -6558,6 +7188,7 @@ const TCP_REASSEMBLY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-reassembly",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-Y",
@@ -6583,22 +7214,27 @@ const TCP_REASSEMBLY_CASE_SPECS: &[CaseSpec] = &[
 const TCP_STREAMS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: STREAM_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "stream-fields",
+        suite: Suite::Fields,
         args: STREAM_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-stream-e",
+        suite: Suite::Json,
         args: STREAM_JSON_ARGS,
     },
     CaseSpec {
         id: "pdml-stream-e",
+        suite: Suite::Pdml,
         args: STREAM_PDML_ARGS,
     },
     CaseSpec {
         id: "filter-tcp-stream",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6617,6 +7253,7 @@ const TCP_STREAMS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -6624,22 +7261,27 @@ const TCP_STREAMS_CASE_SPECS: &[CaseSpec] = &[
 const UDP_STREAMS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: STREAM_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "stream-fields",
+        suite: Suite::Fields,
         args: STREAM_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-stream-e",
+        suite: Suite::Json,
         args: STREAM_JSON_ARGS,
     },
     CaseSpec {
         id: "pdml-stream-e",
+        suite: Suite::Pdml,
         args: STREAM_PDML_ARGS,
     },
     CaseSpec {
         id: "filter-udp-stream",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6658,6 +7300,7 @@ const UDP_STREAMS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -6665,22 +7308,27 @@ const UDP_STREAMS_CASE_SPECS: &[CaseSpec] = &[
 const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "tcp-fields",
+        suite: Suite::Fields,
         args: TCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "tcp-option-fields",
+        suite: Suite::Fields,
         args: TCP_OPTION_FIELDS_ARGS,
     },
     CaseSpec {
         id: "tcp-checksum-fields",
+        suite: Suite::Fields,
         args: TCP_CHECKSUM_FIELDS_ARGS,
     },
     CaseSpec {
         id: "sack-relative",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -6699,6 +7347,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-syn",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6713,6 +7362,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-or",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6727,6 +7377,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-count-read",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-c",
@@ -6743,6 +7394,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-count-match",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-c",
@@ -6759,14 +7411,17 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-quiet",
+        suite: Suite::Filter,
         args: &["-n", "-q", "-Y", "frame.number == 2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-only-errors",
+        suite: Suite::Filter,
         args: &["-n", "-Q", "-Y", "frame.number == 2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-flush",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-l",
@@ -6782,6 +7437,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-in-ports",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6796,6 +7452,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-o",
@@ -6814,6 +7471,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-tcp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-o",
@@ -6834,6 +7492,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &[
             "-n",
             "-o",
@@ -6848,6 +7507,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-o",
@@ -6862,6 +7522,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-e-tcp",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-o",
@@ -6882,6 +7543,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &[
             "-n",
             "-o",
@@ -6896,6 +7558,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-mask-tcpflags",
+        suite: Suite::PdmlLines(&["tcp.flags"]),
         args: &[
             "-n",
             "-o",
@@ -6910,6 +7573,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-seq-max",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6924,6 +7588,7 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix4-seq-over",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -6941,26 +7606,32 @@ const TCP_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
 const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump-quiet",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-q", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-count",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-filter",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-Y", "frame.number == 2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-time-u",
+        suite: Suite::Hexdump,
         args: &["-n", "-t", "u", "--hexdump", "time", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-time-d",
+        suite: Suite::Hexdump,
         args: &["-n", "-t", "d", "--hexdump", "time", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-time-hms",
+        suite: Suite::Hexdump,
         args: &[
             "-n",
             "-t",
@@ -6975,14 +7646,17 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump-noascii",
+        suite: Suite::Hexdump,
         args: &["-n", "--hexdump", "noascii", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-delimit",
+        suite: Suite::Hexdump,
         args: &["-n", "--hexdump", "delimit", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-frames-delimit",
+        suite: Suite::Hexdump,
         args: &[
             "-n",
             "--hexdump",
@@ -6995,10 +7669,12 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump-attached",
+        suite: Suite::Hexdump,
         args: &["-n", "--hexdump=frames", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump-notime",
+        suite: Suite::Hexdump,
         args: &[
             "-n",
             "--hexdump",
@@ -7011,38 +7687,47 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump-detail",
+        suite: Suite::Hexdump,
         args: &["-n", "-O", "arp", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "arp-fields",
+        suite: Suite::Fields,
         args: ARP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-arp",
+        suite: Suite::Detail,
         args: &["-n", "-V", "-O", "arp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-frame",
+        suite: Suite::Detail,
         args: &["-n", "-O", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-attached",
+        suite: Suite::Detail,
         args: &["-n", "-Oarp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-unknown",
+        suite: Suite::Detail,
         args: &["-n", "-O", "bogus", "-V", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-empty",
+        suite: Suite::Detail,
         args: &["-n", "-O", "", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-fields",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -7059,14 +7744,17 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-arp-quiet",
+        suite: Suite::Detail,
         args: &["-n", "-O", "arp", "-q", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-count",
+        suite: Suite::Detail,
         args: &["-n", "-O", "arp", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-arp-filter",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -7079,10 +7767,12 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-summary-not-ip",
+        suite: Suite::Filter,
         args: &["-n", "-Y", "!ip", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-fields-opcode",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7097,6 +7787,7 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-missing-ne",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7111,6 +7802,7 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-in-opcode",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7125,38 +7817,47 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-arp",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-j", "arp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "jsonraw-arp",
+        suite: Suite::Json,
         args: &["-n", "-T", "jsonraw", "-j", "arp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-arp-frame",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-j", "arp frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "jsonraw-arp-frame",
+        suite: Suite::Json,
         args: &["-n", "-T", "jsonraw", "-j", "arp frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-frame",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-j", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "jsonraw-frame",
+        suite: Suite::Json,
         args: &["-n", "-T", "jsonraw", "-j", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-J-arp-frame",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-J", "arp frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "jsonraw-J-arp-frame",
+        suite: Suite::Json,
         args: &["-n", "-T", "jsonraw", "-J", "arp frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-arp-no-duplicate-keys",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -7170,6 +7871,7 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-fields-arp",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -7186,6 +7888,7 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-fields-absent",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -7200,10 +7903,12 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-arp-x",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-x", "-j", "arp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-fields-duplicate",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -7219,14 +7924,17 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-j-arp",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-j", "arp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-j-frame",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-j", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-e-arp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -7241,22 +7949,27 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "psml-filter",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-Y", "ip", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs-ta",
+        suite: Suite::TabsEk,
         args: &["-n", "-t", "a", "-T", "tabs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-arp",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -7271,22 +7984,27 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-e-missing",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "ek", "-e", "ip.src", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ps-x",
+        suite: Suite::Ps,
         args: &["-n", "-x", "-T", "ps", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-p",
+        suite: Suite::TabsEk,
         args: &["-n", "-P", "-T", "ek", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-x-extents",
+        suite: Suite::EkExtents(&[("eth_raw", 14), ("arp_raw", 28)]),
         args: &["-n", "-x", "-T", "ek", "-c", "1", "-r", "{fixture}"],
     },
 ];
@@ -7294,18 +8012,22 @@ const ARP_REQUEST_CASE_SPECS: &[CaseSpec] = &[
 const IPV6_BASIC_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ipv6-fields",
+        suite: Suite::Fields,
         args: IPV6_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-summary-ipv6",
+        suite: Suite::Filter,
         args: &["-n", "-Y", "ipv6.src == 2001:db8::1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-fields-ipv6-canonical",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7320,6 +8042,7 @@ const IPV6_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-ipv6-order",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7334,6 +8057,7 @@ const IPV6_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-in-cidr6",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7348,6 +8072,7 @@ const IPV6_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -7366,6 +8091,7 @@ const IPV6_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-ipv6",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -7380,14 +8106,17 @@ const IPV6_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-ipv6",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -7402,10 +8131,24 @@ const IPV6_BASIC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-mask-ipv6",
+        suite: Suite::PdmlLines(&[
+            "ipv6.version",
+            "ipv6.tclass",
+            "ipv6.tclass.dscp",
+            "ipv6.tclass.ecn",
+            "ipv6.flow",
+            "ip.hdr_len",
+            "ip.flags",
+            "ip.flags.rb",
+            "ip.flags.df",
+            "ip.flags.mf",
+            "ip.frag_offset",
+        ]),
         args: &["-n", "-T", "pdml", "-c", "2", "-r", "{fixture}"],
     },
 ];
@@ -7413,6 +8156,7 @@ const IPV6_BASIC_CASE_SPECS: &[CaseSpec] = &[
 const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "pdml-tree-checksum",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-o",
@@ -7429,6 +8173,7 @@ const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-checksum",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-o",
@@ -7445,6 +8190,7 @@ const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "jsonraw-tree-checksum",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-o",
@@ -7461,6 +8207,7 @@ const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-checksum",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-o",
@@ -7477,6 +8224,7 @@ const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-checksum",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-o",
@@ -7492,26 +8240,32 @@ const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "udp-fields",
+        suite: Suite::Fields,
         args: UDP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "udp-checksum-fields",
+        suite: Suite::Fields,
         args: UDP_CHECKSUM_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-summary-ip-len",
+        suite: Suite::Filter,
         args: &["-n", "-Y", "ip.len == 37", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-summary-not-ip-src",
+        suite: Suite::Filter,
         args: &["-n", "-Y", "!ip.src", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-fields-not-ip-src",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7526,6 +8280,7 @@ const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-all-ne",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7540,6 +8295,7 @@ const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-protocol",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7554,6 +8310,7 @@ const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-in-cidr",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7568,6 +8325,7 @@ const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-in-range",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7585,34 +8343,42 @@ const UDP_EDGE_CASE_SPECS: &[CaseSpec] = &[
 const ICMP_ECHO_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "detail-frame",
+        suite: Suite::Detail,
         args: &["-n", "-O", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "icmp-fields",
+        suite: Suite::Fields,
         args: ICMP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "icmp-quoted-fields",
+        suite: Suite::Fields,
         args: ICMP_QUOTED_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-summary-reply",
+        suite: Suite::Filter,
         args: &["-n", "-Y", "icmp.type == 0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-summary-requests-delta",
+        suite: Suite::Filter,
         args: &["-n", "-t", "d", "-Y", "icmp.type == 8", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-summary-not",
+        suite: Suite::Filter,
         args: &["-n", "-Y", "not icmp.type == 8", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-fields-ne",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7627,6 +8393,7 @@ const ICMP_ECHO_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-in-types",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7641,6 +8408,7 @@ const ICMP_ECHO_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -7657,6 +8425,7 @@ const ICMP_ECHO_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-icmp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -7671,14 +8440,17 @@ const ICMP_ECHO_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-icmp",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -7693,6 +8465,7 @@ const ICMP_ECHO_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-r", "{fixture}"],
     },
 ];
@@ -7700,26 +8473,32 @@ const ICMP_ECHO_CASE_SPECS: &[CaseSpec] = &[
 const ICMP_ERROR_TCP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "detail-frame",
+        suite: Suite::Detail,
         args: &["-n", "-O", "frame", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "stream-fields",
+        suite: Suite::Fields,
         args: STREAM_FIELDS_ARGS,
     },
     CaseSpec {
         id: "icmp-fields",
+        suite: Suite::Fields,
         args: ICMP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "icmp-quoted-fields",
+        suite: Suite::Fields,
         args: ICMP_QUOTED_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-fields-eq",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7734,6 +8513,7 @@ const ICMP_ERROR_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-all-ne",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7748,6 +8528,7 @@ const ICMP_ERROR_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-any-ne",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7762,6 +8543,7 @@ const ICMP_ERROR_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-all-eq",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7776,6 +8558,7 @@ const ICMP_ERROR_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-quoted-ip",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7790,6 +8573,7 @@ const ICMP_ERROR_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-layer",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7804,6 +8588,7 @@ const ICMP_ERROR_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fields-protocol-layer",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7818,6 +8603,7 @@ const ICMP_ERROR_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-quoted",
+        suite: Suite::EkQuoted,
         args: &["-n", "-T", "ek", "-c", "1", "-r", "{fixture}"],
     },
 ];
@@ -7825,14 +8611,17 @@ const ICMP_ERROR_TCP_CASE_SPECS: &[CaseSpec] = &[
 const ETHERNET_UDP_NS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "frame-fields",
+        suite: Suite::Fields,
         args: FRAME_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-time-epoch-ten",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7847,6 +8636,7 @@ const ETHERNET_UDP_NS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-time-epoch-eleven",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7861,6 +8651,7 @@ const ETHERNET_UDP_NS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-time-month-ten",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7875,6 +8666,7 @@ const ETHERNET_UDP_NS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-time-month-eleven",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -7889,6 +8681,7 @@ const ETHERNET_UDP_NS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-time-iso-eleven",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8136,18 +8929,22 @@ const IP_TUNNEL_FIELDS_ARGS: &[&str] = &[
 const GRE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "gre-fields",
+        suite: Suite::Fields,
         args: GRE_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -8164,6 +8961,7 @@ const GRE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-gre",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8178,6 +8976,7 @@ const GRE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-gre-key",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8195,18 +8994,22 @@ const GRE_CASE_SPECS: &[CaseSpec] = &[
 const ERSPAN_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "erspan-fields",
+        suite: Suite::Fields,
         args: ERSPAN_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -8225,6 +9028,7 @@ const ERSPAN_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-erspan",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8239,6 +9043,7 @@ const ERSPAN_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-erspan-vlan",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8256,18 +9061,22 @@ const ERSPAN_CASE_SPECS: &[CaseSpec] = &[
 const VXLAN_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "vxlan-fields",
+        suite: Suite::Fields,
         args: VXLAN_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -8282,6 +9091,7 @@ const VXLAN_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-vxlan",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8296,6 +9106,7 @@ const VXLAN_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-vxlan-vni",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8313,18 +9124,22 @@ const VXLAN_CASE_SPECS: &[CaseSpec] = &[
 const GENEVE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "geneve-fields",
+        suite: Suite::Fields,
         args: GENEVE_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -8341,6 +9156,7 @@ const GENEVE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-geneve",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8355,6 +9171,7 @@ const GENEVE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-geneve-vni",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8372,18 +9189,22 @@ const GENEVE_CASE_SPECS: &[CaseSpec] = &[
 const MPLS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "mpls-fields",
+        suite: Suite::Fields,
         args: MPLS_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -8398,6 +9219,7 @@ const MPLS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-mpls",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8412,6 +9234,7 @@ const MPLS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-mpls-label",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8429,18 +9252,22 @@ const MPLS_CASE_SPECS: &[CaseSpec] = &[
 const IP_TUNNEL_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ip-tunnel-fields",
+        suite: Suite::Fields,
         args: IP_TUNNEL_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -8457,6 +9284,7 @@ const IP_TUNNEL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ipip",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -8471,6 +9299,7 @@ const IP_TUNNEL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ipv6",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -9468,18 +10297,22 @@ const BFD_FIELDS_ARGS: &[&str] = &[
 const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ospf-fields",
+        suite: Suite::Fields,
         args: OSPF_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-ospf",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -9498,6 +10331,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ospf-msg",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -9512,6 +10346,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ospf-hidden",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -9526,6 +10361,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ospf-router",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -9540,6 +10376,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree-hello",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -9554,6 +10391,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-hello",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -9568,6 +10406,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-hello",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -9582,6 +10421,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-hello",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -9595,6 +10435,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-malformed",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -9608,6 +10449,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree-dbd",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -9622,6 +10464,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-dbd",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -9636,6 +10479,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-dbd",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -9650,6 +10494,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-dbd",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -9663,6 +10508,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree-ls-request",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -9677,6 +10523,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-ls-request",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -9691,6 +10538,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-ls-request",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -9705,6 +10553,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-ls-request",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -9718,6 +10567,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree-ls-ack",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -9732,6 +10582,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-ls-ack",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -9746,6 +10597,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-ls-ack",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -9760,6 +10612,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-ls-ack",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -9773,6 +10626,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -9787,6 +10641,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -9801,6 +10656,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -9815,6 +10671,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -9828,6 +10685,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree-expert",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -9842,6 +10700,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-expert",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -9856,6 +10715,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-expert",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -9870,6 +10730,7 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-expert",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -9886,18 +10747,22 @@ const ROUTING_OSPF_CASE_SPECS: &[CaseSpec] = &[
 const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ospf3-fields",
+        suite: Suite::Fields,
         args: OSPF3_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-ospf3",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -9916,6 +10781,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ospf3-fc",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -9930,6 +10796,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ospf3-prefix",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -9944,6 +10811,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree-expert",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -9958,6 +10826,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-expert",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -9972,6 +10841,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-expert",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -9986,6 +10856,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-expert",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -9999,6 +10870,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree-malformed",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -10013,6 +10885,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-malformed",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -10027,6 +10900,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-malformed",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -10041,6 +10915,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-malformed",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -10054,6 +10929,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -10068,6 +10944,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -10082,6 +10959,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -10096,6 +10974,7 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -10112,18 +10991,22 @@ const ROUTING_OSPF3_CASE_SPECS: &[CaseSpec] = &[
 const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "vrrp-fields",
+        suite: Suite::Fields,
         args: VRRP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-vrrp",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -10142,6 +11025,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-vrrp-v3",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10156,6 +11040,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-vrrp-auth",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10170,6 +11055,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-vrrp-bad",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10184,6 +11070,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -10198,6 +11085,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -10212,6 +11100,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -10226,6 +11115,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -10239,6 +11129,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree-expert",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -10253,6 +11144,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-expert",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -10267,6 +11159,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-expert",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -10281,6 +11174,7 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-expert",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -10297,18 +11191,22 @@ const ROUTING_VRRP_CASE_SPECS: &[CaseSpec] = &[
 const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "bfd-fields",
+        suite: Suite::Fields,
         args: BFD_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-bfd",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -10329,6 +11227,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-bfd-up",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10343,6 +11242,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-bfd-auth",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10357,6 +11257,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-bfd-echo",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10371,6 +11272,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "udp-time-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -10387,6 +11289,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-udp-time",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10401,6 +11304,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -10415,6 +11319,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -10429,6 +11334,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -10443,6 +11349,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -10456,6 +11363,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree-expert",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -10470,6 +11378,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-expert",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -10484,6 +11393,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-expert",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -10498,6 +11408,7 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-expert",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -10514,14 +11425,17 @@ const ROUTING_BFD_CASE_SPECS: &[CaseSpec] = &[
 const STP_TIMERS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "stp-fields",
+        suite: Suite::Fields,
         args: STP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-stp-timer-eq",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10536,6 +11450,7 @@ const STP_TIMERS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-stp-timer-frac",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10550,6 +11465,7 @@ const STP_TIMERS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-stp-timer-gt",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10567,10 +11483,12 @@ const STP_TIMERS_CASE_SPECS: &[CaseSpec] = &[
 const LLC_CISCO_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "llc-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -10587,6 +11505,7 @@ const LLC_CISCO_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-cisco-pid",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -10604,14 +11523,17 @@ const LLC_CISCO_CASE_SPECS: &[CaseSpec] = &[
 const LLDP_IDS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "lldp-fields",
+        suite: Suite::Fields,
         args: LLDP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -10621,709 +11543,715 @@ static FIXTURES: &[Fixture] = &[
         name: "ethernet-udp-le-us",
         extension: "pcap",
         builder: build_ethernet_udp_le_us,
-        case_specs: ETHERNET_UDP_CASE_SPECS,
+        case_specs: &[ETHERNET_UDP_CASE_SPECS],
     },
     Fixture {
         name: "ethernet-udp-be-ns",
         extension: "pcap",
         builder: build_ethernet_udp_be_ns,
-        case_specs: ETHERNET_UDP_NS_CASE_SPECS,
+        case_specs: &[ETHERNET_UDP_NS_CASE_SPECS],
     },
     Fixture {
         name: "ethernet-unknown",
         extension: "pcap",
         builder: build_ethernet_unknown,
-        case_specs: ETHERNET_CASE_SPECS,
+        case_specs: &[ETHERNET_CASE_SPECS],
     },
     Fixture {
         name: "ethernet-malformed",
         extension: "pcap",
         builder: build_ethernet_malformed,
-        case_specs: ETHERNET_MALFORMED_CASE_SPECS,
+        case_specs: &[
+            ETHERNET_MALFORMED_CASE_SPECS,
+            STATS_ETHERNET_MALFORMED_CASES,
+        ],
     },
     Fixture {
         name: "two-interfaces",
         extension: "pcapng",
         builder: build_two_interfaces,
-        case_specs: TWO_INTERFACES_CASE_SPECS,
+        case_specs: &[TWO_INTERFACES_CASE_SPECS],
     },
     Fixture {
         name: "simple-packet",
         extension: "pcapng",
         builder: build_simple_packet,
-        case_specs: CASE_SPECS,
+        case_specs: &[CASE_SPECS],
     },
     Fixture {
         name: "simple-packet-first",
         extension: "pcapng",
         builder: build_simple_packet_first,
-        case_specs: CASE_SPECS,
+        case_specs: &[CASE_SPECS],
     },
     Fixture {
         name: "binary-timestamp",
         extension: "pcapng",
         builder: build_binary_timestamp,
-        case_specs: CASE_SPECS,
+        case_specs: &[CASE_SPECS],
     },
     Fixture {
         name: "advanced",
         extension: "pcapng",
         builder: build_advanced,
-        case_specs: ADVANCED_CASE_SPECS,
+        case_specs: &[ADVANCED_CASE_SPECS],
     },
     Fixture {
         name: "rewrite-basic",
         extension: "pcap",
         builder: build_tcp_handshake,
-        case_specs: REWRITE_BASIC_CASE_SPECS,
+        case_specs: &[REWRITE_BASIC_CASE_SPECS],
     },
     Fixture {
         name: "rewrite-be-ns",
         extension: "pcap",
         builder: build_ethernet_udp_be_ns,
-        case_specs: REWRITE_BE_NS_CASE_SPECS,
+        case_specs: &[REWRITE_BE_NS_CASE_SPECS],
     },
     Fixture {
         name: "rewrite-sections",
         extension: "pcapng",
         builder: build_rewrite_sections,
-        case_specs: REWRITE_SECTIONS_CASE_SPECS,
+        case_specs: &[REWRITE_SECTIONS_CASE_SPECS],
     },
     Fixture {
         name: "rewrite-mixed",
         extension: "pcapng",
         builder: build_rewrite_mixed,
-        case_specs: REWRITE_MIXED_CASE_SPECS,
+        case_specs: &[REWRITE_MIXED_CASE_SPECS],
     },
     Fixture {
         name: "rewrite-comments",
         extension: "pcapng",
         builder: build_rewrite_comments,
-        case_specs: REWRITE_COMMENTS_CASE_SPECS,
+        case_specs: &[REWRITE_COMMENTS_CASE_SPECS],
     },
     Fixture {
         name: "rewrite-empty",
         extension: "bin",
         builder: build_empty,
-        case_specs: REWRITE_EMPTY_CASE_SPECS,
+        case_specs: &[REWRITE_EMPTY_CASE_SPECS],
     },
     Fixture {
         name: "rewrite-header-only",
         extension: "pcap",
         builder: build_header_only,
-        case_specs: REWRITE_HEADER_ONLY_CASE_SPECS,
+        case_specs: &[REWRITE_HEADER_ONLY_CASE_SPECS],
     },
     Fixture {
         name: "rewrite-truncated",
         extension: "pcap",
         builder: build_truncated,
-        case_specs: REWRITE_TRUNCATED_CASE_SPECS,
+        case_specs: &[REWRITE_TRUNCATED_CASE_SPECS],
     },
     Fixture {
         name: "field-output",
         extension: "pcapng",
         builder: build_field_output,
-        case_specs: FIELD_OUTPUT_CASE_SPECS,
+        case_specs: &[FIELD_OUTPUT_CASE_SPECS],
     },
     Fixture {
         name: "snaplen-truncated",
         extension: "pcap",
         builder: build_snaplen_truncated,
-        case_specs: CASE_SPECS,
+        case_specs: &[CASE_SPECS],
     },
     Fixture {
         name: "garbage",
         extension: "bin",
         builder: build_garbage,
-        case_specs: CASE_SPECS,
+        case_specs: &[CASE_SPECS],
     },
     Fixture {
         name: "empty",
         extension: "bin",
         builder: build_empty,
-        case_specs: EMPTY_CASE_SPECS,
+        case_specs: &[EMPTY_CASE_SPECS],
     },
     Fixture {
         name: "truncated",
         extension: "pcap",
         builder: build_truncated,
-        case_specs: CASE_SPECS,
+        case_specs: &[CASE_SPECS],
     },
     Fixture {
         name: "link-vlan",
         extension: "pcap",
         builder: build_link_vlan,
-        case_specs: LINK_VLAN_CASE_SPECS,
+        case_specs: &[LINK_VLAN_CASE_SPECS],
     },
     Fixture {
         name: "link-qinq",
         extension: "pcap",
         builder: build_link_qinq,
-        case_specs: LINK_QINQ_CASE_SPECS,
+        case_specs: &[LINK_QINQ_CASE_SPECS],
     },
     Fixture {
         name: "link-llc-snap",
         extension: "pcap",
         builder: build_link_llc_snap,
-        case_specs: LINK_LLC_SNAP_CASE_SPECS,
+        case_specs: &[LINK_LLC_SNAP_CASE_SPECS],
     },
     Fixture {
         name: "link-sll",
         extension: "pcap",
         builder: build_link_sll,
-        case_specs: LINK_SLL_CASE_SPECS,
+        case_specs: &[LINK_SLL_CASE_SPECS],
     },
     Fixture {
         name: "link-sll2",
         extension: "pcap",
         builder: build_link_sll2,
-        case_specs: LINK_SLL2_CASE_SPECS,
+        case_specs: &[LINK_SLL2_CASE_SPECS],
     },
     Fixture {
         name: "link-null",
         extension: "pcap",
         builder: build_link_null,
-        case_specs: LINK_NULL_CASE_SPECS,
+        case_specs: &[LINK_NULL_CASE_SPECS],
     },
     Fixture {
         name: "link-rawip",
         extension: "pcap",
         builder: build_link_rawip,
-        case_specs: LINK_RAWIP_CASE_SPECS,
+        case_specs: &[LINK_RAWIP_CASE_SPECS],
     },
     Fixture {
         name: "link-boundary",
         extension: "pcap",
         builder: build_link_boundary,
-        case_specs: LINK_BOUNDARY_CASE_SPECS,
+        case_specs: &[LINK_BOUNDARY_CASE_SPECS],
     },
     Fixture {
         name: "link-loop",
         extension: "pcap",
         builder: build_link_loop,
-        case_specs: LINK_LOOP_CASE_SPECS,
+        case_specs: &[LINK_LOOP_CASE_SPECS],
     },
     Fixture {
         name: "xml-escape",
         extension: "pcap",
         builder: build_xml_escape,
-        case_specs: XML_ESCAPE_CASE_SPECS,
+        case_specs: &[XML_ESCAPE_CASE_SPECS],
     },
     Fixture {
         name: "detail-hostile",
         extension: "pcapng",
         builder: build_detail_hostile,
-        case_specs: DETAIL_HOSTILE_CASE_SPECS,
+        case_specs: &[DETAIL_HOSTILE_CASE_SPECS],
     },
     Fixture {
         name: "icmp-quote-ipv6-ext",
         extension: "pcap",
         builder: build_icmp_quote_ipv6_ext,
-        case_specs: ICMP_QUOTE_IPV6_EXT_CASE_SPECS,
+        case_specs: &[
+            ICMP_QUOTE_IPV6_EXT_CASE_SPECS,
+            STATS_ICMP_QUOTE_IPV6_EXT_CASES,
+        ],
     },
     Fixture {
         name: "ip-padding",
         extension: "pcap",
         builder: build_ip_padding,
-        case_specs: IP_PADDING_CASE_SPECS,
+        case_specs: &[IP_PADDING_CASE_SPECS],
     },
     Fixture {
         name: "icmp-large-data",
         extension: "pcap",
         builder: build_icmp_large_data,
-        case_specs: ICMP_LARGE_DATA_CASE_SPECS,
+        case_specs: &[ICMP_LARGE_DATA_CASE_SPECS],
     },
     Fixture {
         name: "hexdump-large",
         extension: "pcap",
         builder: build_hexdump_large,
-        case_specs: HEXDUMP_LARGE_CASE_SPECS,
+        case_specs: &[HEXDUMP_LARGE_CASE_SPECS],
     },
     Fixture {
         name: "arp-request",
         extension: "pcap",
         builder: build_arp_request,
-        case_specs: ARP_REQUEST_CASE_SPECS,
+        case_specs: &[ARP_REQUEST_CASE_SPECS],
     },
     Fixture {
         name: "arp-reply",
         extension: "pcap",
         builder: build_arp_reply,
-        case_specs: ARP_CASE_SPECS,
+        case_specs: &[ARP_CASE_SPECS],
     },
     Fixture {
         name: "ipv4-basic",
         extension: "pcap",
         builder: build_ipv4_basic,
-        case_specs: IPV4_BASIC_CASE_SPECS,
+        case_specs: &[IPV4_BASIC_CASE_SPECS],
     },
     Fixture {
         name: "ipv4-options",
         extension: "pcap",
         builder: build_ipv4_options,
-        case_specs: IP_OPTION_CASE_SPECS,
+        case_specs: &[IP_OPTION_CASE_SPECS],
     },
     Fixture {
         name: "ipv4-fragmented",
         extension: "pcap",
         builder: build_ipv4_fragmented,
-        case_specs: IP_CASE_SPECS,
+        case_specs: &[IP_CASE_SPECS],
     },
     Fixture {
         name: "ipv4-fragments",
         extension: "pcap",
         builder: build_ipv4_fragments,
-        case_specs: IPV4_FRAGMENT_CASE_SPECS,
+        case_specs: &[IPV4_FRAGMENT_CASE_SPECS],
     },
     Fixture {
         name: "fragment-unknown",
         extension: "pcap",
         builder: build_fragment_unknown,
-        case_specs: FRAGMENT_UNKNOWN_CASE_SPECS,
+        case_specs: &[FRAGMENT_UNKNOWN_CASE_SPECS],
     },
     Fixture {
         name: "fragment-transports",
         extension: "pcap",
         builder: build_fragment_transports,
-        case_specs: FRAGMENT_TRANSPORTS_CASE_SPECS,
+        case_specs: &[FRAGMENT_TRANSPORTS_CASE_SPECS],
     },
     Fixture {
         name: "fragment-tunnel",
         extension: "pcap",
         builder: build_fragment_tunnel,
-        case_specs: FRAGMENT_TUNNEL_CASE_SPECS,
+        case_specs: &[FRAGMENT_TUNNEL_CASE_SPECS],
     },
     Fixture {
         name: "ipv4-truncated",
         extension: "pcap",
         builder: build_ipv4_truncated,
-        case_specs: IPV4_TRUNCATED_CASE_SPECS,
+        case_specs: &[IPV4_TRUNCATED_CASE_SPECS, STATS_IPV4_TRUNCATED_CASES],
     },
     Fixture {
         name: "ipv4-bad-checksum",
         extension: "pcap",
         builder: build_ipv4_bad_checksum,
-        case_specs: IP_CHECKSUM_CASE_SPECS,
+        case_specs: &[IP_CHECKSUM_CASE_SPECS],
     },
     Fixture {
         name: "ipv6-basic",
         extension: "pcap",
         builder: build_ipv6_basic,
-        case_specs: IPV6_BASIC_CASE_SPECS,
+        case_specs: &[IPV6_BASIC_CASE_SPECS],
     },
     Fixture {
         name: "ipv6-fragments",
         extension: "pcap",
         builder: build_ipv6_fragments,
-        case_specs: IPV6_FRAGMENT_CASE_SPECS,
+        case_specs: &[IPV6_FRAGMENT_CASE_SPECS],
     },
     Fixture {
         name: "ipv6-ext-headers",
         extension: "pcap",
         builder: build_ipv6_ext_headers,
-        case_specs: IPV6_CASE_SPECS,
+        case_specs: &[IPV6_CASE_SPECS],
     },
     Fixture {
         name: "ipv6-truncated",
         extension: "pcap",
         builder: build_ipv6_truncated,
-        case_specs: IPV6_TRUNCATED_CASE_SPECS,
+        case_specs: &[IPV6_TRUNCATED_CASE_SPECS],
     },
     Fixture {
         name: "ipv4-tso",
         extension: "pcap",
         builder: build_ipv4_tso,
-        case_specs: IP_CASE_SPECS,
+        case_specs: &[IP_CASE_SPECS],
     },
     Fixture {
         name: "ipv4-tso-large",
         extension: "pcap",
         builder: build_ipv4_tso_large,
-        case_specs: IPV4_TSO_LARGE_CASE_SPECS,
+        case_specs: &[IPV4_TSO_LARGE_CASE_SPECS],
     },
     Fixture {
         name: "ipv4-tso-truncated",
         extension: "pcap",
         builder: build_ipv4_tso_truncated,
-        case_specs: IPV4_TSO_TRUNCATED_CASE_SPECS,
+        case_specs: &[IPV4_TSO_TRUNCATED_CASE_SPECS],
     },
     Fixture {
         name: "ipv4-timestamp-flags",
         extension: "pcap",
         builder: build_ipv4_timestamp_flags,
-        case_specs: IP_OPTION_CASE_SPECS,
+        case_specs: &[IP_OPTION_CASE_SPECS],
     },
     Fixture {
         name: "arp-hardware-types",
         extension: "pcap",
         builder: build_arp_hardware_types,
-        case_specs: ARP_CASE_SPECS,
+        case_specs: &[ARP_CASE_SPECS],
     },
     Fixture {
         name: "hexdump-boundary",
         extension: "pcap",
         builder: build_hexdump_boundary,
-        case_specs: HEXDUMP_BOUNDARY_CASE_SPECS,
+        case_specs: &[HEXDUMP_BOUNDARY_CASE_SPECS],
     },
     Fixture {
         name: "arp-opcodes",
         extension: "pcap",
         builder: build_arp_opcodes,
-        case_specs: ARP_OPCODE_CASE_SPECS,
+        case_specs: &[ARP_OPCODE_CASE_SPECS],
     },
     Fixture {
         name: "ipv6-truncated-prefixes",
         extension: "pcap",
         builder: build_ipv6_truncated_prefixes,
-        case_specs: IPV6_CASE_SPECS,
+        case_specs: &[IPV6_CASE_SPECS],
     },
     Fixture {
         name: "ipv6-ext-truncation",
         extension: "pcap",
         builder: build_ipv6_ext_truncation,
-        case_specs: IPV6_CASE_SPECS,
+        case_specs: &[IPV6_CASE_SPECS],
     },
     Fixture {
         name: "ipv6-option-lengths",
         extension: "pcap",
         builder: build_ipv6_option_lengths,
-        case_specs: IPV6_CASE_SPECS,
+        case_specs: &[IPV6_CASE_SPECS],
     },
     Fixture {
         name: "ipv6-routing-unknown-truncated",
         extension: "pcap",
         builder: build_ipv6_routing_unknown_truncated,
-        case_specs: IPV6_ROUTING_UNKNOWN_CASE_SPECS,
+        case_specs: &[IPV6_ROUTING_UNKNOWN_CASE_SPECS],
     },
     Fixture {
         name: "ipv6-ext-udp",
         extension: "pcap",
         builder: build_ipv6_ext_udp,
-        case_specs: IPV6_EXT_UDP_CASE_SPECS,
+        case_specs: &[IPV6_EXT_UDP_CASE_SPECS],
     },
     Fixture {
         name: "udp-edge",
         extension: "pcap",
         builder: build_udp_edge,
-        case_specs: UDP_EDGE_CASE_SPECS,
+        case_specs: &[UDP_EDGE_CASE_SPECS, STATS_UDP_EDGE_CASES],
     },
     Fixture {
         name: "udp-vlan",
         extension: "pcap",
         builder: build_udp_vlan,
-        case_specs: UDP_CASE_SPECS,
+        case_specs: &[UDP_CASE_SPECS],
     },
     Fixture {
         name: "udp-rawip",
         extension: "pcap",
         builder: build_udp_rawip,
-        case_specs: UDP_CASE_SPECS,
+        case_specs: &[UDP_CASE_SPECS],
     },
     Fixture {
         name: "udp-streams",
         extension: "pcap",
         builder: build_udp_streams,
-        case_specs: UDP_STREAMS_CASE_SPECS,
+        case_specs: &[UDP_STREAMS_CASE_SPECS],
     },
     Fixture {
         name: "tcp-handshake",
         extension: "pcap",
         builder: build_tcp_handshake,
-        case_specs: TCP_HANDSHAKE_CASE_SPECS,
+        case_specs: &[TCP_HANDSHAKE_CASE_SPECS],
     },
     Fixture {
         name: "tcp-streams",
         extension: "pcap",
         builder: build_tcp_streams,
-        case_specs: TCP_STREAMS_CASE_SPECS,
+        case_specs: &[TCP_STREAMS_CASE_SPECS, STATS_TCP_STREAM_CASES],
     },
     Fixture {
         name: "tcp-analysis",
         extension: "pcap",
         builder: build_tcp_analysis,
-        case_specs: TCP_ANALYSIS_CASE_SPECS,
+        case_specs: &[TCP_ANALYSIS_CASE_SPECS],
     },
     Fixture {
         name: "tcp-wscale",
         extension: "pcap",
         builder: build_tcp_wscale,
-        case_specs: TCP_WSCALE_CASE_SPECS,
+        case_specs: &[TCP_WSCALE_CASE_SPECS],
     },
     Fixture {
         name: "tcp-reassembly",
         extension: "pcap",
         builder: build_tcp_reassembly,
-        case_specs: TCP_REASSEMBLY_CASE_SPECS,
+        case_specs: &[TCP_REASSEMBLY_CASE_SPECS],
     },
     Fixture {
         name: "tcp-options",
         extension: "pcap",
         builder: build_tcp_options,
-        case_specs: TCP_OPTIONS_CASE_SPECS,
+        case_specs: &[TCP_OPTIONS_CASE_SPECS],
     },
     Fixture {
         name: "tcp-boundary",
         extension: "pcap",
         builder: build_tcp_boundary,
-        case_specs: TCP_BOUNDARY_CASE_SPECS,
+        case_specs: &[TCP_BOUNDARY_CASE_SPECS, STATS_TCP_BOUNDARY_CASES],
     },
     Fixture {
         name: "tcp-rst",
         extension: "pcap",
         builder: build_tcp_rst,
-        case_specs: TCP_SUMMARY_CASE_SPECS,
+        case_specs: &[TCP_SUMMARY_CASE_SPECS],
     },
     Fixture {
         name: "tcp-syn-fin",
         extension: "pcap",
         builder: build_tcp_syn_fin,
-        case_specs: TCP_SUMMARY_CASE_SPECS,
+        case_specs: &[TCP_SUMMARY_CASE_SPECS],
     },
     Fixture {
         name: "tcp-sack-short",
         extension: "pcap",
         builder: build_tcp_sack_short,
-        case_specs: TCP_OPTION_CASE_SPECS,
+        case_specs: &[TCP_OPTION_CASE_SPECS],
     },
     Fixture {
         name: "tcp-truncated-options",
         extension: "pcap",
         builder: build_tcp_truncated_options,
-        case_specs: TCP_CASE_SPECS,
+        case_specs: &[TCP_CASE_SPECS],
     },
     Fixture {
         name: "tcp-option-lone",
         extension: "pcap",
         builder: build_tcp_option_lone,
-        case_specs: TCP_OPTION_LONE_CASE_SPECS,
+        case_specs: &[TCP_OPTION_LONE_CASE_SPECS],
     },
     Fixture {
         name: "udp-prefixes",
         extension: "pcap",
         builder: build_udp_prefixes,
-        case_specs: UDP_PREFIXES_CASE_SPECS,
+        case_specs: &[UDP_PREFIXES_CASE_SPECS, STATS_UDP_PREFIXES_CASES],
     },
     Fixture {
         name: "dns-query-response",
         extension: "pcap",
         builder: build_dns_query_response,
-        case_specs: DNS_CASE_SPECS,
+        case_specs: &[DNS_CASE_SPECS, DNS_QUERY_RESPONSE_MASK_CASE_SPECS],
     },
     Fixture {
         name: "dns-compression",
         extension: "pcap",
         builder: build_dns_compression,
-        case_specs: DNS_COMPRESSION_CASE_SPECS,
+        case_specs: &[DNS_COMPRESSION_CASE_SPECS],
     },
     Fixture {
         name: "dns-malformed",
         extension: "pcap",
         builder: build_dns_malformed,
-        case_specs: DNS_CASE_SPECS,
+        case_specs: &[DNS_CASE_SPECS, DNS_MALFORMED_MASK_CASE_SPECS],
     },
     Fixture {
         name: "dns-mdns-llmnr",
         extension: "pcap",
         builder: build_dns_mdns_llmnr,
-        case_specs: DNS_FILTER_CASE_SPECS,
+        case_specs: &[DNS_FILTER_CASE_SPECS],
     },
     Fixture {
         name: "dns-update",
         extension: "pcap",
         builder: build_dns_update,
-        case_specs: DNS_UPDATE_CASE_SPECS,
+        case_specs: &[DNS_UPDATE_CASE_SPECS],
     },
     Fixture {
         name: "dns-pairs",
         extension: "pcap",
         builder: build_dns_pairs,
-        case_specs: DNS_LINK_CASE_SPECS,
+        case_specs: &[DNS_LINK_CASE_SPECS],
     },
     Fixture {
         name: "dns-retrans",
         extension: "pcap",
         builder: build_dns_retrans,
-        case_specs: DNS_RETRANS_CASE_SPECS,
+        case_specs: &[DNS_RETRANS_CASE_SPECS],
     },
     Fixture {
         name: "dns-llmnr-unicast",
         extension: "pcap",
         builder: build_dns_llmnr_unicast,
-        case_specs: DNS_LLMNR_CASE_SPECS,
+        case_specs: &[DNS_LLMNR_CASE_SPECS],
     },
     Fixture {
         name: "dns-truncated-response",
         extension: "pcap",
         builder: build_dns_truncated_response,
-        case_specs: DNS_TRUNCATED_CASE_SPECS,
+        case_specs: &[DNS_TRUNCATED_CASE_SPECS],
     },
     Fixture {
         name: "icmp-echo",
         extension: "pcap",
         builder: build_icmp_echo,
-        case_specs: ICMP_ECHO_CASE_SPECS,
+        case_specs: &[ICMP_ECHO_CASE_SPECS],
     },
     Fixture {
         name: "icmp-error-udp",
         extension: "pcap",
         builder: build_icmp_error_udp,
-        case_specs: ICMP_CASE_SPECS,
+        case_specs: &[ICMP_CASE_SPECS, STATS_ICMP_ERROR_UDP_CASES],
     },
     Fixture {
         name: "icmp-error-tcp",
         extension: "pcap",
         builder: build_icmp_error_tcp,
-        case_specs: ICMP_ERROR_TCP_CASE_SPECS,
+        case_specs: &[ICMP_ERROR_TCP_CASE_SPECS, STATS_ICMP_ERROR_TCP_CASES],
     },
     Fixture {
         name: "icmp-param-problem",
         extension: "pcap",
         builder: build_icmp_param_problem,
-        case_specs: ICMP_CASE_SPECS,
+        case_specs: &[ICMP_CASE_SPECS],
     },
     Fixture {
         name: "icmp-bad-checksum",
         extension: "pcap",
         builder: build_icmp_bad_checksum,
-        case_specs: ICMP_BAD_CASE_SPECS,
+        case_specs: &[ICMP_BAD_CASE_SPECS],
     },
     Fixture {
         name: "icmp-truncated",
         extension: "pcap",
         builder: build_icmp_truncated,
-        case_specs: ICMP_TRUNCATED_CASE_SPECS,
+        case_specs: &[ICMP_TRUNCATED_CASE_SPECS],
     },
     Fixture {
         name: "icmp-quoted-ipv6",
         extension: "pcap",
         builder: build_icmp_quoted_ipv6,
-        case_specs: ICMP_CASE_SPECS,
+        case_specs: &[ICMP_CASE_SPECS, STATS_ICMP_QUOTED_IPV6_CASES],
     },
     Fixture {
         name: "icmpv6-echo",
         extension: "pcap",
         builder: build_icmpv6_echo,
-        case_specs: ICMPV6_CASE_SPECS,
+        case_specs: &[ICMPV6_CASE_SPECS],
     },
     Fixture {
         name: "icmpv6-bad-checksum",
         extension: "pcap",
         builder: build_icmpv6_bad_checksum,
-        case_specs: ICMPV6_BAD_CASE_SPECS,
+        case_specs: &[ICMPV6_BAD_CASE_SPECS],
     },
     Fixture {
         name: "icmpv6-truncated",
         extension: "pcap",
         builder: build_icmpv6_truncated,
-        case_specs: ICMPV6_CASE_SPECS,
+        case_specs: &[ICMPV6_CASE_SPECS],
     },
     Fixture {
         name: "icmpv6-nd",
         extension: "pcap",
         builder: build_icmpv6_nd,
-        case_specs: ICMPV6_ND_CASE_SPECS,
+        case_specs: &[ICMPV6_ND_CASE_SPECS],
     },
     Fixture {
         name: "icmpv6-error",
         extension: "pcap",
         builder: build_icmpv6_error,
-        case_specs: ICMPV6_QUOTED_CASE_SPECS,
+        case_specs: &[ICMPV6_QUOTED_CASE_SPECS],
     },
     Fixture {
         name: "icmpv6-options",
         extension: "pcap",
         builder: build_icmpv6_options,
-        case_specs: ICMPV6_OPTIONS_CASE_SPECS,
+        case_specs: &[ICMPV6_OPTIONS_CASE_SPECS],
     },
     Fixture {
         name: "icmp-capture-truncated",
         extension: "pcap",
         builder: build_icmp_capture_truncated,
-        case_specs: ICMP_CASE_SPECS,
+        case_specs: &[ICMP_CASE_SPECS],
     },
     Fixture {
         name: "icmpv6-capture-truncated",
         extension: "pcap",
         builder: build_icmpv6_capture_truncated,
-        case_specs: ICMPV6_CASE_SPECS,
+        case_specs: &[ICMPV6_CASE_SPECS],
     },
     Fixture {
         name: "gre-tunnel",
         extension: "pcap",
         builder: build_gre_tunnel,
-        case_specs: GRE_CASE_SPECS,
+        case_specs: &[GRE_CASE_SPECS, STATS_TUNNEL_CASES],
     },
     Fixture {
         name: "erspan-tunnel",
         extension: "pcap",
         builder: build_erspan_tunnel,
-        case_specs: ERSPAN_CASE_SPECS,
+        case_specs: &[ERSPAN_CASE_SPECS, STATS_TUNNEL_CASES],
     },
     Fixture {
         name: "vxlan-tunnel",
         extension: "pcap",
         builder: build_vxlan_tunnel,
-        case_specs: VXLAN_CASE_SPECS,
+        case_specs: &[VXLAN_CASE_SPECS, STATS_TUNNEL_CASES],
     },
     Fixture {
         name: "geneve-tunnel",
         extension: "pcap",
         builder: build_geneve_tunnel,
-        case_specs: GENEVE_CASE_SPECS,
+        case_specs: &[GENEVE_CASE_SPECS, STATS_TUNNEL_CASES],
     },
     Fixture {
         name: "mpls-tunnel",
         extension: "pcap",
         builder: build_mpls_tunnel,
-        case_specs: MPLS_CASE_SPECS,
+        case_specs: &[MPLS_CASE_SPECS],
     },
     Fixture {
         name: "ip-tunnels",
         extension: "pcap",
         builder: build_ip_tunnels,
-        case_specs: IP_TUNNEL_CASE_SPECS,
+        case_specs: &[IP_TUNNEL_CASE_SPECS, STATS_TUNNEL_CASES],
     },
     Fixture {
         name: "routing-ospf-v2",
         extension: "pcap",
         builder: build_routing_ospf_v2,
-        case_specs: ROUTING_OSPF_CASE_SPECS,
+        case_specs: &[ROUTING_OSPF_CASE_SPECS],
     },
     Fixture {
         name: "routing-ospf-v3",
         extension: "pcap",
         builder: build_routing_ospf_v3,
-        case_specs: ROUTING_OSPF3_CASE_SPECS,
+        case_specs: &[ROUTING_OSPF3_CASE_SPECS],
     },
     Fixture {
         name: "routing-vrrp",
         extension: "pcap",
         builder: build_routing_vrrp,
-        case_specs: ROUTING_VRRP_CASE_SPECS,
+        case_specs: &[ROUTING_VRRP_CASE_SPECS],
     },
     Fixture {
         name: "routing-bfd",
         extension: "pcap",
         builder: build_routing_bfd,
-        case_specs: ROUTING_BFD_CASE_SPECS,
+        case_specs: &[ROUTING_BFD_CASE_SPECS],
     },
     Fixture {
         name: "lldp",
         extension: "pcap",
         builder: build_lldp,
-        case_specs: LLDP_CASE_SPECS,
+        case_specs: &[LLDP_CASE_SPECS],
     },
     Fixture {
         name: "lldp-malformed",
         extension: "pcap",
         builder: build_lldp_malformed,
-        case_specs: LLDP_MALFORMED_CASE_SPECS,
+        case_specs: &[LLDP_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "lldp-8023",
         extension: "pcap",
         builder: build_lldp_8023,
-        case_specs: LLDP_8023_CASE_SPECS,
+        case_specs: &[LLDP_8023_CASE_SPECS],
     },
     Fixture {
         name: "lldp-controls",
@@ -11335,247 +12263,247 @@ static FIXTURES: &[Fixture] = &[
         name: "stp",
         extension: "pcap",
         builder: build_stp,
-        case_specs: STP_CASE_SPECS,
+        case_specs: &[STP_CASE_SPECS],
     },
     Fixture {
         name: "stp-pvst",
         extension: "pcap",
         builder: build_stp_pvst,
-        case_specs: STP_PVST_CASE_SPECS,
+        case_specs: &[STP_PVST_CASE_SPECS],
     },
     Fixture {
         name: "lacp",
         extension: "pcap",
         builder: build_lacp,
-        case_specs: LACP_CASE_SPECS,
+        case_specs: &[LACP_CASE_SPECS],
     },
     Fixture {
         name: "marker",
         extension: "pcap",
         builder: build_marker,
-        case_specs: MARKER_CASE_SPECS,
+        case_specs: &[MARKER_CASE_SPECS],
     },
     Fixture {
         name: "slow",
         extension: "pcap",
         builder: build_slow_protocol,
-        case_specs: SLOW_CASE_SPECS,
+        case_specs: &[SLOW_CASE_SPECS],
     },
     Fixture {
         name: "stp-timers",
         extension: "pcap",
         builder: build_stp_timers,
-        case_specs: STP_TIMERS_CASE_SPECS,
+        case_specs: &[STP_TIMERS_CASE_SPECS],
     },
     Fixture {
         name: "llc-cisco",
         extension: "pcap",
         builder: build_llc_cisco,
-        case_specs: LLC_CISCO_CASE_SPECS,
+        case_specs: &[LLC_CISCO_CASE_SPECS],
     },
     Fixture {
         name: "lldp-ids",
         extension: "pcap",
         builder: build_lldp_ids,
-        case_specs: LLDP_IDS_CASE_SPECS,
+        case_specs: &[LLDP_IDS_CASE_SPECS],
     },
     Fixture {
         name: "syslog-messages",
         extension: "pcap",
         builder: build_syslog_messages,
-        case_specs: SYSLOG_CASE_SPECS,
+        case_specs: &[SYSLOG_CASE_SPECS],
     },
     Fixture {
         name: "syslog-malformed",
         extension: "pcap",
         builder: build_syslog_malformed,
-        case_specs: SYSLOG_MALFORMED_CASE_SPECS,
+        case_specs: &[SYSLOG_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "sflow-v5",
         extension: "pcap",
         builder: build_sflow_v5,
-        case_specs: SFLOW_CASE_SPECS,
+        case_specs: &[SFLOW_CASE_SPECS],
     },
     Fixture {
         name: "sflow-malformed",
         extension: "pcap",
         builder: build_sflow_malformed,
-        case_specs: SFLOW_MALFORMED_CASE_SPECS,
+        case_specs: &[SFLOW_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "cflow-v5",
         extension: "pcap",
         builder: build_cflow_v5,
-        case_specs: CFLOW_CASE_SPECS,
+        case_specs: &[CFLOW_CASE_SPECS],
     },
     Fixture {
         name: "cflow-malformed",
         extension: "pcap",
         builder: build_cflow_malformed,
-        case_specs: CFLOW_MALFORMED_CASE_SPECS,
+        case_specs: &[CFLOW_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "netflow-v9",
         extension: "pcap",
         builder: build_netflow_v9,
-        case_specs: NETFLOW_V9_CASE_SPECS,
+        case_specs: &[NETFLOW_V9_CASE_SPECS],
     },
     Fixture {
         name: "netflow-v9-refresh",
         extension: "pcap",
         builder: build_netflow_v9_refresh,
-        case_specs: NETFLOW_REFRESH_CASE_SPECS,
+        case_specs: &[NETFLOW_REFRESH_CASE_SPECS],
     },
     Fixture {
         name: "netflow-v9-malformed",
         extension: "pcap",
         builder: build_netflow_v9_malformed,
-        case_specs: NETFLOW_V9_MALFORMED_CASE_SPECS,
+        case_specs: &[NETFLOW_V9_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "netflow-v9-sequence",
         extension: "pcap",
         builder: build_netflow_v9_sequence,
-        case_specs: NETFLOW_V9_SEQUENCE_CASE_SPECS,
+        case_specs: &[NETFLOW_V9_SEQUENCE_CASE_SPECS],
     },
     Fixture {
         name: "netflow-v9-adversarial",
         extension: "pcap",
         builder: build_netflow_v9_adversarial,
-        case_specs: NETFLOW_ADVERSARIAL_CASE_SPECS,
+        case_specs: &[NETFLOW_ADVERSARIAL_CASE_SPECS],
     },
     Fixture {
         name: "ipfix",
         extension: "pcap",
         builder: build_ipfix,
-        case_specs: IPFIX_CASE_SPECS,
+        case_specs: &[IPFIX_CASE_SPECS],
     },
     Fixture {
         name: "ipfix-withdrawal",
         extension: "pcap",
         builder: build_ipfix_withdrawal,
-        case_specs: IPFIX_WITHDRAWAL_CASE_SPECS,
+        case_specs: &[IPFIX_WITHDRAWAL_CASE_SPECS],
     },
     Fixture {
         name: "ipfix-malformed",
         extension: "pcap",
         builder: build_ipfix_malformed,
-        case_specs: IPFIX_MALFORMED_CASE_SPECS,
+        case_specs: &[IPFIX_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "ipfix-sequence",
         extension: "pcap",
         builder: build_ipfix_sequence,
-        case_specs: IPFIX_SEQUENCE_CASE_SPECS,
+        case_specs: &[IPFIX_SEQUENCE_CASE_SPECS],
     },
     Fixture {
         name: "ipfix-adversarial",
         extension: "pcap",
         builder: build_ipfix_adversarial,
-        case_specs: IPFIX_ADVERSARIAL_CASE_SPECS,
+        case_specs: &[IPFIX_ADVERSARIAL_CASE_SPECS],
     },
     Fixture {
         name: "snmp-v1v2c",
         extension: "pcap",
         builder: build_snmp_v1v2c,
-        case_specs: SNMP_CASE_SPECS,
+        case_specs: &[SNMP_CASE_SPECS],
     },
     Fixture {
         name: "snmp-pairs",
         extension: "pcap",
         builder: build_snmp_pairs,
-        case_specs: SNMP_LINK_CASE_SPECS,
+        case_specs: &[SNMP_LINK_CASE_SPECS],
     },
     Fixture {
         name: "snmp-malformed",
         extension: "pcap",
         builder: build_snmp_malformed,
-        case_specs: SNMP_MALFORMED_CASE_SPECS,
+        case_specs: &[SNMP_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "snmp-ber-bounds",
         extension: "pcap",
         builder: build_snmp_ber_bounds,
-        case_specs: SNMP_BER_CASE_SPECS,
+        case_specs: &[SNMP_BER_CASE_SPECS],
     },
     Fixture {
         name: "dns-tcp",
         extension: "pcap",
         builder: build_dns_tcp,
-        case_specs: DNS_TCP_CASE_SPECS,
+        case_specs: &[DNS_TCP_CASE_SPECS],
     },
     Fixture {
         name: "http1",
         extension: "pcap",
         builder: build_http1,
-        case_specs: HTTP1_CASE_SPECS,
+        case_specs: &[HTTP1_CASE_SPECS],
     },
     Fixture {
         name: "tls-handshake",
         extension: "pcap",
         builder: build_tls_handshake,
-        case_specs: TLS_HANDSHAKE_CASE_SPECS,
+        case_specs: &[TLS_HANDSHAKE_CASE_SPECS],
     },
     Fixture {
         name: "bgp",
         extension: "pcap",
         builder: build_bgp,
-        case_specs: BGP_CASE_SPECS,
+        case_specs: &[BGP_CASE_SPECS],
     },
     Fixture {
         name: "stream-splits",
         extension: "pcap",
         builder: build_stream_splits,
-        case_specs: STREAM_SPLITS_CASE_SPECS,
+        case_specs: &[STREAM_SPLITS_CASE_SPECS],
     },
     Fixture {
         name: "dns-tcp-split",
         extension: "pcap",
         builder: build_dns_tcp_split,
-        case_specs: DNS_TCP_SPLIT_CASE_SPECS,
+        case_specs: &[DNS_TCP_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "http1-split",
         extension: "pcap",
         builder: build_http1_split,
-        case_specs: HTTP1_SPLIT_CASE_SPECS,
+        case_specs: &[HTTP1_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "http-links",
         extension: "pcap",
         builder: build_http_links,
-        case_specs: HTTP_LINK_CASE_SPECS,
+        case_specs: &[HTTP_LINK_CASE_SPECS],
     },
     Fixture {
         name: "tls-handshake-split",
         extension: "pcap",
         builder: build_tls_handshake_split,
-        case_specs: TLS_HANDSHAKE_SPLIT_CASE_SPECS,
+        case_specs: &[TLS_HANDSHAKE_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "bgp-split",
         extension: "pcap",
         builder: build_bgp_split,
-        case_specs: BGP_SPLIT_CASE_SPECS,
+        case_specs: &[BGP_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "bgp-malformed",
         extension: "pcap",
         builder: build_bgp_malformed,
-        case_specs: BGP_MALFORMED_CASE_SPECS,
+        case_specs: &[BGP_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "tls-edge",
         extension: "pcap",
         builder: build_tls_edge,
-        case_specs: TLS_EDGE_CASE_SPECS,
+        case_specs: &[TLS_EDGE_CASE_SPECS],
     },
     Fixture {
         name: "http1-edge",
         extension: "pcap",
         builder: build_http1_edge,
-        case_specs: HTTP1_EDGE_CASE_SPECS,
+        case_specs: &[HTTP1_EDGE_CASE_SPECS],
     },
     Fixture {
         name: "http-framing-rfc",
@@ -11587,169 +12515,169 @@ static FIXTURES: &[Fixture] = &[
         name: "http2",
         extension: "pcap",
         builder: build_http2,
-        case_specs: HTTP2_CASE_SPECS,
+        case_specs: &[HTTP2_CASE_SPECS],
     },
     Fixture {
         name: "http2-split",
         extension: "pcap",
         builder: build_http2_split,
-        case_specs: HTTP2_SPLIT_CASE_SPECS,
+        case_specs: &[HTTP2_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "http2-truncated",
         extension: "pcap",
         builder: build_http2_truncated,
-        case_specs: HTTP2_TRUNCATED_CASE_SPECS,
+        case_specs: &[HTTP2_TRUNCATED_CASE_SPECS],
     },
     Fixture {
         name: "http2-malformed",
         extension: "pcap",
         builder: build_http2_malformed,
-        case_specs: HTTP2_MALFORMED_CASE_SPECS,
+        case_specs: &[HTTP2_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "http2-padded",
         extension: "pcap",
         builder: build_http2_padded,
-        case_specs: HTTP2_PADDED_CASE_SPECS,
+        case_specs: &[HTTP2_PADDED_CASE_SPECS],
     },
     Fixture {
         name: "http2-decode-as",
         extension: "pcap",
         builder: build_http2_decode_as,
-        case_specs: HTTP2_DECODE_AS_CASE_SPECS,
+        case_specs: &[HTTP2_DECODE_AS_CASE_SPECS],
     },
     Fixture {
         name: "bgp-overlong",
         extension: "pcap",
         builder: build_bgp_overlong,
-        case_specs: BGP_OVERLONG_CASE_SPECS,
+        case_specs: &[BGP_OVERLONG_CASE_SPECS],
     },
     Fixture {
         name: "dhcp-discover-offer",
         extension: "pcap",
         builder: build_dhcp_discover_offer,
-        case_specs: DHCP_CASE_SPECS,
+        case_specs: &[DHCP_CASE_SPECS],
     },
     Fixture {
         name: "dhcp-overload",
         extension: "pcap",
         builder: build_dhcp_overload,
-        case_specs: DHCP_OVERLOAD_CASE_SPECS,
+        case_specs: &[DHCP_OVERLOAD_CASE_SPECS],
     },
     Fixture {
         name: "dhcp-malformed",
         extension: "pcap",
         builder: build_dhcp_malformed,
-        case_specs: DHCP_MALFORMED_CASE_SPECS,
+        case_specs: &[DHCP_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "dhcp-option-82",
         extension: "pcap",
         builder: build_dhcp_option_82,
-        case_specs: DHCP_OPTION_82_CASE_SPECS,
+        case_specs: &[DHCP_OPTION_82_CASE_SPECS],
     },
     Fixture {
         name: "dhcp-client-id",
         extension: "pcap",
         builder: build_dhcp_client_id,
-        case_specs: DHCP_CLIENT_ID_CASE_SPECS,
+        case_specs: &[DHCP_CLIENT_ID_CASE_SPECS],
     },
     Fixture {
         name: "dhcp-hardware",
         extension: "pcap",
         builder: build_dhcp_hardware,
-        case_specs: DHCP_HARDWARE_CASE_SPECS,
+        case_specs: &[DHCP_HARDWARE_CASE_SPECS],
     },
     Fixture {
         name: "dhcp-long-option",
         extension: "pcap",
         builder: build_dhcp_long_option,
-        case_specs: DHCP_LONG_OPTION_CASE_SPECS,
+        case_specs: &[DHCP_LONG_OPTION_CASE_SPECS],
     },
     Fixture {
         name: "dhcpv6-solicit-advertise",
         extension: "pcap",
         builder: build_dhcpv6_solicit_advertise,
-        case_specs: DHCPV6_CASE_SPECS,
+        case_specs: &[DHCPV6_CASE_SPECS],
     },
     Fixture {
         name: "dhcpv6-relay",
         extension: "pcap",
         builder: build_dhcpv6_relay,
-        case_specs: DHCPV6_RELAY_CASE_SPECS,
+        case_specs: &[DHCPV6_RELAY_CASE_SPECS],
     },
     Fixture {
         name: "dhcpv6-malformed",
         extension: "pcap",
         builder: build_dhcpv6_malformed,
-        case_specs: DHCPV6_MALFORMED_CASE_SPECS,
+        case_specs: &[DHCPV6_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "ntp-client-server",
         extension: "pcap",
         builder: build_ntp_client_server,
-        case_specs: NTP_CASE_SPECS,
+        case_specs: &[NTP_CASE_SPECS, STATS_NTP_CASES],
     },
     Fixture {
         name: "ntp-malformed",
         extension: "pcap",
         builder: build_ntp_malformed,
-        case_specs: NTP_MALFORMED_CASE_SPECS,
+        case_specs: &[NTP_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip",
         extension: "gz",
         builder: build_compressed_gzip,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-zstd",
         extension: "zst",
         builder: build_compressed_zstd,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-lz4",
         extension: "lz4",
         builder: build_compressed_lz4,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-concat",
         extension: "gz",
         builder: build_compressed_gzip_concat,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-truncated",
         extension: "gz",
         builder: build_compressed_gzip_truncated,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-truncated-after-header",
         extension: "gz",
         builder: build_compressed_gzip_truncated_after_header,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-bad-crc",
         extension: "gz",
         builder: build_compressed_gzip_bad_crc,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-bad-size",
         extension: "gz",
         builder: build_compressed_gzip_bad_size,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-trailing",
         extension: "gz",
         builder: build_compressed_gzip_trailing,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-trailing-magic-byte",
@@ -11761,49 +12689,49 @@ static FIXTURES: &[Fixture] = &[
         name: "compressed-zstd-window",
         extension: "zst",
         builder: build_compressed_zstd_window,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-lz4-legacy",
         extension: "lz4",
         builder: build_compressed_lz4_legacy,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-zstd-split",
         extension: "zst",
         builder: build_compressed_zstd_split,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-lz4-split",
         extension: "lz4",
         builder: build_compressed_lz4_split,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-pcapng-gzip",
         extension: "gz",
         builder: build_compressed_pcapng_gzip,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-mid-deflate",
         extension: "gz",
         builder: build_compressed_gzip_mid_deflate,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-multimember-truncated",
         extension: "gz",
         builder: build_compressed_gzip_multimember_truncated,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-zstd-content-size",
         extension: "zst",
         builder: build_compressed_zstd_content_size,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-zstd-content-size-bad",
@@ -11821,31 +12749,31 @@ static FIXTURES: &[Fixture] = &[
         name: "compressed-zstd-reserved",
         extension: "zst",
         builder: build_compressed_zstd_reserved,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-lz4-bad-checksum",
         extension: "lz4",
         builder: build_compressed_lz4_bad_checksum,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-lz4-bad-header",
         extension: "lz4",
         builder: build_compressed_lz4_bad_header,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-bad-crc-frames",
         extension: "gz",
         builder: build_compressed_gzip_bad_crc_frames,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-bad-size-frames",
         extension: "gz",
         builder: build_compressed_gzip_bad_size_frames,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-gzip-bad-deflate-frames",
@@ -11869,19 +12797,19 @@ static FIXTURES: &[Fixture] = &[
         name: "compressed-lz4-truncated",
         extension: "lz4",
         builder: build_compressed_lz4_truncated,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-zstd-concat",
         extension: "zst",
         builder: build_compressed_zstd_concat,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-lz4-concat",
         extension: "lz4",
         builder: build_compressed_lz4_concat,
-        case_specs: COMPRESSED_CASE_SPECS,
+        case_specs: &[COMPRESSED_CASE_SPECS],
     },
     Fixture {
         name: "compressed-zstd-skippable-first",
@@ -11971,70 +12899,71 @@ static FIXTURES: &[Fixture] = &[
         name: "names-mac",
         extension: "pcap",
         builder: build_names_mac,
-        case_specs: NAMES_MAC_CASE_SPECS,
+        case_specs: &[NAMES_MAC_CASE_SPECS],
     },
     Fixture {
         name: "names-arp",
         extension: "pcap",
         builder: build_names_arp,
-        case_specs: NAMES_ARP_CASE_SPECS,
+        case_specs: &[NAMES_ARP_CASE_SPECS],
     },
     Fixture {
         name: "names-services",
         extension: "pcap",
         builder: build_names_services,
-        case_specs: NAMES_SERVICES_CASE_SPECS,
+        case_specs: &[NAMES_SERVICES_CASE_SPECS],
     },
     Fixture {
         name: "names-nrb",
         extension: "pcapng",
         builder: build_names_nrb,
-        case_specs: NAMES_NRB_CASE_SPECS,
+        case_specs: &[NAMES_NRB_CASE_SPECS],
     },
     Fixture {
         name: "names-hosts",
         extension: "pcap",
         builder: build_names_hosts,
-        case_specs: NAMES_HOSTS_CASE_SPECS,
+        case_specs: &[NAMES_HOSTS_CASE_SPECS],
     },
     Fixture {
         name: "names-dns",
         extension: "pcap",
         builder: build_names_dns,
-        case_specs: NAMES_DNS_CASE_SPECS,
+        case_specs: &[NAMES_DNS_CASE_SPECS],
     },
     Fixture {
         name: "names-sni",
         extension: "pcap",
         builder: build_names_sni,
-        case_specs: NAMES_SNI_CASE_SPECS,
+        case_specs: &[NAMES_SNI_CASE_SPECS],
     },
     Fixture {
         name: "decode-as",
         extension: "pcap",
         builder: build_decode_as,
-        case_specs: DECODE_AS_CASE_SPECS,
+        case_specs: &[DECODE_AS_CASE_SPECS],
     },
     Fixture {
         name: "prefs",
         extension: "pcap",
         builder: build_prefs,
-        case_specs: PREFS_CASE_SPECS,
+        case_specs: &[PREFS_CASE_SPECS],
     },
     Fixture {
         name: "color",
         extension: "pcap",
         builder: build_color,
-        case_specs: COLOR_CASE_SPECS,
+        case_specs: &[COLOR_CASE_SPECS],
     },
     Fixture {
         name: "http-objects",
         extension: "pcap",
         builder: build_http_objects,
-        case_specs: &[CaseSpec {
+        case_specs: &[&[CaseSpec {
             id: "summary",
+            suite: Suite::Summary,
             args: SUMMARY_ARGS,
-        }],
+        }]],
     },
     Fixture {
         name: "http-object-names",
@@ -12046,25 +12975,25 @@ static FIXTURES: &[Fixture] = &[
         name: "http-objects-split",
         extension: "pcap",
         builder: build_http_objects_split,
-        case_specs: HTTP_OBJECTS_SPLIT_CASE_SPECS,
+        case_specs: &[HTTP_OBJECTS_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "http-objects-fin-edge",
         extension: "pcap",
         builder: build_http_objects_fin_edge,
-        case_specs: HTTP_OBJECTS_FIN_EDGE_CASE_SPECS,
+        case_specs: &[HTTP_OBJECTS_FIN_EDGE_CASE_SPECS],
     },
     Fixture {
         name: "http-objects-large",
         extension: "pcap",
         builder: build_http_objects_large,
-        case_specs: HTTP_OBJECTS_LARGE_CASE_SPECS,
+        case_specs: &[HTTP_OBJECTS_LARGE_CASE_SPECS],
     },
     Fixture {
         name: "tls12-gcm-large",
         extension: "pcap",
         builder: build_tls12_gcm_large,
-        case_specs: TLS12_GCM_LARGE_CASE_SPECS,
+        case_specs: &[TLS12_GCM_LARGE_CASE_SPECS],
     },
     Fixture {
         name: "tls12-gcm-large-keys",
@@ -12076,7 +13005,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls12-gcm",
         extension: "pcap",
         builder: build_tls12_gcm,
-        case_specs: TLS12_GCM_CASE_SPECS,
+        case_specs: &[TLS12_GCM_CASE_SPECS],
     },
     Fixture {
         name: "tls12-gcm-keys",
@@ -12094,7 +13023,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls12-cbc-etm",
         extension: "pcap",
         builder: build_tls12_cbc_etm,
-        case_specs: TLS12_CBC_ETM_CASE_SPECS,
+        case_specs: &[TLS12_CBC_ETM_CASE_SPECS],
     },
     Fixture {
         name: "tls12-cbc-etm-keys",
@@ -12106,7 +13035,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls12-cbc-mte",
         extension: "pcap",
         builder: build_tls12_cbc_mte,
-        case_specs: TLS12_CBC_MTE_CASE_SPECS,
+        case_specs: &[TLS12_CBC_MTE_CASE_SPECS],
     },
     Fixture {
         name: "tls12-cbc-mte-keys",
@@ -12118,7 +13047,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls13-aes256",
         extension: "pcap",
         builder: build_tls13_aes256,
-        case_specs: TLS13_AES256_CASE_SPECS,
+        case_specs: &[TLS13_AES256_CASE_SPECS],
     },
     Fixture {
         name: "tls13-aes256-keys",
@@ -12130,7 +13059,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls13-aes128",
         extension: "pcap",
         builder: build_tls13_aes128,
-        case_specs: TLS13_AES128_CASE_SPECS,
+        case_specs: &[TLS13_AES128_CASE_SPECS],
     },
     Fixture {
         name: "tls13-aes128-keys",
@@ -12142,7 +13071,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls13-two-records",
         extension: "pcap",
         builder: build_tls13_two_records,
-        case_specs: TLS13_TWO_RECORDS_CASE_SPECS,
+        case_specs: &[TLS13_TWO_RECORDS_CASE_SPECS],
     },
     Fixture {
         name: "tls13-two-records-keys",
@@ -12154,7 +13083,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls13-chacha",
         extension: "pcap",
         builder: build_tls13_chacha,
-        case_specs: TLS13_CHACHA_CASE_SPECS,
+        case_specs: &[TLS13_CHACHA_CASE_SPECS],
     },
     Fixture {
         name: "tls13-chacha-keys",
@@ -12166,7 +13095,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls13-keyupdate",
         extension: "pcap",
         builder: build_tls13_keyupdate,
-        case_specs: TLS13_KEYUPDATE_CASE_SPECS,
+        case_specs: &[TLS13_KEYUPDATE_CASE_SPECS],
     },
     Fixture {
         name: "tls13-keyupdate-keys",
@@ -12178,7 +13107,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls13-early",
         extension: "pcap",
         builder: build_tls13_early,
-        case_specs: TLS13_EARLY_CASE_SPECS,
+        case_specs: &[TLS13_EARLY_CASE_SPECS],
     },
     Fixture {
         name: "tls13-early-keys",
@@ -12190,7 +13119,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls12-resume",
         extension: "pcap",
         builder: build_tls12_resume,
-        case_specs: TLS12_RESUME_CASE_SPECS,
+        case_specs: &[TLS12_RESUME_CASE_SPECS],
     },
     Fixture {
         name: "tls12-resume-keys",
@@ -12202,7 +13131,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls12-ticket",
         extension: "pcap",
         builder: build_tls12_ticket,
-        case_specs: TLS12_TICKET_CASE_SPECS,
+        case_specs: &[TLS12_TICKET_CASE_SPECS],
     },
     Fixture {
         name: "tls12-ticket-keys",
@@ -12214,7 +13143,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls10-cbc",
         extension: "pcap",
         builder: build_tls10_cbc,
-        case_specs: TLS10_CBC_CASE_SPECS,
+        case_specs: &[TLS10_CBC_CASE_SPECS],
     },
     Fixture {
         name: "tls10-cbc-keys",
@@ -12226,7 +13155,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls10-cbc-etm",
         extension: "pcap",
         builder: build_tls10_cbc_etm,
-        case_specs: TLS10_CBC_ETM_CASE_SPECS,
+        case_specs: &[TLS10_CBC_ETM_CASE_SPECS],
     },
     Fixture {
         name: "tls10-cbc-etm-keys",
@@ -12238,7 +13167,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls11-cbc",
         extension: "pcap",
         builder: build_tls11_cbc,
-        case_specs: TLS11_CBC_CASE_SPECS,
+        case_specs: &[TLS11_CBC_CASE_SPECS],
     },
     Fixture {
         name: "tls11-cbc-keys",
@@ -12250,7 +13179,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls10-split",
         extension: "pcap",
         builder: build_tls10_split,
-        case_specs: TLS10_SPLIT_CASE_SPECS,
+        case_specs: &[TLS10_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "tls10-split-keys",
@@ -12262,7 +13191,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls10-truncated",
         extension: "pcap",
         builder: build_tls10_truncated,
-        case_specs: TLS10_TRUNCATED_CASE_SPECS,
+        case_specs: &[TLS10_TRUNCATED_CASE_SPECS],
     },
     Fixture {
         name: "tls10-truncated-keys",
@@ -12274,7 +13203,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls10-malformed",
         extension: "pcap",
         builder: build_tls10_malformed,
-        case_specs: TLS10_MALFORMED_CASE_SPECS,
+        case_specs: &[TLS10_MALFORMED_CASE_SPECS],
     },
     Fixture {
         name: "tls10-malformed-keys",
@@ -12298,7 +13227,7 @@ static FIXTURES: &[Fixture] = &[
         name: "tls10-padded",
         extension: "pcap",
         builder: build_tls10_padded,
-        case_specs: TLS10_PADDED_CASE_SPECS,
+        case_specs: &[TLS10_PADDED_CASE_SPECS],
     },
     Fixture {
         name: "tls10-padded-keys",
@@ -12310,162 +13239,163 @@ static FIXTURES: &[Fixture] = &[
         name: "tls13-split",
         extension: "pcap",
         builder: build_tls13_split,
-        case_specs: TLS13_SPLIT_CASE_SPECS,
+        case_specs: &[TLS13_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "tls13-keyupdate-split",
         extension: "pcap",
         builder: build_tls13_keyupdate_split,
-        case_specs: TLS13_KEYUPDATE_SPLIT_CASE_SPECS,
+        case_specs: &[TLS13_KEYUPDATE_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "tls13-early-split",
         extension: "pcap",
         builder: build_tls13_early_split,
-        case_specs: TLS13_EARLY_SPLIT_CASE_SPECS,
+        case_specs: &[TLS13_EARLY_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "tls12-split",
         extension: "pcap",
         builder: build_tls12_split,
-        case_specs: TLS12_SPLIT_CASE_SPECS,
+        case_specs: &[TLS12_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "tls12-resume-split",
         extension: "pcap",
         builder: build_tls12_resume_split,
-        case_specs: TLS12_RESUME_SPLIT_CASE_SPECS,
+        case_specs: &[TLS12_RESUME_SPLIT_CASE_SPECS],
     },
     Fixture {
         name: "tls13-bad-tag",
         extension: "pcap",
         builder: build_tls13_bad_tag,
-        case_specs: TLS13_BAD_TAG_CASE_SPECS,
+        case_specs: &[TLS13_BAD_TAG_CASE_SPECS],
     },
     Fixture {
         name: "tls13-gap",
         extension: "pcap",
         builder: build_tls13_gap,
-        case_specs: TLS13_GAP_CASE_SPECS,
+        case_specs: &[TLS13_GAP_CASE_SPECS],
     },
     Fixture {
         name: "tls13-retransmit",
         extension: "pcap",
         builder: build_tls13_retransmit,
-        case_specs: TLS13_RETRANSMIT_CASE_SPECS,
+        case_specs: &[TLS13_RETRANSMIT_CASE_SPECS],
     },
     Fixture {
         name: "tls13-plaintext-keyupdate",
         extension: "pcap",
         builder: || build_tls13_plaintext_spoof(false),
-        case_specs: TLS13_PLAINTEXT_KEYUPDATE_CASE_SPECS,
+        case_specs: &[TLS13_PLAINTEXT_KEYUPDATE_CASE_SPECS],
     },
     Fixture {
         name: "tls13-plaintext-alert",
         extension: "pcap",
         builder: || build_tls13_plaintext_spoof(true),
-        case_specs: TLS13_PLAINTEXT_ALERT_CASE_SPECS,
+        case_specs: &[TLS13_PLAINTEXT_ALERT_CASE_SPECS],
     },
     Fixture {
         name: "tls13-hrr-spoof",
         extension: "pcap",
         builder: build_tls13_hrr_spoof,
-        case_specs: TLS13_HRR_SPOOF_CASE_SPECS,
+        case_specs: &[TLS13_HRR_SPOOF_CASE_SPECS],
     },
     Fixture {
         name: "tls13-close-notify-spoof",
         extension: "pcap",
         builder: build_tls13_close_notify_spoof,
-        case_specs: TLS13_CLOSE_NOTIFY_SPOOF_CASE_SPECS,
+        case_specs: &[TLS13_CLOSE_NOTIFY_SPOOF_CASE_SPECS],
     },
     Fixture {
         name: "tls13-close-delimited",
         extension: "pcap",
         builder: build_tls13_close_delimited,
-        case_specs: TLS13_CLOSE_DELIMITED_CASE_SPECS,
+        case_specs: &[TLS13_CLOSE_DELIMITED_CASE_SPECS],
     },
     Fixture {
         name: "stats-phs",
         extension: "pcap",
         builder: build_stats_phs,
-        case_specs: STATS_PHS_CASE_SPECS,
+        case_specs: &[STATS_PHS_CASE_SPECS],
     },
     Fixture {
         name: "stats-io-stat",
         extension: "pcap",
         builder: build_stats_io_stat,
-        case_specs: STATS_IO_STAT_CASE_SPECS,
+        case_specs: &[STATS_IO_STAT_CASE_SPECS],
     },
     Fixture {
         name: "stats-conv",
         extension: "pcap",
         builder: build_stats_conv,
-        case_specs: STATS_CONV_CASE_SPECS,
+        case_specs: &[STATS_CONV_CASE_SPECS],
     },
     Fixture {
         name: "stats-expert",
         extension: "pcapng",
         builder: build_stats_expert,
-        case_specs: STATS_EXPERT_CASE_SPECS,
+        case_specs: &[STATS_EXPERT_CASE_SPECS],
     },
     Fixture {
         name: "stats-empty",
         extension: "pcap",
         builder: build_stats_empty,
-        case_specs: STATS_EMPTY_CASE_SPECS,
+        case_specs: &[STATS_EMPTY_CASE_SPECS],
     },
     Fixture {
         name: "stats-one",
         extension: "pcap",
         builder: build_stats_one,
-        case_specs: STATS_ONE_CASE_SPECS,
+        case_specs: &[STATS_ONE_CASE_SPECS],
     },
     Fixture {
         name: "follow-tcp",
         extension: "pcap",
         builder: build_follow_tcp,
-        case_specs: FOLLOW_TCP_CASE_SPECS,
+        case_specs: &[FOLLOW_TCP_CASE_SPECS],
     },
     Fixture {
         name: "follow-udp",
         extension: "pcap",
         builder: build_follow_udp,
-        case_specs: FOLLOW_UDP_CASE_SPECS,
+        case_specs: &[FOLLOW_UDP_CASE_SPECS],
     },
     Fixture {
         name: "follow-tls",
         extension: "pcap",
         builder: build_follow_tls,
-        case_specs: FOLLOW_TLS_CASE_SPECS,
+        case_specs: &[FOLLOW_TLS_CASE_SPECS],
     },
     Fixture {
         name: "follow-http",
         extension: "pcap",
         builder: build_follow_http,
-        case_specs: FOLLOW_HTTP_CASE_SPECS,
+        case_specs: &[FOLLOW_HTTP_CASE_SPECS],
     },
     Fixture {
         name: "dns-tree",
         extension: "pcap",
         builder: build_dns_tree,
-        case_specs: DNS_TREE_CASE_SPECS,
+        case_specs: &[DNS_TREE_CASE_SPECS],
     },
     Fixture {
         name: "http-tree",
         extension: "pcap",
         builder: build_http_tree,
-        case_specs: HTTP_TREE_CASE_SPECS,
+        case_specs: &[HTTP_TREE_CASE_SPECS],
     },
     Fixture {
         name: "stats-truncated-read",
         extension: "pcap",
         builder: build_stats_truncated_read,
-        case_specs: &[],
+        case_specs: &[STATS_TRUNCATED_READ_CASES],
     },
 ];
 
 const COMPRESSED_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "frame-fields",
+    suite: Suite::Fields,
     args: FRAME_FIELDS_ARGS,
 }];
 
@@ -12716,18 +13646,22 @@ const DNS_ZONES_FILTER_ARGS: &[&str] = &[
 const DNS_UPDATE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dns-fields",
+        suite: Suite::Fields,
         args: DNS_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-dns-zones",
+        suite: Suite::Filter,
         args: DNS_ZONES_FILTER_ARGS,
     },
     CaseSpec {
         id: "pdml-mask-flags",
+        suite: Suite::PdmlLines(&["dns.flags", "dns.flags.opcode", "dns.flags.recdesired"]),
         args: &["-n", "-T", "pdml", "-c", "1", "-r", "{fixture}"],
     },
 ];
@@ -12990,50 +13924,62 @@ const DNS_LINK_JSON_ARGS: &[&str] = &[
 const DNS_LINK_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields",
+        suite: Suite::Fields,
         args: DNS_LINK_FIELDS_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-two-pass",
+        suite: Suite::Fields,
         args: DNS_LINK_FIELDS_TWO_PASS_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-r-queries",
+        suite: Suite::Fields,
         args: DNS_LINK_R_QUERIES_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-r-responses",
+        suite: Suite::Fields,
         args: DNS_LINK_R_RESPONSES_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-c1",
+        suite: Suite::Fields,
         args: DNS_LINK_C1_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-c2",
+        suite: Suite::Fields,
         args: DNS_LINK_C2_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-c3",
+        suite: Suite::Fields,
         args: DNS_LINK_C3_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-m1",
+        suite: Suite::Fields,
         args: DNS_LINK_M1_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-m2",
+        suite: Suite::Fields,
         args: DNS_LINK_M2_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-m3",
+        suite: Suite::Fields,
         args: DNS_LINK_M3_ARGS,
     },
     CaseSpec {
         id: "dns-link-r-literal",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -13053,6 +13999,7 @@ const DNS_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "dns-link-r-literal-rejected",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -13072,14 +14019,17 @@ const DNS_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-links",
+        suite: Suite::Pdml,
         args: DNS_LINK_PDML_ARGS,
     },
     CaseSpec {
         id: "json-links",
+        suite: Suite::Json,
         args: DNS_LINK_JSON_ARGS,
     },
     CaseSpec {
         id: "summary-sparse-r",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-R", "dns.id==0x1002", "-r", "{fixture}"],
     },
 ];
@@ -13087,30 +14037,37 @@ const DNS_LINK_CASE_SPECS: &[CaseSpec] = &[
 const DNS_LLMNR_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields",
+        suite: Suite::Fields,
         args: DNS_LINK_FIELDS_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-two-pass",
+        suite: Suite::Fields,
         args: DNS_LINK_FIELDS_TWO_PASS_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-r-queries",
+        suite: Suite::Fields,
         args: DNS_LINK_R_QUERIES_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-r-responses",
+        suite: Suite::Fields,
         args: DNS_LINK_R_RESPONSES_ARGS,
     },
     CaseSpec {
         id: "pdml-links",
+        suite: Suite::Pdml,
         args: DNS_LINK_PDML_ARGS,
     },
     CaseSpec {
         id: "json-links",
+        suite: Suite::Json,
         args: DNS_LINK_JSON_ARGS,
     },
 ];
@@ -13118,10 +14075,12 @@ const DNS_LLMNR_CASE_SPECS: &[CaseSpec] = &[
 const DNS_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dns-link-truncated-one-pass",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -13138,6 +14097,7 @@ const DNS_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "dns-link-truncated-two-pass",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -13158,46 +14118,57 @@ const DNS_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
 const DNS_RETRANS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields",
+        suite: Suite::Fields,
         args: DNS_LINK_FIELDS_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-two-pass",
+        suite: Suite::Fields,
         args: DNS_LINK_FIELDS_TWO_PASS_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-r-queries",
+        suite: Suite::Fields,
         args: DNS_LINK_R_QUERIES_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-r-responses",
+        suite: Suite::Fields,
         args: DNS_LINK_R_RESPONSES_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-r-c2",
+        suite: Suite::Fields,
         args: DNS_LINK_R_C2_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-c1",
+        suite: Suite::Fields,
         args: DNS_LINK_C1_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-c2",
+        suite: Suite::Fields,
         args: DNS_LINK_C2_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-c3",
+        suite: Suite::Fields,
         args: DNS_LINK_C3_ARGS,
     },
     CaseSpec {
         id: "dns-link-fields-m2",
+        suite: Suite::Fields,
         args: DNS_LINK_M2_ARGS,
     },
     CaseSpec {
         id: "dns-link-r-retrans-literal",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -13213,6 +14184,7 @@ const DNS_RETRANS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dns-response-in",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -13228,6 +14200,7 @@ const DNS_RETRANS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dns-missing",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -13243,6 +14216,7 @@ const DNS_RETRANS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dns-retransmission",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -13258,14 +14232,17 @@ const DNS_RETRANS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-links",
+        suite: Suite::Pdml,
         args: DNS_LINK_PDML_ARGS,
     },
     CaseSpec {
         id: "json-links",
+        suite: Suite::Json,
         args: DNS_LINK_JSON_ARGS,
     },
     CaseSpec {
         id: "filter-retrans-two-pass",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -13287,9 +14264,45 @@ const DNS_RETRANS_CASE_SPECS: &[CaseSpec] = &[
     },
 ];
 
+/// The DNS flag lines `dns-query-response` compares in its PDML mask case.
+///
+/// `dns-malformed` shares [`DNS_CASE_SPECS`] but compares other flags, so
+/// each fixture registers its own mask case.
+const DNS_QUERY_RESPONSE_MASK_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
+    id: "pdml-mask-flags",
+    suite: Suite::PdmlLines(&[
+        "dns.flags",
+        "dns.flags.response",
+        "dns.flags.opcode",
+        "dns.flags.truncated",
+        "dns.flags.recdesired",
+        "dns.flags.recavail",
+        "dns.flags.z",
+        "dns.flags.checkdisable",
+        "dns.flags.rcode",
+    ]),
+    args: &["-n", "-T", "pdml", "-c", "1", "-r", "{fixture}"],
+}];
+
+/// The DNS flag lines `dns-malformed` compares in its PDML mask case.
+const DNS_MALFORMED_MASK_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
+    id: "pdml-mask-flags",
+    suite: Suite::PdmlLines(&[
+        "dns.flags",
+        "dns.flags.response",
+        "dns.flags.opcode",
+        "dns.flags.truncated",
+        "dns.flags.recdesired",
+        "dns.flags.z",
+        "dns.flags.checkdisable",
+    ]),
+    args: &["-n", "-T", "pdml", "-c", "1", "-r", "{fixture}"],
+}];
+
 const DNS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "dns-link-missing-two-pass",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -13305,18 +14318,22 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dns-fields",
+        suite: Suite::Fields,
         args: DNS_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -13333,6 +14350,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dns",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -13347,14 +14365,17 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-dns",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -13369,14 +14390,12 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
-        id: "pdml-mask-flags",
-        args: &["-n", "-T", "pdml", "-c", "1", "-r", "{fixture}"],
-    },
-    CaseSpec {
         id: "filter-advanced-slice-string",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13391,6 +14410,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-slice-string-omitted",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13405,6 +14425,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-slice-string-negative",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13419,6 +14440,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-len-string",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13433,6 +14455,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-upper",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13447,6 +14470,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-lower",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13461,6 +14485,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-matches-ci",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13475,6 +14500,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-matches-tilde",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13489,6 +14515,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-matches-sensitive",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13503,6 +14530,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-contains-field",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13517,6 +14545,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-in-field",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13531,6 +14560,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-count",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13545,6 +14575,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-regex-quote",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13559,6 +14590,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-regex-end",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13573,6 +14605,7 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix-regex-start",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13589,18 +14622,22 @@ const DNS_CASE_SPECS: &[CaseSpec] = &[
 const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dns-fields",
+        suite: Suite::Fields,
         args: DNS_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -13617,6 +14654,7 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dns",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -13631,14 +14669,17 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-dns",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -13653,14 +14694,24 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-mask-flags",
+        suite: Suite::PdmlLines(&[
+            "dns.flags",
+            "dns.flags.recavail",
+            "dns.flags.z",
+            "dns.flags.authenticated",
+            "dns.flags.checkdisable",
+            "dns.flags.rcode",
+        ]),
         args: &["-n", "-T", "pdml", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-e-flags",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -13681,6 +14732,7 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-string-eq",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13695,6 +14747,7 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-advanced-matches-dollar",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13709,6 +14762,7 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-order-frame",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13723,6 +14777,7 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-order-dns-ip",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13737,6 +14792,7 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-order-ip-eth",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13751,6 +14807,7 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-order-eth-udp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13765,6 +14822,7 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-order-udp-ip",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13779,6 +14837,7 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-fix2-order-ip-udp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -13796,46 +14855,57 @@ const DNS_COMPRESSION_CASE_SPECS: &[CaseSpec] = &[
 const DNS_FILTER_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dns-fields",
+        suite: Suite::Fields,
         args: DNS_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-dns",
+        suite: Suite::Filter,
         args: DNS_FILTER_ARGS,
     },
     CaseSpec {
         id: "filter-mdns",
+        suite: Suite::Filter,
         args: MDNS_FILTER_ARGS,
     },
     CaseSpec {
         id: "filter-llmnr",
+        suite: Suite::Filter,
         args: LLMNR_FILTER_ARGS,
     },
     CaseSpec {
         id: "filter-dns-id",
+        suite: Suite::Filter,
         args: DNS_ID_FILTER_ARGS,
     },
     CaseSpec {
         id: "filter-dns-id-layer",
+        suite: Suite::Filter,
         args: DNS_ID_LAYER_ARGS,
     },
     CaseSpec {
         id: "filter-dns-name-layer",
+        suite: Suite::Filter,
         args: DNS_NAME_LAYER_ARGS,
     },
     CaseSpec {
         id: "filter-dns-resp-layer",
+        suite: Suite::Filter,
         args: DNS_RESP_LAYER_ARGS,
     },
     CaseSpec {
         id: "pdml-mask-flags",
+        suite: Suite::PdmlLines(&["dns.flags", "dns.flags.conflict", "dns.flags.recdesired"]),
         args: &["-n", "-T", "pdml", "-c", "4", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-retrans-two-pass",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -14145,10 +15215,12 @@ fn build_http2_padded() -> Result<Vec<u8>, String> {
 const HTTP2_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "http2-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -14183,6 +15255,7 @@ const HTTP2_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "http2-links",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -14200,6 +15273,7 @@ const HTTP2_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-http2",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -14216,6 +15290,7 @@ const HTTP2_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-method",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -14235,6 +15310,7 @@ const HTTP2_CASE_SPECS: &[CaseSpec] = &[
 const HTTP2_DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "decode-as",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-d",
@@ -14253,6 +15329,7 @@ const HTTP2_DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "decode-as-summary",
+        suite: Suite::Fields,
         args: &["-n", "-d", "tcp.port==8080,http2", "-r", "{fixture}"],
     },
 ];
@@ -14260,10 +15337,12 @@ const HTTP2_DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
 const HTTP2_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "http2-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -14289,10 +15368,12 @@ const HTTP2_SPLIT_CASE_SPECS: &[CaseSpec] = &[
 const HTTP2_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "http2-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -14312,10 +15393,12 @@ const HTTP2_TRUNCATED_CASE_SPECS: &[CaseSpec] = &[
 const HTTP2_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "http2-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -14339,10 +15422,12 @@ const HTTP2_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
 const HTTP2_PADDED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "http2-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -21746,14 +22831,17 @@ const LLDP_FIELDS_ARGS: &[&str] = &[
 const LLDP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "lldp-fields",
+        suite: Suite::Fields,
         args: LLDP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -21774,6 +22862,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-lldp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -21788,6 +22877,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-lldp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -21802,6 +22892,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-lldp-mac",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -21816,6 +22907,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-lldp-name",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -21830,6 +22922,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-lldp-vlan",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -21844,10 +22937,12 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -21862,6 +22957,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -21876,6 +22972,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -21890,6 +22987,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -21903,6 +23001,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree-management",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -21917,6 +23016,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-management",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -21931,6 +23031,7 @@ const LLDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-management",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -21983,18 +23084,22 @@ const LLDP_8023_FIELDS_ARGS: &[&str] = &[
 const LLDP_8023_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "lldp-8023-fields",
+        suite: Suite::Fields,
         args: LLDP_8023_FIELDS_ARGS,
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -22009,6 +23114,7 @@ const LLDP_8023_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -22023,6 +23129,7 @@ const LLDP_8023_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -22039,14 +23146,17 @@ const LLDP_8023_CASE_SPECS: &[CaseSpec] = &[
 const LLDP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "lldp-fields",
+        suite: Suite::Fields,
         args: LLDP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-lldp-excess",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22061,6 +23171,7 @@ const LLDP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-lldp-incorrect",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22075,10 +23186,12 @@ const LLDP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree-expert",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -22093,6 +23206,7 @@ const LLDP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree-expert",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -22107,6 +23221,7 @@ const LLDP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree-expert",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -22121,6 +23236,7 @@ const LLDP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree-expert",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -22221,14 +23337,17 @@ const STP_FIELDS_ARGS: &[&str] = &[
 const STP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "stp-fields",
+        suite: Suite::Fields,
         args: STP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -22245,6 +23364,7 @@ const STP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-stp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -22259,6 +23379,7 @@ const STP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-stp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22273,6 +23394,7 @@ const STP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-stp-rstp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22287,6 +23409,7 @@ const STP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-stp-mstp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22301,6 +23424,7 @@ const STP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -22308,10 +23432,12 @@ const STP_CASE_SPECS: &[CaseSpec] = &[
 const STP_PVST_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "stp-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -22332,6 +23458,7 @@ const STP_PVST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-stp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22346,6 +23473,7 @@ const STP_PVST_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -22409,10 +23537,12 @@ const LACP_FIELDS_ARGS: &[&str] = &[
 const LACP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "lacp-fields",
+        suite: Suite::Fields,
         args: LACP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -22429,6 +23559,7 @@ const LACP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-lacp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -22443,6 +23574,7 @@ const LACP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-lacp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22457,6 +23589,7 @@ const LACP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-lacp-key",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22471,6 +23604,7 @@ const LACP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -22478,6 +23612,7 @@ const LACP_CASE_SPECS: &[CaseSpec] = &[
 const MARKER_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "marker-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -22504,6 +23639,7 @@ const MARKER_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-marker",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22518,6 +23654,7 @@ const MARKER_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-marker-tid",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22532,6 +23669,7 @@ const MARKER_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -22539,10 +23677,12 @@ const MARKER_CASE_SPECS: &[CaseSpec] = &[
 const SLOW_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "slow-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -22557,6 +23697,7 @@ const SLOW_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-slow",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -22571,6 +23712,7 @@ const SLOW_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -23666,18 +24808,22 @@ const SNMP_FIELDS_ARGS: &[&str] = &[
 const SYSLOG_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "syslog-fields",
+        suite: Suite::Fields,
         args: SYSLOG_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -23698,14 +24844,17 @@ const SYSLOG_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-syslog",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -23722,10 +24871,12 @@ const SYSLOG_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-syslog-facility",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -23740,6 +24891,7 @@ const SYSLOG_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-syslog-hostname",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -23757,18 +24909,22 @@ const SYSLOG_CASE_SPECS: &[CaseSpec] = &[
 const SYSLOG_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "syslog-fields",
+        suite: Suite::Fields,
         args: SYSLOG_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -23788,18 +24944,22 @@ const SYSLOG_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
 const SFLOW_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "sflow-fields",
+        suite: Suite::Fields,
         args: SFLOW_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -23820,14 +24980,17 @@ const SFLOW_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-sflow",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -23844,10 +25007,12 @@ const SFLOW_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-sflow-agent",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -23862,6 +25027,7 @@ const SFLOW_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-sflow-ifindex",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -23879,18 +25045,22 @@ const SFLOW_CASE_SPECS: &[CaseSpec] = &[
 const SFLOW_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "sflow-fields",
+        suite: Suite::Fields,
         args: SFLOW_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -24122,30 +25292,37 @@ const NETFLOW_PDML_ARGS: &[&str] = &[
 const NETFLOW_V9_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "cflow-fields",
+        suite: Suite::Fields,
         args: NETFLOW_V9_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-o-cflow",
+        suite: Suite::Detail,
         args: NETFLOW_DETAIL_ARGS,
     },
     CaseSpec {
         id: "json-cflow",
+        suite: Suite::Json,
         args: NETFLOW_JSON_ARGS,
     },
     CaseSpec {
         id: "pdml-cflow",
+        suite: Suite::Pdml,
         args: NETFLOW_PDML_ARGS,
     },
     CaseSpec {
         id: "filter-template-id",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -24163,14 +25340,17 @@ const NETFLOW_V9_CASE_SPECS: &[CaseSpec] = &[
 const NETFLOW_REFRESH_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-before-refresh",
+        suite: Suite::Summary,
         args: &["-n", "-Y", "frame.number <= 3", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "cflow-fields-before-refresh",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-Y",
@@ -24195,6 +25375,7 @@ const NETFLOW_REFRESH_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-o-cflow-before-refresh",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-Y",
@@ -24211,14 +25392,17 @@ const NETFLOW_REFRESH_CASE_SPECS: &[CaseSpec] = &[
 const NETFLOW_V9_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: &["-n", "-Y", "frame.number <= 3", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "cflow-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-Y",
@@ -24245,6 +25429,7 @@ const NETFLOW_V9_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-o-cflow",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-Y",
@@ -24261,10 +25446,12 @@ const NETFLOW_V9_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
 const NETFLOW_ADVERSARIAL_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "cflow-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-Y",
@@ -24290,30 +25477,37 @@ const NETFLOW_ADVERSARIAL_CASE_SPECS: &[CaseSpec] = &[
 const IPFIX_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "cflow-fields",
+        suite: Suite::Fields,
         args: IPFIX_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-o-cflow",
+        suite: Suite::Detail,
         args: NETFLOW_DETAIL_ARGS,
     },
     CaseSpec {
         id: "json-cflow",
+        suite: Suite::Json,
         args: NETFLOW_JSON_ARGS,
     },
     CaseSpec {
         id: "pdml-cflow",
+        suite: Suite::Pdml,
         args: NETFLOW_PDML_ARGS,
     },
     CaseSpec {
         id: "filter-template-id",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -24328,6 +25522,7 @@ const IPFIX_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-unexpected-sequence",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -24347,14 +25542,17 @@ const IPFIX_CASE_SPECS: &[CaseSpec] = &[
 const IPFIX_WITHDRAWAL_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-before-withdrawal-data",
+        suite: Suite::Summary,
         args: &["-n", "-Y", "frame.number <= 3", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "cflow-fields-before-withdrawal-data",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-Y",
@@ -24383,6 +25581,7 @@ const IPFIX_WITHDRAWAL_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-o-cflow-before-withdrawal-data",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-Y",
@@ -24399,18 +25598,22 @@ const IPFIX_WITHDRAWAL_CASE_SPECS: &[CaseSpec] = &[
 const IPFIX_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "detail-o-cflow",
+        suite: Suite::Detail,
         args: NETFLOW_DETAIL_ARGS,
     },
     CaseSpec {
         id: "cflow-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-Y",
@@ -24436,10 +25639,12 @@ const IPFIX_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
 const IPFIX_ADVERSARIAL_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "cflow-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-Y",
@@ -24489,18 +25694,22 @@ const SEQUENCE_FIELDS_ARGS: &[&str] = &[
 const NETFLOW_V9_SEQUENCE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: &["-n", "-Y", "frame.number != 9", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "cflow-fields",
+        suite: Suite::Fields,
         args: SEQUENCE_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-o-cflow",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-Y",
@@ -24514,6 +25723,7 @@ const NETFLOW_V9_SEQUENCE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-unexpected-sequence",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -24533,18 +25743,22 @@ const NETFLOW_V9_SEQUENCE_CASE_SPECS: &[CaseSpec] = &[
 const IPFIX_SEQUENCE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: &["-n", "-Y", "frame.number != 8", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "cflow-fields",
+        suite: Suite::Fields,
         args: SEQUENCE_FIELDS_ARGS,
     },
     CaseSpec {
         id: "detail-o-cflow",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-Y",
@@ -24558,6 +25772,7 @@ const IPFIX_SEQUENCE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-unexpected-sequence",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -24577,18 +25792,22 @@ const IPFIX_SEQUENCE_CASE_SPECS: &[CaseSpec] = &[
 const CFLOW_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "cflow-fields",
+        suite: Suite::Fields,
         args: CFLOW_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -24609,14 +25828,17 @@ const CFLOW_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-cflow",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -24633,10 +25855,12 @@ const CFLOW_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-cflow-src",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -24651,6 +25875,7 @@ const CFLOW_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-cflow-protocol",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -24668,14 +25893,17 @@ const CFLOW_CASE_SPECS: &[CaseSpec] = &[
 const CFLOW_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "cflow-fields",
+        suite: Suite::Fields,
         args: CFLOW_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -24695,10 +25923,12 @@ const CFLOW_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
 const SNMP_LINK_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -24717,6 +25947,7 @@ const SNMP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -24736,6 +25967,7 @@ const SNMP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-response-in",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -24753,6 +25985,7 @@ const SNMP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
 ];
@@ -24760,18 +25993,22 @@ const SNMP_LINK_CASE_SPECS: &[CaseSpec] = &[
 const SNMP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "snmp-fields",
+        suite: Suite::Fields,
         args: SNMP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -24792,14 +26029,17 @@ const SNMP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml",
+        suite: Suite::Psml,
         args: &["-n", "-T", "psml", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "tabs",
+        suite: Suite::TabsEk,
         args: &["-n", "-T", "tabs", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-e-snmp",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-T",
@@ -24816,10 +26056,12 @@ const SNMP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ps",
+        suite: Suite::Ps,
         args: &["-n", "-T", "ps", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "filter-snmp-community",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -24834,6 +26076,7 @@ const SNMP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-snmp-int",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -24851,18 +26094,22 @@ const SNMP_CASE_SPECS: &[CaseSpec] = &[
 const SNMP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "snmp-fields",
+        suite: Suite::Fields,
         args: SNMP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -24881,6 +26128,7 @@ const SNMP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
 
 const SNMP_BER_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "hexdump",
+    suite: Suite::Hexdump,
     args: &["-n", "-x", "-r", "{fixture}"],
 }];
 
@@ -27361,14 +28609,17 @@ const NTP_FIELDS_ARGS: &[&str] = &[
 const DHCP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dhcp-fields",
+        suite: Suite::Fields,
         args: DHCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -27385,6 +28636,7 @@ const DHCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dhcp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -27399,6 +28651,7 @@ const DHCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dhcp-request",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -27413,22 +28666,27 @@ const DHCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &["-n", "-T", "ek", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &["-n", "-O", "dhcp", "-V", "-r", "{fixture}"],
     },
 ];
@@ -27443,6 +28701,7 @@ const ATTESTED_ATT_FRAMES: &str = "frame.number != 1 && frame.number != 6 && fra
 const DHCP_OPTION_82_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "dhcp-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -27601,6 +28860,7 @@ const DHCP_OPTION_82_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -27617,6 +28877,7 @@ const DHCP_OPTION_82_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dhcp-request",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -27631,10 +28892,12 @@ const DHCP_OPTION_82_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -27649,6 +28912,7 @@ const DHCP_OPTION_82_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -27663,6 +28927,7 @@ const DHCP_OPTION_82_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -27677,6 +28942,7 @@ const DHCP_OPTION_82_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -27693,14 +28959,17 @@ const DHCP_OPTION_82_CASE_SPECS: &[CaseSpec] = &[
 const DHCP_OVERLOAD_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dhcp-fields",
+        suite: Suite::Fields,
         args: DHCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -27721,6 +28990,7 @@ const DHCP_OVERLOAD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dhcp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -27735,6 +29005,7 @@ const DHCP_OVERLOAD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dhcp-server",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -27749,6 +29020,7 @@ const DHCP_OVERLOAD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dhcp-overload",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -27763,22 +29035,27 @@ const DHCP_OVERLOAD_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &["-n", "-T", "ek", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &["-n", "-O", "dhcp", "-V", "-r", "{fixture}"],
     },
 ];
@@ -27786,14 +29063,17 @@ const DHCP_OVERLOAD_CASE_SPECS: &[CaseSpec] = &[
 const DHCP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dhcp-fields",
+        suite: Suite::Fields,
         args: DHCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-dhcp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -27808,26 +29088,32 @@ const DHCP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dhcp",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-e", "dhcp.id", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &["-n", "-T", "ek", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &["-n", "-O", "dhcp", "-V", "-r", "{fixture}"],
     },
 ];
@@ -27835,14 +29121,17 @@ const DHCP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
 const DHCP_CLIENT_ID_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dhcp-fields",
+        suite: Suite::Fields,
         args: DHCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -27859,6 +29148,7 @@ const DHCP_CLIENT_ID_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dhcp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -27871,22 +29161,27 @@ const DHCP_CLIENT_ID_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &["-n", "-T", "ek", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &["-n", "-O", "dhcp", "-V", "-r", "{fixture}"],
     },
 ];
@@ -27894,14 +29189,17 @@ const DHCP_CLIENT_ID_CASE_SPECS: &[CaseSpec] = &[
 const DHCP_HARDWARE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dhcp-fields",
+        suite: Suite::Fields,
         args: DHCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -27920,10 +29218,12 @@ const DHCP_HARDWARE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -27938,6 +29238,7 @@ const DHCP_HARDWARE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -27952,6 +29253,7 @@ const DHCP_HARDWARE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &[
             "-n",
             "-T",
@@ -27966,6 +29268,7 @@ const DHCP_HARDWARE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &[
             "-n",
             "-O",
@@ -27982,14 +29285,17 @@ const DHCP_HARDWARE_CASE_SPECS: &[CaseSpec] = &[
 const DHCP_LONG_OPTION_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dhcp-fields",
+        suite: Suite::Fields,
         args: DHCP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -28004,6 +29310,7 @@ const DHCP_LONG_OPTION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dhcp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -28016,6 +29323,7 @@ const DHCP_LONG_OPTION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dhcp-hostname",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -28030,18 +29338,22 @@ const DHCP_LONG_OPTION_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &["-n", "-T", "ek", "-J", "dhcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &["-n", "-O", "dhcp", "-V", "-r", "{fixture}"],
     },
 ];
@@ -28049,14 +29361,17 @@ const DHCP_LONG_OPTION_CASE_SPECS: &[CaseSpec] = &[
 const DHCPV6_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dhcpv6-fields",
+        suite: Suite::Fields,
         args: DHCPV6_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -28073,6 +29388,7 @@ const DHCPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dhcpv6",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -28089,6 +29405,7 @@ const DHCPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dhcpv6-address",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -28103,22 +29420,27 @@ const DHCPV6_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-J", "dhcpv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-J", "dhcpv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &["-n", "-T", "ek", "-J", "dhcpv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &["-n", "-O", "dhcpv6", "-V", "-r", "{fixture}"],
     },
 ];
@@ -28126,14 +29448,17 @@ const DHCPV6_CASE_SPECS: &[CaseSpec] = &[
 const DHCPV6_RELAY_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dhcpv6-fields",
+        suite: Suite::Fields,
         args: DHCPV6_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -28150,6 +29475,7 @@ const DHCPV6_RELAY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dhcpv6",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -28162,6 +29488,7 @@ const DHCPV6_RELAY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dhcpv6-relay",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -28176,22 +29503,27 @@ const DHCPV6_RELAY_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-J", "dhcpv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-J", "dhcpv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &["-n", "-T", "ek", "-J", "dhcpv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &["-n", "-O", "dhcpv6", "-V", "-r", "{fixture}"],
     },
 ];
@@ -28199,14 +29531,17 @@ const DHCPV6_RELAY_CASE_SPECS: &[CaseSpec] = &[
 const DHCPV6_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dhcpv6-fields",
+        suite: Suite::Fields,
         args: DHCPV6_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-dhcpv6",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -28221,6 +29556,7 @@ const DHCPV6_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dhcpv6",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -28233,22 +29569,27 @@ const DHCPV6_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-tree",
+        suite: Suite::Pdml,
         args: &["-n", "-T", "pdml", "-J", "dhcpv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "json-tree",
+        suite: Suite::Json,
         args: &["-n", "-T", "json", "-J", "dhcpv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ek-tree",
+        suite: Suite::EkTree,
         args: &["-n", "-T", "ek", "-J", "dhcpv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "detail-tree",
+        suite: Suite::Detail,
         args: &["-n", "-O", "dhcpv6", "-V", "-r", "{fixture}"],
     },
 ];
@@ -28256,14 +29597,17 @@ const DHCPV6_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
 const NTP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ntp-fields",
+        suite: Suite::Fields,
         args: NTP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "json-fields",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -28280,6 +29624,7 @@ const NTP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-ntp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -28300,6 +29645,7 @@ const NTP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-ntp-server",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -28314,6 +29660,7 @@ const NTP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -28321,14 +29668,17 @@ const NTP_CASE_SPECS: &[CaseSpec] = &[
 const NTP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "ntp-fields",
+        suite: Suite::Fields,
         args: NTP_FIELDS_ARGS,
     },
     CaseSpec {
         id: "filter-ntp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -28343,6 +29693,7 @@ const NTP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
 ];
@@ -30368,6 +31719,7 @@ fn build_color() -> Result<Vec<u8>, String> {
 const NAMES_MAC_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "eth-names-fields",
+        suite: Suite::Fields,
         args: &[
             "-T",
             "fields",
@@ -30395,6 +31747,7 @@ const NAMES_MAC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "eth-names-fields-n",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -30413,6 +31766,7 @@ const NAMES_MAC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-names-eth",
+        suite: Suite::Pdml,
         args: &[
             "-T",
             "pdml",
@@ -30432,6 +31786,7 @@ const NAMES_MAC_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-names-eth",
+        suite: Suite::Json,
         args: &[
             "-T",
             "json",
@@ -30456,14 +31811,17 @@ const NAMES_MAC_CASE_SPECS: &[CaseSpec] = &[
 const NAMES_ARP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary-names-arp",
+        suite: Suite::Summary,
         args: &["-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-names-arp-n",
+        suite: Suite::Summary,
         args: &["-n", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "psml-names-arp",
+        suite: Suite::Psml,
         args: &["-T", "psml", "-r", "{fixture}"],
     },
 ];
@@ -30471,14 +31829,17 @@ const NAMES_ARP_CASE_SPECS: &[CaseSpec] = &[
 const NAMES_SERVICES_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary-names-services",
+        suite: Suite::Summary,
         args: &["-N", "t", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-names-services-default",
+        suite: Suite::Summary,
         args: &["-r", "{fixture}"],
     },
     CaseSpec {
         id: "udp-names-ports-fields",
+        suite: Suite::Fields,
         args: &[
             "-N",
             "t",
@@ -30494,6 +31855,7 @@ const NAMES_SERVICES_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-forced-udp-dns",
+        suite: Suite::Summary,
         args: &["-d", "udp.port==80,dns", "-c", "1", "-r", "{fixture}"],
     },
 ];
@@ -30501,14 +31863,17 @@ const NAMES_SERVICES_CASE_SPECS: &[CaseSpec] = &[
 const NAMES_NRB_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary-names-nrb",
+        suite: Suite::Summary,
         args: &["-N", "n", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-names-nrb-default",
+        suite: Suite::Summary,
         args: &["-r", "{fixture}"],
     },
     CaseSpec {
         id: "ip-names-nrb-fields",
+        suite: Suite::Fields,
         args: &[
             "-N",
             "n",
@@ -30533,14 +31898,17 @@ const NAMES_NRB_CASE_SPECS: &[CaseSpec] = &[
 const NAMES_HOSTS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary-names-hosts",
+        suite: Suite::Summary,
         args: &["-H", "{hosts}", "-N", "n", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-names-hosts-no-n",
+        suite: Suite::Summary,
         args: &["-H", "{hosts}", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "ip-names-hosts-fields",
+        suite: Suite::Fields,
         args: &[
             "-H",
             "{hosts}",
@@ -30561,14 +31929,17 @@ const NAMES_HOSTS_CASE_SPECS: &[CaseSpec] = &[
 const NAMES_DNS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary-names-dns",
+        suite: Suite::Summary,
         args: &["-N", "nd", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-names-dns-default",
+        suite: Suite::Summary,
         args: &["-r", "{fixture}"],
     },
     CaseSpec {
         id: "ip-names-dns-fields",
+        suite: Suite::Fields,
         args: &[
             "-N",
             "nd",
@@ -30590,18 +31961,22 @@ const NAMES_DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-policy-disable-dns",
+        suite: Suite::Summary,
         args: &["--disable-protocol", "dns", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-policy-only-stack",
+        suite: Suite::Summary,
         args: &["--only-protocols", "eth,ip,udp,dns", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-policy-only-dns",
+        suite: Suite::Summary,
         args: &["--only-protocols", "dns", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-policy-disable-all-enable",
+        suite: Suite::Summary,
         args: &[
             "--disable-protocol",
             "ALL",
@@ -30613,16 +31988,19 @@ const NAMES_DNS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-forced-ethertype-data",
+        suite: Suite::Summary,
         args: &["-d", "ethertype==0x0800,data", "-c", "1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-cflow-port-precedence",
+        suite: Suite::Summary,
         args: &["-o", "cflow.netflow.ports:53", "-c", "1", "-r", "{fixture}"],
     },
 ];
 
 const NAMES_SNI_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "ip-names-sni-fields",
+    suite: Suite::Fields,
     args: &[
         "-N",
         "ns",
@@ -30640,6 +32018,7 @@ const NAMES_SNI_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
 const DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "decode-as-tcp-dns-fields",
+        suite: Suite::Fields,
         args: &[
             "-d",
             "tcp.port==40000,dns",
@@ -30657,6 +32036,7 @@ const DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "decode-as-range-fields",
+        suite: Suite::Fields,
         args: &[
             "-d",
             "udp.port==20005-20010,dns",
@@ -30672,6 +32052,7 @@ const DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "decode-as-length-fields",
+        suite: Suite::Fields,
         args: &[
             "-d",
             "udp.port==20005:3,dns",
@@ -30687,6 +32068,7 @@ const DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "decode-as-data-fields",
+        suite: Suite::Fields,
         args: &[
             "-d",
             "udp.port==53,data",
@@ -30702,6 +32084,7 @@ const DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "decode-as-last-wins-fields",
+        suite: Suite::Fields,
         args: &[
             "-d",
             "udp.port==53,data",
@@ -30719,6 +32102,7 @@ const DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "decode-as-reject-fields",
+        suite: Suite::Fields,
         args: &[
             "-d",
             "tcp.port==40000,dns",
@@ -30734,6 +32118,7 @@ const DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "decode-as-heuristic-off-fields",
+        suite: Suite::Fields,
         args: &[
             "--disable-heuristic",
             "dns_udp",
@@ -30749,6 +32134,7 @@ const DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "decode-as-heuristic-on-fields",
+        suite: Suite::Fields,
         args: &[
             "-T",
             "fields",
@@ -30762,10 +32148,12 @@ const DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-decode-as-forced-data",
+        suite: Suite::Summary,
         args: &["-d", "ip.proto==6,data", "-c", "2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "decode-as-overlap-fields",
+        suite: Suite::Fields,
         args: &[
             "-d",
             "udp.port==20005-20010,dns",
@@ -30786,6 +32174,7 @@ const DECODE_AS_CASE_SPECS: &[CaseSpec] = &[
 const PREFS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "cflow-prefs-fields",
+        suite: Suite::Fields,
         args: &[
             "-o",
             "cflow.netflow.ports:9999",
@@ -30803,6 +32192,7 @@ const PREFS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "cflow-default-fields",
+        suite: Suite::Fields,
         args: &[
             "-T",
             "fields",
@@ -30821,6 +32211,7 @@ const PREFS_CASE_SPECS: &[CaseSpec] = &[
 const COLOR_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "pdml-color",
+        suite: Suite::Pdml,
         args: &[
             "--color",
             "-T",
@@ -30833,6 +32224,7 @@ const COLOR_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml-color",
+        suite: Suite::Psml,
         args: &["--color", "-T", "psml", "-r", "{fixture}"],
     },
 ];
@@ -35181,14 +36573,17 @@ const T20_SUMMARY_ARGS: &[&str] = &[
 const DNS_TCP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dns-tcp-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -35219,6 +36614,7 @@ const DNS_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-dns-tcp",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -35237,6 +36633,7 @@ const DNS_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-dns-tcp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -35253,6 +36650,7 @@ const DNS_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dns-length",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -35267,6 +36665,7 @@ const DNS_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dns-retransmission",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -35281,6 +36680,7 @@ const DNS_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-flags-two-pass",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -35298,6 +36698,7 @@ const DNS_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-response-in-two-pass",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -35315,6 +36716,7 @@ const DNS_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-retrans-two-pass",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -35338,6 +36740,7 @@ const DNS_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-queries-two-pass",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -35363,6 +36766,7 @@ const DNS_TCP_CASE_SPECS: &[CaseSpec] = &[
 
 const HTTP_OBJECTS_FIN_EDGE_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "fin-fields",
+    suite: Suite::Fields,
     args: &[
         "-n",
         "-o",
@@ -35390,6 +36794,7 @@ const HTTP_OBJECTS_FIN_EDGE_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
 
 const HTTP_OBJECTS_LARGE_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "filter-large-fields",
+    suite: Suite::Filter,
     args: &[
         "-n",
         "-Y",
@@ -35413,6 +36818,7 @@ const HTTP_OBJECTS_LARGE_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
 
 const TLS12_GCM_LARGE_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "filter-large-tls-fields",
+    suite: Suite::Filter,
     args: &[
         "-n",
         "-o",
@@ -35437,10 +36843,12 @@ const TLS12_GCM_LARGE_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
 const HTTP_OBJECTS_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "split-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -35468,10 +36876,12 @@ const HTTP_OBJECTS_SPLIT_CASE_SPECS: &[CaseSpec] = &[
 const HTTP1_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "http-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -35506,6 +36916,7 @@ const HTTP1_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-http",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -35524,6 +36935,7 @@ const HTTP1_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-http",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -35540,6 +36952,7 @@ const HTTP1_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-http-request",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -35554,6 +36967,7 @@ const HTTP1_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-http-file-data",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -35568,6 +36982,7 @@ const HTTP1_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-http-time",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -35635,10 +37050,12 @@ macro_rules! tls_cases {
         &[
             CaseSpec {
                 id: "summary",
+                suite: Suite::Summary,
                 args: T20_SUMMARY_ARGS,
             },
             CaseSpec {
                 id: "tls-fields",
+                suite: Suite::Fields,
                 args: &[
                     "-n",
                     "-o",
@@ -35673,6 +37090,7 @@ macro_rules! tls_fields_case {
     ($keys:literal) => {
         CaseSpec {
             id: "tls-fields",
+            suite: Suite::Fields,
             args: &[
                 "-n",
                 "-o",
@@ -35735,6 +37153,7 @@ const TLS13_HRR_SPOOF_CASE_SPECS: &[CaseSpec] = &[tls_fields_case!("tls13-aes128
 
 const TLS13_CLOSE_NOTIFY_SPOOF_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "http-fields",
+    suite: Suite::Fields,
     args: &[
         "-n",
         "-o",
@@ -35757,6 +37176,7 @@ const TLS13_CLOSE_NOTIFY_SPOOF_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
 const TLS13_CLOSE_DELIMITED_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "tls-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -35779,6 +37199,7 @@ const TLS13_CLOSE_DELIMITED_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "http-body",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-o",
@@ -35798,14 +37219,17 @@ const TLS13_CLOSE_DELIMITED_CASE_SPECS: &[CaseSpec] = &[
 const TLS_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "tls-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -35840,6 +37264,7 @@ const TLS_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-tls",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -35858,6 +37283,7 @@ const TLS_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-tls",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -35874,6 +37300,7 @@ const TLS_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-tls-handshake",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -35888,6 +37315,7 @@ const TLS_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-tls-alert",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -35902,6 +37330,7 @@ const TLS_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-tls-ja4",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -35916,10 +37345,12 @@ const TLS_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "psml-two-pass",
+        suite: Suite::Psml,
         args: &["-n", "-2", "-T", "psml", "-r", "{fixture}"],
     },
 ];
@@ -35927,14 +37358,17 @@ const TLS_HANDSHAKE_CASE_SPECS: &[CaseSpec] = &[
 const BGP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "bgp-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -35973,6 +37407,7 @@ const BGP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-bgp",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -35991,6 +37426,7 @@ const BGP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-bgp",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -36007,6 +37443,7 @@ const BGP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-bgp-type",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -36021,6 +37458,7 @@ const BGP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-bgp-community",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -36038,14 +37476,17 @@ const BGP_CASE_SPECS: &[CaseSpec] = &[
 const STREAM_SPLITS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "split-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -36076,6 +37517,7 @@ const STREAM_SPLITS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json-split",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -36098,6 +37540,7 @@ const STREAM_SPLITS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-e-split",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -36120,6 +37563,7 @@ const STREAM_SPLITS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-tcp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -36134,6 +37578,7 @@ const STREAM_SPLITS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -36148,6 +37593,7 @@ const STREAM_SPLITS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -36163,6 +37609,7 @@ const STREAM_SPLITS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass-r",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -36180,6 +37627,7 @@ const STREAM_SPLITS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
 ];
@@ -36187,14 +37635,17 @@ const STREAM_SPLITS_CASE_SPECS: &[CaseSpec] = &[
 const DNS_TCP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "dns-split-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -36227,6 +37678,7 @@ const DNS_TCP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -36247,6 +37699,7 @@ const DNS_TCP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -36267,6 +37720,7 @@ const DNS_TCP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-dns-length",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -36283,6 +37737,7 @@ const DNS_TCP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -36301,6 +37756,7 @@ const DNS_TCP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -36322,6 +37778,7 @@ const DNS_TCP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass-r",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -36339,6 +37796,7 @@ const DNS_TCP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass-c2",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -36358,6 +37816,7 @@ const DNS_TCP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
 ];
@@ -36365,14 +37824,17 @@ const DNS_TCP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
 const HTTP1_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "http-split-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -36407,6 +37869,7 @@ const HTTP1_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -36429,6 +37892,7 @@ const HTTP1_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -36447,6 +37911,7 @@ const HTTP1_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-http",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -36465,6 +37930,7 @@ const HTTP1_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -36485,6 +37951,7 @@ const HTTP1_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
 ];
@@ -36492,10 +37959,12 @@ const HTTP1_SPLIT_CASE_SPECS: &[CaseSpec] = &[
 const HTTP_LINK_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: SUMMARY_ARGS,
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -36516,6 +37985,7 @@ const HTTP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -36537,6 +38007,7 @@ const HTTP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass-r",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -36556,6 +38027,7 @@ const HTTP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass-r-requests",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -36573,6 +38045,7 @@ const HTTP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass-json",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -36592,6 +38065,7 @@ const HTTP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-link-fields-two-pass",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-2",
@@ -36611,6 +38085,7 @@ const HTTP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-link-fields-two-pass",
+        suite: Suite::TabsEk,
         args: &[
             "-n",
             "-2",
@@ -36630,6 +38105,7 @@ const HTTP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-link-response-in",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -36647,10 +38123,12 @@ const HTTP_LINK_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary-sparse-r",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-R", "http.response", "-r", "{fixture}"],
     },
 ];
@@ -36658,14 +38136,17 @@ const HTTP_LINK_CASE_SPECS: &[CaseSpec] = &[
 const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "tls-split-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -36696,6 +38177,7 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -36716,6 +38198,7 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -36734,6 +38217,7 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-tls",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -36748,6 +38232,7 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -36766,6 +38251,7 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "link-fields-two-pass",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-2",
@@ -36785,6 +38271,7 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml-link-fields-two-pass",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-2",
@@ -36800,6 +38287,7 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-handshake-reassembled",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-2",
@@ -36817,10 +38305,12 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "pdml-link-placement",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-2",
@@ -36836,6 +38326,7 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "psml-two-pass",
+        suite: Suite::Psml,
         args: &["-n", "-2", "-T", "psml", "-r", "{fixture}"],
     },
 ];
@@ -36843,14 +38334,17 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
 const BGP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "hexdump",
+        suite: Suite::Hexdump,
         args: &["-n", "-x", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "bgp-split-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -36879,6 +38373,7 @@ const BGP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "json",
+        suite: Suite::Json,
         args: &[
             "-n",
             "-T",
@@ -36899,6 +38394,7 @@ const BGP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "pdml",
+        suite: Suite::Pdml,
         args: &[
             "-n",
             "-T",
@@ -36917,6 +38413,7 @@ const BGP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-bgp",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -36933,12 +38430,14 @@ const BGP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
 ];
 
 const BGP_MALFORMED_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "filter-bgp",
+    suite: Suite::Filter,
     args: &[
         "-n",
         "-Y",
@@ -37419,10 +38918,12 @@ fn build_bgp_overlong() -> Result<Vec<u8>, String> {
 const TLS_EDGE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "tls-edge-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -37457,6 +38958,7 @@ const TLS_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-tls-handshake",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -37471,6 +38973,7 @@ const TLS_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-tls-empty",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -37485,6 +38988,7 @@ const TLS_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "summary-two-pass",
+        suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
     },
 ];
@@ -37492,10 +38996,12 @@ const TLS_EDGE_CASE_SPECS: &[CaseSpec] = &[
 const HTTP1_EDGE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "http-edge-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -37526,6 +39032,7 @@ const HTTP1_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-http-connect",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -37540,6 +39047,7 @@ const HTTP1_EDGE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "filter-http-trailer",
+        suite: Suite::Filter,
         args: &[
             "-n",
             "-Y",
@@ -37557,10 +39065,12 @@ const HTTP1_EDGE_CASE_SPECS: &[CaseSpec] = &[
 const BGP_OVERLONG_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
+        suite: Suite::Summary,
         args: T20_SUMMARY_ARGS,
     },
     CaseSpec {
         id: "bgp-overlong-fields",
+        suite: Suite::Fields,
         args: &[
             "-n",
             "-T",
@@ -37638,14 +39148,17 @@ fn tls20_client_hello() -> Vec<u8> {
 const STATS_PHS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-phs",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,phs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-phs-filter",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,phs,ip", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-phs-fields",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -37666,22 +39179,27 @@ const STATS_PHS_CASE_SPECS: &[CaseSpec] = &[
 const STATS_IO_STAT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-io-stat-zero",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,stat,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-io-stat-one",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,stat,1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-io-stat-half",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,stat,0.5", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-io-stat-filter",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,stat,1,ip", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-io-stat-expressions",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -37693,6 +39211,7 @@ const STATS_IO_STAT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "stats-io-stat-relative",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -37704,6 +39223,7 @@ const STATS_IO_STAT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "stats-io-stat-load",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -37718,50 +39238,62 @@ const STATS_IO_STAT_CASE_SPECS: &[CaseSpec] = &[
 const STATS_CONV_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-tcp",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,tcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-conv-udp",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-conv-eth",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,eth", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-conv-ip",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,ip", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-conv-ipv6",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,ipv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-conv-filter",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,tcp,ip", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-tcp",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,tcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-udp",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-eth",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,eth", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-ip",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,ip", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-ipv6",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,ipv6", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-conv-fields",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -37782,18 +39314,22 @@ const STATS_CONV_CASE_SPECS: &[CaseSpec] = &[
 const STATS_EXPERT_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-expert",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "expert", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-expert-note",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "expert,note", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-expert-error",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "expert,error", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-expert-filter",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "expert,ip", "-r", "{fixture}"],
     },
 ];
@@ -37801,34 +39337,42 @@ const STATS_EXPERT_CASE_SPECS: &[CaseSpec] = &[
 const STATS_EMPTY_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-empty-phs",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,phs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-empty-io-stat",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,stat,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-empty-conv",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,tcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-empty-endpoints",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,ip", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-empty-expert",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "expert", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-empty-dns-tree",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "dns,tree", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-empty-http-tree",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "http,tree", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-empty-follow",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,tcp,ascii,0", "-r", "{fixture}"],
     },
 ];
@@ -37836,34 +39380,42 @@ const STATS_EMPTY_CASE_SPECS: &[CaseSpec] = &[
 const STATS_ONE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-one-phs",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,phs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-one-io-stat",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,stat,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-one-conv",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,eth", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-one-endpoints",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,eth", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-one-expert",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "expert", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-one-dns-tree",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "dns,tree", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-one-http-tree",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "http,tree", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-one-follow",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,tcp,ascii,0", "-r", "{fixture}"],
     },
 ];
@@ -37871,18 +39423,22 @@ const STATS_ONE_CASE_SPECS: &[CaseSpec] = &[
 const FOLLOW_TCP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "follow-tcp-ascii",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,tcp,ascii,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-tcp-hex",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,tcp,hex,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-tcp-raw",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,tcp,raw,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-tcp-range",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -37894,10 +39450,12 @@ const FOLLOW_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "follow-tcp-gap",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,tcp,ascii,1", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-tcp-address",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -37909,10 +39467,12 @@ const FOLLOW_TCP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "follow-tcp-absent",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,tcp,ascii,9", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-tcp-fields",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-T",
@@ -37932,18 +39492,22 @@ const FOLLOW_TCP_CASE_SPECS: &[CaseSpec] = &[
 const FOLLOW_UDP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "follow-udp-ascii",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,udp,ascii,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-udp-hex",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,udp,hex,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-udp-raw",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,udp,raw,2", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-udp-range",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -37955,6 +39519,7 @@ const FOLLOW_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "follow-udp-address",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -37969,6 +39534,7 @@ const FOLLOW_UDP_CASE_SPECS: &[CaseSpec] = &[
 const FOLLOW_TLS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "tls-streams",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-T",
@@ -37985,10 +39551,12 @@ const FOLLOW_TLS_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "follow-tls-ascii",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,tls,ascii,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-tls-raw",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,tls,raw,1", "-r", "{fixture}"],
     },
 ];
@@ -37996,18 +39564,22 @@ const FOLLOW_TLS_CASE_SPECS: &[CaseSpec] = &[
 const FOLLOW_HTTP_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "follow-http-ascii",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,http,ascii,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-http-hex",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,http,hex,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-http-raw",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "follow,http,raw,0", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "follow-http-no-desegment",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -38021,6 +39593,7 @@ const FOLLOW_HTTP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "follow-http-range",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -38035,10 +39608,12 @@ const FOLLOW_HTTP_CASE_SPECS: &[CaseSpec] = &[
 const DNS_TREE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "dns-tree",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "dns,tree", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "dns-tree-filter",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -38050,6 +39625,7 @@ const DNS_TREE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "dns-tree-fields",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-T",
@@ -38066,6 +39642,7 @@ const DNS_TREE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "dns-tree-multi",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -38082,10 +39659,12 @@ const DNS_TREE_CASE_SPECS: &[CaseSpec] = &[
 const HTTP_TREE_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "http-tree",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "http,tree", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "http-tree-filter",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -38097,6 +39676,7 @@ const HTTP_TREE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "http-tree-fields",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-T",
@@ -38113,6 +39693,7 @@ const HTTP_TREE_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "http-tree-no-desegment",
+        suite: Suite::Stats,
         args: &[
             "-n",
             "-q",
@@ -38126,36 +39707,15 @@ const HTTP_TREE_CASE_SPECS: &[CaseSpec] = &[
     },
 ];
 
-fn extra_case_specs(name: &str) -> &'static [CaseSpec] {
-    match name {
-        "tcp-streams" => STATS_TCP_STREAM_CASES,
-        "tcp-boundary" => STATS_TCP_BOUNDARY_CASES,
-        "udp-prefixes" => STATS_UDP_PREFIXES_CASES,
-        "udp-edge" => STATS_UDP_EDGE_CASES,
-        "ipv4-truncated" => STATS_IPV4_TRUNCATED_CASES,
-        "ethernet-malformed" => STATS_ETHERNET_MALFORMED_CASES,
-        "icmp-error-tcp" => STATS_ICMP_ERROR_TCP_CASES,
-        "icmp-error-udp" => STATS_ICMP_ERROR_UDP_CASES,
-        "icmp-quoted-ipv6" => STATS_ICMP_QUOTED_IPV6_CASES,
-        "icmp-quote-ipv6-ext" => STATS_ICMP_QUOTE_IPV6_EXT_CASES,
-        "gre-tunnel" => STATS_TUNNEL_CASES,
-        "vxlan-tunnel" => STATS_TUNNEL_CASES,
-        "erspan-tunnel" => STATS_TUNNEL_CASES,
-        "geneve-tunnel" => STATS_TUNNEL_CASES,
-        "ip-tunnels" => STATS_TUNNEL_CASES,
-        "ntp-client-server" => STATS_NTP_CASES,
-        "stats-truncated-read" => STATS_TRUNCATED_READ_CASES,
-        _ => &[],
-    }
-}
-
 const STATS_TCP_STREAM_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-tcp-streams",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,tcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-tcp-streams",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,tcp", "-r", "{fixture}"],
     },
 ];
@@ -38163,10 +39723,12 @@ const STATS_TCP_STREAM_CASES: &[CaseSpec] = &[
 const STATS_TCP_BOUNDARY_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-tcp-boundary",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,tcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-tcp-boundary",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,tcp", "-r", "{fixture}"],
     },
 ];
@@ -38174,10 +39736,12 @@ const STATS_TCP_BOUNDARY_CASES: &[CaseSpec] = &[
 const STATS_UDP_PREFIXES_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-udp-prefixes",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-udp-prefixes",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,udp", "-r", "{fixture}"],
     },
 ];
@@ -38185,10 +39749,12 @@ const STATS_UDP_PREFIXES_CASES: &[CaseSpec] = &[
 const STATS_UDP_EDGE_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-udp-edge",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-udp-edge",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,udp", "-r", "{fixture}"],
     },
 ];
@@ -38196,10 +39762,12 @@ const STATS_UDP_EDGE_CASES: &[CaseSpec] = &[
 const STATS_IPV4_TRUNCATED_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-ipv4-truncated",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,ip", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-ipv4-truncated",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,ip", "-r", "{fixture}"],
     },
 ];
@@ -38207,10 +39775,12 @@ const STATS_IPV4_TRUNCATED_CASES: &[CaseSpec] = &[
 const STATS_ETHERNET_MALFORMED_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-ethernet-malformed",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,eth", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-ethernet-malformed",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,eth", "-r", "{fixture}"],
     },
 ];
@@ -38218,10 +39788,12 @@ const STATS_ETHERNET_MALFORMED_CASES: &[CaseSpec] = &[
 const STATS_ICMP_ERROR_TCP_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-icmp-error-tcp",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,tcp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-phs-icmp-error-tcp",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,phs", "-r", "{fixture}"],
     },
 ];
@@ -38229,10 +39801,12 @@ const STATS_ICMP_ERROR_TCP_CASES: &[CaseSpec] = &[
 const STATS_ICMP_ERROR_UDP_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-icmp-error-udp",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-phs-icmp-error-udp",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,phs", "-r", "{fixture}"],
     },
 ];
@@ -38240,14 +39814,17 @@ const STATS_ICMP_ERROR_UDP_CASES: &[CaseSpec] = &[
 const STATS_ICMP_QUOTED_IPV6_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-icmp-quoted-ipv6",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-phs-icmp-quoted-ipv6",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,phs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-expert-icmp-quoted-ipv6",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "expert", "-r", "{fixture}"],
     },
 ];
@@ -38255,14 +39832,17 @@ const STATS_ICMP_QUOTED_IPV6_CASES: &[CaseSpec] = &[
 const STATS_ICMP_QUOTE_IPV6_EXT_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-icmp-quote-ipv6-ext",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,udp", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-phs-icmp-quote-ipv6-ext",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "io,phs", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-expert-icmp-quote-ipv6-ext",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "expert", "-r", "{fixture}"],
     },
 ];
@@ -38270,16 +39850,19 @@ const STATS_ICMP_QUOTE_IPV6_EXT_CASES: &[CaseSpec] = &[
 const STATS_TUNNEL_CASES: &[CaseSpec] = &[
     CaseSpec {
         id: "stats-conv-ip-tunnel",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "conv,ip", "-r", "{fixture}"],
     },
     CaseSpec {
         id: "stats-endpoints-ip-tunnel",
+        suite: Suite::Stats,
         args: &["-n", "-q", "-z", "endpoints,ip", "-r", "{fixture}"],
     },
 ];
 
 const STATS_NTP_CASES: &[CaseSpec] = &[CaseSpec {
     id: "stats-io-stat-max-negative",
+    suite: Suite::Stats,
     args: &[
         "-n",
         "-q",
@@ -38292,6 +39875,7 @@ const STATS_NTP_CASES: &[CaseSpec] = &[CaseSpec {
 
 const STATS_TRUNCATED_READ_CASES: &[CaseSpec] = &[CaseSpec {
     id: "stats-truncated-read-phs",
+    suite: Suite::Stats,
     args: &["-n", "-q", "-z", "io,phs", "-r", "{fixture}"],
 }];
 

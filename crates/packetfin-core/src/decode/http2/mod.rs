@@ -22,7 +22,8 @@ pub(crate) use links::apply_replay_links;
 use crate::decode::DecodeContext;
 use crate::fields::{self, FieldDef};
 use crate::state::{
-    BlockFragment, BlockOrigin, BlockStart, BodyFragmentView, DataOutcome, Http2Data, Http2Key,
+    BlockFragment, BlockOrigin, BlockStart, BodyFailure, BodyFragmentView, DataOutcome, Http2Data,
+    Http2Key,
 };
 use crate::tree::{
     Bytes, ExpertInfo, Field, Group, Node, Range, RawField, RawSource, Severity, Value,
@@ -548,14 +549,6 @@ fn add_frame(
                 &mut *stream,
                 "HTTP/2 frame exceeds SETTINGS_MAX_FRAME_SIZE; FRAME_SIZE_ERROR",
             );
-            if matches!(frame.kind, HEADERS | PUSH_PROMISE | CONTINUATION)
-                && let Some(key) = key
-            {
-                // The skipped payload may have carried HPACK table mutations,
-                // so later dynamic references cannot be resolved (RFC 7541
-                // section 2.2).
-                context.state.http2_mark_table_lost(key);
-            }
             blocked = true;
         }
         if !blocked && let Some(violation) = frame_violation(frame) {
@@ -573,8 +566,9 @@ fn add_frame(
                 }
             }
         }
-        if !blocked
-            && !complete
+        // A blocked frame's payload is skipped like a truncated one's; a
+        // frame with no octets skips nothing.
+        if ((blocked && frame.length > 0) || !complete)
             && let Some(key) = key
         {
             forget_payload_state(context, key, frame);
@@ -1185,12 +1179,7 @@ fn decode_data(
                 file: context.frame.file_number,
             },
         );
-        windows = Some((
-            outcome.connection_before,
-            outcome.connection_after,
-            outcome.stream_before,
-            outcome.stream_after,
-        ));
+        windows = outcome.windows;
         if outcome.evicted {
             stream.add_expert(ExpertInfo {
                 severity: Severity::Warning,
@@ -1198,16 +1187,20 @@ fn decode_data(
                 message: "HTTP/2 stream table full; oldest stream state dropped".to_string(),
             });
         }
-        if outcome.dropped {
+        if let Some(failure) = outcome.failure {
             dropped = true;
             add_marker(stream, &fields::HTTP2_REASSEMBLY_ERROR, "Reassembly failed");
             stream.add_expert(ExpertInfo {
                 severity: Severity::Warning,
                 group: Group::Reassemble,
-                message: "HTTP/2 body exceeds the 1 MiB reassembly limit".to_string(),
+                message: match failure {
+                    BodyFailure::TooLarge => "HTTP/2 body exceeds the 1 MiB reassembly limit",
+                    BodyFailure::Lost => "HTTP/2 body is missing earlier DATA octets",
+                }
+                .to_string(),
             });
         }
-        if end_stream && !outcome.dropped {
+        if end_stream && outcome.failure.is_none() {
             report_body_truncation(stream, &outcome);
         }
         if let Some(body) = outcome.data {
@@ -1239,11 +1232,11 @@ fn decode_data(
             Value::bytes(padding.to_vec()),
         );
     }
-    if let Some((connection_before, connection_after, stream_before, stream_after)) = windows {
-        add_connection_window(stream, connection_before, connection_after);
-        add_stream_window(stream, stream_before, stream_after);
-        add_stream_uri(context, stream, frame.stream_id, key, false);
+    if let Some(windows) = windows {
+        add_connection_window(stream, windows.connection_before, windows.connection_after);
+        add_stream_window(stream, windows.stream_before, windows.stream_after);
     }
+    add_stream_uri(context, stream, frame.stream_id, key, false);
     if !end_stream && !dropped {
         suffix.text = " (partial entity body)".to_string();
     }
@@ -1752,13 +1745,14 @@ fn decode_window_update(
             message: "HTTP/2 WINDOW_UPDATE increment is 0; PROTOCOL_ERROR".to_string(),
         });
     }
-    if let Some(key) = key {
-        let (before, after) = context.state.http2_window_update(
+    if let Some(key) = key
+        && let Some((before, after)) = context.state.http2_window_update(
             key,
             frame.stream_id,
             increment,
             context.frame.file_number,
-        );
+        )
+    {
         if frame.stream_id == 0 {
             add_connection_window(stream, before, after);
         } else {
@@ -1965,11 +1959,12 @@ fn padding_error(
 /// direction's dynamic table unknown (RFC 7541 section 2.2), and DATA octets
 /// that are never appended leave a hole in that stream's body (RFC 9113
 /// section 6.1), so later blocks report the lost table and the stream's later
-/// fragments are not presented as a whole body. Other streams keep theirs.
+/// fragments are not presented as a whole body. Other streams keep theirs;
+/// DATA on stream 0 belongs to no stream.
 fn forget_payload_state(context: &mut DecodeContext<'_>, key: Http2Key, frame: &Frame<'_>) {
     match frame.kind {
         HEADERS | PUSH_PROMISE | CONTINUATION => context.state.http2_mark_table_lost(key),
-        DATA => context
+        DATA if frame.stream_id != 0 => context
             .state
             .http2_abandon_stream_body(key, frame.stream_id),
         _ => {}
@@ -2927,6 +2922,68 @@ mod tests {
                 .flat_map(|field| field.experts.iter())
                 .any(|expert| expert.message.contains("FRAME_SIZE_ERROR")),
             "one expert names FRAME_SIZE_ERROR"
+        );
+    }
+
+    /// The expert messages a packet's tree carries.
+    fn expert_messages(packet: &crate::Packet) -> Vec<String> {
+        packet
+            .tree
+            .fields()
+            .flat_map(|field| field.experts.iter())
+            .map(|expert| expert.message.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_skipped_data_frame_fails_its_body() {
+        let mut session = crate::state::DecodeSession::new(crate::decode::DecodeOptions::default());
+        let mut sequences = (1_u32, 1_u32);
+        let mut first = PREFACE.to_vec();
+        first.extend_from_slice(&frame_pdu(SETTINGS, 0, 0, &[]));
+        first.extend_from_slice(&frame_pdu(DATA, 0, 1, b"head"));
+        let _ = decode_segment(&mut session, 1, true, &first, &mut sequences);
+        // A DATA frame above the 16384 default is skipped, so its octets
+        // never reach stream 1's body (RFC 9113 section 4.2).
+        let oversized = frame_pdu(DATA, 0, 1, &[0x41_u8; 20_000]);
+        let skipped = decode_segment(&mut session, 2, true, &oversized, &mut sequences);
+        assert!(skipped.malformed);
+        let tail = frame_pdu(DATA, FLAG_END_STREAM, 1, b"tail");
+        let last = decode_segment(&mut session, 3, true, &tail, &mut sequences);
+        assert!(
+            expert_messages(&last)
+                .iter()
+                .any(|message| message == "HTTP/2 body is missing earlier DATA octets"),
+            "the body is reported failed: {:?}",
+            expert_messages(&last)
+        );
+        assert!(
+            last.tree.field_values("http2.body.fragments").is_empty(),
+            "no body is assembled from the suffix"
+        );
+    }
+
+    #[test]
+    fn a_blocked_frame_without_octets_fails_nothing() {
+        let mut session = crate::state::DecodeSession::new(crate::decode::DecodeOptions::default());
+        let mut sequences = (1_u32, 1_u32);
+        let mut first = PREFACE.to_vec();
+        first.extend_from_slice(&frame_pdu(SETTINGS, 0, 0, &[]));
+        first.extend_from_slice(&frame_pdu(DATA, 0, 1, b"head"));
+        let _ = decode_segment(&mut session, 1, true, &first, &mut sequences);
+        // PADDED with no room for its Pad Length is a FRAME_SIZE_ERROR, but
+        // the frame carries no octets the body could miss.
+        let empty = frame_pdu(DATA, FLAG_PADDED, 1, &[]);
+        let blocked = decode_segment(&mut session, 2, true, &empty, &mut sequences);
+        assert!(blocked.malformed);
+        let tail = frame_pdu(DATA, FLAG_END_STREAM, 1, b"tail");
+        let last = decode_segment(&mut session, 3, true, &tail, &mut sequences);
+        assert!(
+            !expert_messages(&last)
+                .iter()
+                .any(|message| message.contains("HTTP/2 body")),
+            "the body is whole: {:?}",
+            expert_messages(&last)
         );
     }
 

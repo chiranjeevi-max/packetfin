@@ -185,9 +185,10 @@ pub(crate) struct TcpConversation {
     /// earlier connection on the tuple continues in it; false when the
     /// capture joined the connection after its start.
     opened: bool,
-    /// The HTTP/2 lost-direction record's overflow count at that handshake.
-    /// Kept in narrow fields so the conversation's size does not grow.
-    opened_overflows: u32,
+    /// How many handshakes the session completed before this one, which
+    /// orders it against overflows of the HTTP/2 lost-direction record.
+    /// Kept beside `opened` so the conversation's size does not grow.
+    handshake: u32,
 }
 
 /// Whether a SYN continues the existing conversation or starts a new one.
@@ -208,7 +209,7 @@ impl TcpConversation {
             saw_rst_or_fin: false,
             syn_direction: None,
             opened: false,
-            opened_overflows: 0,
+            handshake: 0,
         }
     }
 
@@ -257,8 +258,9 @@ impl TcpConversation {
     /// SYN-ACK from the peer acknowledging its sequence number (RFC 9293
     /// section 3.5). A late or duplicate SYN on a connection that goes on
     /// draws an ACK instead (section 3.10.7.4), so the connection stays
-    /// unconfirmed. On success the conversation records `overflows`.
-    fn complete_handshake(&mut self, segment: TcpSegment, quoted: bool, overflows: u32) -> bool {
+    /// unconfirmed. On success the conversation records `handshake`, its
+    /// number.
+    fn complete_handshake(&mut self, segment: TcpSegment, quoted: bool, handshake: u32) -> bool {
         let Some(syn_direction) = self.syn_direction else {
             return false;
         };
@@ -275,7 +277,7 @@ impl TcpConversation {
         if answers {
             self.syn_direction = None;
             self.opened = true;
-            self.opened_overflows = overflows;
+            self.handshake = handshake;
         }
         answers
     }
@@ -418,7 +420,7 @@ impl SessionState {
                     let opened = conversation.complete_handshake(
                         segment,
                         quoted,
-                        self.http2_lost.overflows(),
+                        self.http2_lost.handshakes(),
                     );
                     conversation.packets = conversation.packets.saturating_add(1);
                     let stream = conversation.stream;
@@ -541,7 +543,7 @@ impl SessionState {
         {
             if conversation.observe(segment, quoted) == Disposition::Keep {
                 let opened =
-                    conversation.complete_handshake(segment, quoted, self.http2_lost.overflows());
+                    conversation.complete_handshake(segment, quoted, self.http2_lost.handshakes());
                 conversation.packets = conversation.packets.saturating_add(1);
                 let assignment = StreamAssignment {
                     index: conversation.stream,
@@ -584,12 +586,12 @@ impl SessionState {
         }
     }
 
-    /// The lost-direction record's overflow count when the connection
-    /// completed its handshake, while its conversation is stored.
+    /// The number of the handshake that opened the connection, while its
+    /// conversation is stored.
     pub(super) fn tcp_opened(&self, key: ConversationKey) -> Option<u32> {
         match self.conversations.peek(&ConversationStateKey::Tcp(key)) {
             Some(ConversationState::Tcp(conversation)) => {
-                conversation.opened.then_some(conversation.opened_overflows)
+                conversation.opened.then_some(conversation.handshake)
             }
             _ => None,
         }

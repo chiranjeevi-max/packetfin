@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use packetfin_testkit::fixtures::{self, Fixture, GoldenCase};
 use packetfin_testkit::golden::Suite;
 use packetfin_testkit::{export, golden};
+use proc_macro2::{Spacing, TokenStream, TokenTree};
+use quote::ToTokens;
 
 #[test]
 fn fixture_registry_has_unique_names() {
@@ -70,17 +72,20 @@ fn every_case_has_stored_golden_files() -> Result<(), String> {
 /// uncompared.
 #[test]
 fn every_declared_suite_is_named_by_a_test() -> Result<(), String> {
-    let mut bodies = Vec::new();
+    let mut named = BTreeSet::new();
     for path in read_dir(&golden::repo_root().join("crates/packetfin/tests"))? {
         if path.extension().is_some_and(|extension| extension == "rs") {
             let source = fs::read_to_string(&path)
                 .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-            bodies.extend(enabled_test_bodies(&source));
+            named.extend(
+                suites_named_by_enabled_tests(&source)
+                    .map_err(|error| format!("cannot parse {}: {error}", path.display()))?,
+            );
         }
     }
     let unnamed: BTreeSet<_> = golden::cases_of(Some)
         .map(|(_, _, suite)| suite.name())
-        .filter(|name| !bodies.iter().any(|body| names_variant(body, name)))
+        .filter(|name| !named.contains(*name))
         .collect();
     if unnamed.is_empty() {
         Ok(())
@@ -91,158 +96,47 @@ fn every_declared_suite_is_named_by_a_test() -> Result<(), String> {
     }
 }
 
-/// The code of the `#[test]` functions in `source` that run on every
-/// platform: not `#[ignore]`d and not behind a `cfg` or `cfg_attr` gate.
-///
-/// Test files declare their tests at the top level, so a function runs
-/// from its unindented `fn` line to its unindented closing brace.
-fn enabled_test_bodies(source: &str) -> Vec<String> {
-    let code = code_only(source);
-    let mut bodies = Vec::new();
-    let mut attributes: Vec<&str> = Vec::new();
-    let mut lines = code.lines();
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+/// The `Suite` variants named in the code of the `#[test]` functions in
+/// `source` that run on every platform: not `#[ignore]`d and not behind a
+/// `cfg` or `cfg_attr` gate. Comments and literals are not code.
+fn suites_named_by_enabled_tests(source: &str) -> syn::Result<BTreeSet<String>> {
+    let mut named = BTreeSet::new();
+    for item in syn::parse_file(source)?.items {
+        let syn::Item::Fn(function) = item else {
             continue;
-        }
-        if trimmed.starts_with("#[") {
-            attributes.push(trimmed);
-            continue;
-        }
-        let test = attributes.contains(&"#[test]");
-        let enabled = !attributes.iter().any(|attribute| {
-            ["#[ignore", "#[cfg(", "#[cfg_attr("]
-                .iter()
-                .any(|gate| attribute.starts_with(gate))
-        });
-        attributes.clear();
-        if !line.starts_with("fn ") || !test {
-            continue;
-        }
-        let mut body = String::new();
-        for line in std::iter::once(line).chain(lines.by_ref()) {
-            body.push_str(line);
-            body.push('\n');
-            if line == "}" {
-                break;
-            }
-        }
-        if enabled {
-            bodies.push(body);
-        }
-    }
-    bodies
-}
-
-/// `source` without its comments and its string and character literals,
-/// keeping every line break so the lines still match the source.
-fn code_only(source: &str) -> String {
-    let mut code = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
-    // The last two characters kept, to tell a raw string's `r` or `br`
-    // from the end of an identifier.
-    let mut previous = [' '; 2];
-    let identifier = |character: char| character.is_alphanumeric() || character == '_';
-    while let Some(character) = chars.next() {
-        match character {
-            '/' if chars.next_if_eq(&'/').is_some() => {
-                for skipped in chars.by_ref() {
-                    if skipped == '\n' {
-                        code.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.next_if_eq(&'*').is_some() => {
-                // Block comments nest.
-                let mut depth = 1_usize;
-                while depth > 0 {
-                    let Some(skipped) = chars.next() else {
-                        break;
-                    };
-                    if skipped == '/' && chars.next_if_eq(&'*').is_some() {
-                        depth += 1;
-                    } else if skipped == '*' && chars.next_if_eq(&'/').is_some() {
-                        depth -= 1;
-                    } else if skipped == '\n' {
-                        code.push('\n');
-                    }
-                }
-            }
-            '"' => skip_string(&mut chars, &mut code, None),
-            'r' if (!identifier(previous[1])
-                || (previous[1] == 'b' && !identifier(previous[0])))
-                && matches!(chars.peek(), Some('"' | '#')) =>
-            {
-                let mut hashes = 0_usize;
-                let mut ahead = chars.clone();
-                while ahead.next_if_eq(&'#').is_some() {
-                    hashes += 1;
-                }
-                if ahead.next_if_eq(&'"').is_some() {
-                    chars = ahead;
-                    skip_string(&mut chars, &mut code, Some(hashes));
-                } else {
-                    // A raw identifier such as `r#type`.
-                    code.push('r');
-                    previous = [previous[1], 'r'];
-                }
-                continue;
-            }
-            '\'' => {
-                let mut ahead = chars.clone();
-                match (ahead.next(), ahead.next()) {
-                    (Some('\\'), _) => {
-                        chars.next();
-                        chars.next();
-                        for skipped in chars.by_ref() {
-                            if skipped == '\'' {
-                                break;
-                            }
-                        }
-                    }
-                    (Some(_), Some('\'')) => {
-                        chars.next();
-                        chars.next();
-                    }
-                    // A lifetime or a label.
-                    _ => code.push('\''),
-                }
-            }
-            _ => code.push(character),
-        }
-        let kept = if matches!(character, '"' | '\'' | '/') {
-            ' '
-        } else {
-            character
         };
-        previous = [previous[1], kept];
+        let has = |name: &str| {
+            function
+                .attrs
+                .iter()
+                .any(|attribute| attribute.path().is_ident(name))
+        };
+        if has("test") && !["ignore", "cfg", "cfg_attr"].into_iter().any(has) {
+            suite_paths(function.block.into_token_stream(), &mut named);
+        }
     }
-    code
+    Ok(named)
 }
 
-/// Skip a string literal whose opening quote was consumed: an escaped one,
-/// or a raw one closed by a quote and `hashes` hash signs.
-fn skip_string(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    code: &mut String,
-    hashes: Option<usize>,
-) {
-    while let Some(skipped) = chars.next() {
-        match skipped {
-            '\n' => code.push('\n'),
-            '\\' if hashes.is_none() => {
-                if chars.next() == Some('\n') {
-                    code.push('\n');
-                }
-            }
-            '"' => {
-                let wanted = hashes.unwrap_or(0);
-                let mut ahead = chars.clone();
-                if (0..wanted).all(|_| ahead.next_if_eq(&'#').is_some()) {
-                    *chars = ahead;
-                    return;
+/// Add the `name` of every `Suite::name` path in `tokens` to `named`.
+fn suite_paths(tokens: TokenStream, named: &mut BTreeSet<String>) {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => suite_paths(group.stream(), named),
+            TokenTree::Ident(ident) if ident == "Suite" => {
+                if let Some(
+                    [
+                        TokenTree::Punct(first),
+                        TokenTree::Punct(second),
+                        TokenTree::Ident(name),
+                    ],
+                ) = tokens.get(index + 1..index + 4)
+                    && first.as_char() == ':'
+                    && first.spacing() == Spacing::Joint
+                    && second.as_char() == ':'
+                {
+                    named.insert(name.to_string());
                 }
             }
             _ => {}
@@ -250,33 +144,27 @@ fn skip_string(
     }
 }
 
-/// Whether `code` names `Suite::name` as a whole path.
-fn names_variant(code: &str, name: &str) -> bool {
-    let path = format!("Suite::{name}");
-    let identifier = |character: char| character.is_alphanumeric() || character == '_';
-    code.match_indices(&path).any(|(start, _)| {
-        let before = code.get(..start).and_then(|head| head.chars().next_back());
-        let after = code
-            .get(start + path.len()..)
-            .and_then(|rest| rest.chars().next());
-        !before.is_some_and(identifier) && !after.is_some_and(identifier)
-    })
-}
-
 #[test]
-fn only_enabled_tests_and_whole_paths_name_a_suite() {
-    let source = "\
+fn only_enabled_tests_and_whole_paths_name_a_suite() -> syn::Result<()> {
+    let source = r##"
 #[test]
 fn compared() {
     golden::compare_owned_cases(Suite::Detail, BIN).ok();
     // Suite::Stats is only mentioned here.
-}
+} // A comment after the closing brace.
 
 #[test]
-#[ignore = \"slow\"]
+#[ignore = "slow"]
 fn skipped() {
     golden::owned_cases(Suite::Hexdump);
 }
+
+#[test]
+fn one_line() { golden::owned_cases(Suite::Psml); }
+
+#[test]
+#[ignore]
+fn after_one_line() { golden::owned_cases(Suite::Labels); }
 
 fn helper() {
     golden::owned_cases(Suite::Print);
@@ -294,7 +182,9 @@ fn gated() {
     golden::owned_cases(Suite::Ek);
 }
 
-#[cfg(unix)]
+#[cfg(
+    unix
+)]
 #[test]
 fn unix_only() {
     golden::owned_cases(Suite::Summary);
@@ -303,46 +193,26 @@ fn unix_only() {
 #[test]
 fn literals() {
     /* Suite::Fields is /* nested */ Suite::Filter here. */
-    let _ = \"Suite::Write // Suite::JsonLines\";
-    let _ = r#\"Suite::Psml \" Suite::Labels\"#;
-    let _ = br\"Suite::Raw\";
-    let _ = ['\\'', '\"'];
-    let _: &'static str = \"\";
+    let _ = "Suite::Write // Suite::JsonLines";
+    let _ = r#"Suite::Pdml " Suite::Raw"#;
+    let _ = cr#"" Suite::Stats "#;
+    let _ = br"Suite::Text";
+    let _ = ['\'', '"'];
+    let _: &'static str = "";
     golden::owned_cases(Suite::Xml);
 }
-";
-    let bodies = enabled_test_bodies(source);
-    let named = |name| bodies.iter().any(|body| names_variant(body, name));
-    assert!(named("Detail"));
-    assert!(named("PdmlLines"));
-    assert!(!named("Stats"), "a comment does not compare");
-    assert!(!named("Hexdump"), "an ignored test does not run");
-    assert!(!named("Print"), "a helper alone is not a test");
-    assert!(!named("Json"), "another type's variant is not a suite");
-    assert!(!named("Pdml"), "a longer variant is not this one");
-    assert!(
-        !named("Ek"),
-        "a test ignored on one platform does not count"
+"##;
+    let named = suites_named_by_enabled_tests(source)?;
+    let expected = ["Detail", "PdmlLines", "Psml", "Xml"];
+    assert_eq!(
+        named,
+        expected
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>(),
+        "only code in tests that run everywhere names a suite"
     );
-    assert!(
-        !named("Summary"),
-        "a test gated to one platform does not count"
-    );
-    for literal in [
-        "Fields",
-        "Filter",
-        "Write",
-        "JsonLines",
-        "Psml",
-        "Labels",
-        "Raw",
-    ] {
-        assert!(
-            !named(literal),
-            "{literal}: comments and literals do not compare"
-        );
-    }
-    assert!(named("Xml"), "code after the literals still counts");
+    Ok(())
 }
 
 /// Only the write suite compares a written capture, so only its cases may

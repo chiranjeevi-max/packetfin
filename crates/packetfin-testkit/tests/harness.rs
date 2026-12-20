@@ -91,42 +91,163 @@ fn every_declared_suite_is_named_by_a_test() -> Result<(), String> {
     }
 }
 
-/// The bodies of the `#[test]` functions in `source` that are not
-/// `#[ignore]`d, without their line comments.
+/// The code of the `#[test]` functions in `source` that run on every
+/// platform: not `#[ignore]`d and not behind a `cfg` or `cfg_attr` gate.
 ///
 /// Test files declare their tests at the top level, so a function runs
 /// from its unindented `fn` line to its unindented closing brace.
 fn enabled_test_bodies(source: &str) -> Vec<String> {
+    let code = code_only(source);
     let mut bodies = Vec::new();
     let mut attributes: Vec<&str> = Vec::new();
-    let mut lines = source.lines();
+    let mut lines = code.lines();
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
-        if trimmed.starts_with("#[") || trimmed.starts_with("///") {
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("#[") {
             attributes.push(trimmed);
             continue;
         }
         let test = attributes.contains(&"#[test]");
-        let ignored = attributes
-            .iter()
-            .any(|attribute| attribute.starts_with("#[ignore"));
+        let enabled = !attributes.iter().any(|attribute| {
+            ["#[ignore", "#[cfg(", "#[cfg_attr("]
+                .iter()
+                .any(|gate| attribute.starts_with(gate))
+        });
         attributes.clear();
         if !line.starts_with("fn ") || !test {
             continue;
         }
         let mut body = String::new();
         for line in std::iter::once(line).chain(lines.by_ref()) {
-            body.push_str(line.split("//").next().unwrap_or_default());
+            body.push_str(line);
             body.push('\n');
             if line == "}" {
                 break;
             }
         }
-        if !ignored {
+        if enabled {
             bodies.push(body);
         }
     }
     bodies
+}
+
+/// `source` without its comments and its string and character literals,
+/// keeping every line break so the lines still match the source.
+fn code_only(source: &str) -> String {
+    let mut code = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    // The last two characters kept, to tell a raw string's `r` or `br`
+    // from the end of an identifier.
+    let mut previous = [' '; 2];
+    let identifier = |character: char| character.is_alphanumeric() || character == '_';
+    while let Some(character) = chars.next() {
+        match character {
+            '/' if chars.next_if_eq(&'/').is_some() => {
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        code.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                // Block comments nest.
+                let mut depth = 1_usize;
+                while depth > 0 {
+                    let Some(skipped) = chars.next() else {
+                        break;
+                    };
+                    if skipped == '/' && chars.next_if_eq(&'*').is_some() {
+                        depth += 1;
+                    } else if skipped == '*' && chars.next_if_eq(&'/').is_some() {
+                        depth -= 1;
+                    } else if skipped == '\n' {
+                        code.push('\n');
+                    }
+                }
+            }
+            '"' => skip_string(&mut chars, &mut code, None),
+            'r' if (!identifier(previous[1])
+                || (previous[1] == 'b' && !identifier(previous[0])))
+                && matches!(chars.peek(), Some('"' | '#')) =>
+            {
+                let mut hashes = 0_usize;
+                let mut ahead = chars.clone();
+                while ahead.next_if_eq(&'#').is_some() {
+                    hashes += 1;
+                }
+                if ahead.next_if_eq(&'"').is_some() {
+                    chars = ahead;
+                    skip_string(&mut chars, &mut code, Some(hashes));
+                } else {
+                    // A raw identifier such as `r#type`.
+                    code.push('r');
+                    previous = [previous[1], 'r'];
+                }
+                continue;
+            }
+            '\'' => {
+                let mut ahead = chars.clone();
+                match (ahead.next(), ahead.next()) {
+                    (Some('\\'), _) => {
+                        chars.next();
+                        chars.next();
+                        for skipped in chars.by_ref() {
+                            if skipped == '\'' {
+                                break;
+                            }
+                        }
+                    }
+                    (Some(_), Some('\'')) => {
+                        chars.next();
+                        chars.next();
+                    }
+                    // A lifetime or a label.
+                    _ => code.push('\''),
+                }
+            }
+            _ => code.push(character),
+        }
+        let kept = if matches!(character, '"' | '\'' | '/') {
+            ' '
+        } else {
+            character
+        };
+        previous = [previous[1], kept];
+    }
+    code
+}
+
+/// Skip a string literal whose opening quote was consumed: an escaped one,
+/// or a raw one closed by a quote and `hashes` hash signs.
+fn skip_string(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    code: &mut String,
+    hashes: Option<usize>,
+) {
+    while let Some(skipped) = chars.next() {
+        match skipped {
+            '\n' => code.push('\n'),
+            '\\' if hashes.is_none() => {
+                if chars.next() == Some('\n') {
+                    code.push('\n');
+                }
+            }
+            '"' => {
+                let wanted = hashes.unwrap_or(0);
+                let mut ahead = chars.clone();
+                if (0..wanted).all(|_| ahead.next_if_eq(&'#').is_some()) {
+                    *chars = ahead;
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Whether `code` names `Suite::name` as a whole path.
@@ -166,6 +287,29 @@ fn other() {
     MySuite::Json;
     Suite::PdmlLines(&[]);
 }
+
+#[test]
+#[cfg_attr(windows, ignore)]
+fn gated() {
+    golden::owned_cases(Suite::Ek);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_only() {
+    golden::owned_cases(Suite::Summary);
+}
+
+#[test]
+fn literals() {
+    /* Suite::Fields is /* nested */ Suite::Filter here. */
+    let _ = \"Suite::Write // Suite::JsonLines\";
+    let _ = r#\"Suite::Psml \" Suite::Labels\"#;
+    let _ = br\"Suite::Raw\";
+    let _ = ['\\'', '\"'];
+    let _: &'static str = \"\";
+    golden::owned_cases(Suite::Xml);
+}
 ";
     let bodies = enabled_test_bodies(source);
     let named = |name| bodies.iter().any(|body| names_variant(body, name));
@@ -176,6 +320,29 @@ fn other() {
     assert!(!named("Print"), "a helper alone is not a test");
     assert!(!named("Json"), "another type's variant is not a suite");
     assert!(!named("Pdml"), "a longer variant is not this one");
+    assert!(
+        !named("Ek"),
+        "a test ignored on one platform does not count"
+    );
+    assert!(
+        !named("Summary"),
+        "a test gated to one platform does not count"
+    );
+    for literal in [
+        "Fields",
+        "Filter",
+        "Write",
+        "JsonLines",
+        "Psml",
+        "Labels",
+        "Raw",
+    ] {
+        assert!(
+            !named(literal),
+            "{literal}: comments and literals do not compare"
+        );
+    }
+    assert!(named("Xml"), "code after the literals still counts");
 }
 
 /// Only the write suite compares a written capture, so only its cases may

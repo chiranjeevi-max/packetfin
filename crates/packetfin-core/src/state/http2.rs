@@ -348,6 +348,8 @@ pub(crate) struct Http2Direction {
     /// The opposite direction's bodies were lost while it was out of the
     /// store; it takes [`Self::body_lost`] from here when it starts again.
     peer_body_lost: bool,
+    /// This direction sent the connection preface.
+    preface_seen: bool,
     windows: Windows,
 }
 
@@ -365,6 +367,7 @@ impl Default for Http2Direction {
             body_lost: false,
             stored_bodies: false,
             peer_body_lost: false,
+            preface_seen: false,
             windows: Windows::default(),
         }
     }
@@ -830,7 +833,13 @@ impl LostDirections {
         self.keys.contains(&key)
     }
 
-    fn take(&mut self, key: Http2Key) -> bool {
+    /// Whether `key` lost a body. The record moves to the caller, except
+    /// while state is `suspended`: the direction started then is not
+    /// stored, so the record stays for the next start.
+    fn claim(&mut self, key: Http2Key, suspended: bool) -> bool {
+        if suspended {
+            return self.contains(key);
+        }
         let Some(index) = self.keys.iter().position(|&lost| lost == key) else {
             return false;
         };
@@ -860,18 +869,17 @@ fn take_direction(
     if let Some(direction) = http2.take_with(budget, &key) {
         return direction;
     }
-    // A direction started while state is suspended is not stored, so it
-    // must leave the recorded loss for the next start.
-    let recorded = if budget.suspended() {
-        lost.contains(key)
-    } else {
-        lost.take(key)
-    };
-    // With both directions gone and the record full, either may have lost
-    // a body, so this direction carries its peer's loss as well as its own.
+    let suspended = budget.suspended();
+    let recorded = lost.claim(key, suspended);
+    // With its peer absent, this direction also takes the peer's recorded
+    // loss, which a later overflow of the record would otherwise forget.
+    // With the record full, either direction may have lost a body.
     let (peer_kept, peer_body_lost) = match http2.peek(&key.peer()) {
         Some(peer) => (peer.peer_body_lost, false),
-        None => (lost.overflow, lost.overflow),
+        None => (
+            lost.overflow,
+            lost.claim(key.peer(), suspended) || lost.overflow,
+        ),
     };
     Http2Direction {
         body_lost: recorded || peer_kept,
@@ -1036,15 +1044,29 @@ impl SessionState {
         if self.budget.suspended() {
             return;
         }
-        if !self.http2.contains_key(&key) {
-            // RFC 9113 section 3.4: the preface opens a connection, so no
-            // body of this conversation is in progress.
-            self.http2_lost.forget(key.conversation);
-            let mut direction = self.http2_take_direction(key);
-            direction.body_lost = false;
-            direction.peer_body_lost = false;
-            self.http2_put_direction(key, direction);
+        if self
+            .http2
+            .peek(&key)
+            .is_some_and(|direction| direction.preface_seen)
+        {
+            // A repeated preface, such as a retransmitted first segment,
+            // opens nothing; a loss since the first one still holds.
+            return;
         }
+        // RFC 9113 section 3.4: the preface opens a connection, and before
+        // it the server sends at most its SETTINGS, so no body of either
+        // direction is in progress. Loss markers carried over from earlier
+        // state, including the ones a full record guessed, do not apply.
+        self.http2_lost.forget(key.conversation);
+        let mut direction = self.http2_take_direction(key);
+        direction.preface_seen = true;
+        direction.body_lost = false;
+        direction.peer_body_lost = false;
+        if let Some(peer) = self.http2.peek_mut(&key.peer()) {
+            peer.body_lost = false;
+            peer.peer_body_lost = false;
+        }
+        self.http2_put_direction(key, direction);
     }
 
     /// Buffer one header-block fragment and decode the block at END_HEADERS.
@@ -2703,6 +2725,70 @@ mod tests {
         let tail = state.http2_data(client, data_input(b"B", 1, true, 1));
         assert!(tail.dropped, "the full record fails the client's body");
         assert!(tail.data.is_none());
+    }
+
+    /// Fill the lost-direction record past its slots with other
+    /// conversations.
+    fn overflow_lost_directions(state: &mut SessionState) {
+        for port in 0..=u16::try_from(MAX_LOST_DIRECTIONS).unwrap_or(u16::MAX) {
+            let (conversation, _) =
+                ConversationKey::ipv4([198, 51, 100, 1], port, [198, 51, 100, 2], 443);
+            state.http2_lost.record(Http2Key {
+                conversation,
+                direction: 0,
+            });
+        }
+        assert!(state.http2_lost.overflow);
+    }
+
+    #[test]
+    fn a_peer_started_before_an_overflow_keeps_the_recorded_loss() {
+        let mut state = SessionState::new(64 * 1024);
+        let (client, server) = keys();
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        evict_until(&mut state, |state| {
+            !state.http2.contains_key(&client)
+                && !state.http2_streams.contains_key(&client.conversation)
+        });
+        assert!(state.http2_lost.contains(client));
+        // The server starts first and takes the client's recorded loss, so
+        // the record overflowing afterwards cannot forget it.
+        state.http2_settings_frame(server);
+        assert!(!state.http2_lost.contains(client));
+        overflow_lost_directions(&mut state);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 2));
+        assert!(tail.dropped, "the lost prefix fails the body");
+        assert!(tail.data.is_none());
+    }
+
+    #[test]
+    fn a_preface_after_an_overflow_clears_both_directions() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        overflow_lost_directions(&mut state);
+        let (client, server) = keys();
+        // The server's SETTINGS arrive first and, through
+        // SETTINGS_INITIAL_WINDOW_SIZE, start the client direction too.
+        state.http2_settings_frame(server);
+        state.http2_settings(server, 4, 65_535);
+        assert!(state.http2.contains_key(&client));
+        state.http2_mark(client);
+        let request = state.http2_data(client, data_input(b"q", 1, true, 1));
+        assert!(!request.dropped);
+        assert_eq!(request.data.as_deref(), Some(&b"q"[..]));
+        let answer = state.http2_data(server, data_input(b"a", 1, true, 2));
+        assert!(!answer.dropped);
+        assert_eq!(answer.data.as_deref(), Some(&b"a"[..]));
+    }
+
+    #[test]
+    fn a_repeated_preface_keeps_a_later_loss() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, _) = keys();
+        state.http2_mark(client);
+        state.http2_abandon_bodies(client);
+        state.http2_mark(client);
+        let body = state.http2_data(client, data_input(b"A", 1, true, 1));
+        assert!(body.dropped, "skipped frames still fail the body");
     }
 
     #[test]

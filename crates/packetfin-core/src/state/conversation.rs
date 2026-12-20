@@ -170,6 +170,12 @@ pub(crate) struct TcpConversation {
     analysis: Box<TcpAnalysisState>,
     /// Whether this conversation has seen a FIN or RST.
     saw_rst_or_fin: bool,
+    /// An opening SYN started this connection and ended what its tuple
+    /// held; false when the capture joined the connection after its start.
+    opened: bool,
+    /// The HTTP/2 lost-direction record's overflow count at that SYN. Kept
+    /// as two narrow fields so the conversation's size does not grow.
+    opened_overflows: u32,
 }
 
 /// Whether a SYN continues the existing conversation or starts a new one.
@@ -188,6 +194,8 @@ impl TcpConversation {
             packets: 0,
             analysis: Box::new(TcpAnalysisState::default()),
             saw_rst_or_fin: false,
+            opened: false,
+            opened_overflows: 0,
         }
     }
 
@@ -353,7 +361,7 @@ impl SessionState {
             rst: observation.rst,
         };
         let store_key = ConversationStateKey::Tcp(key);
-        let restarted = match self
+        let (restarted, opened) = match self
             .conversations
             .get_mut_for_conversation(&mut self.budget, &store_key)
         {
@@ -374,16 +382,15 @@ impl SessionState {
                     return state;
                 }
                 self.end_tcp_connection(key);
-                true
+                (true, true)
             }
-            _ => {
-                self.end_evicted_connection(key, segment);
-                false
-            }
+            _ => (false, self.end_evicted_connection(key, segment)),
         };
 
         let mut conversation = TcpConversation::new(next_stream(&mut self.next_tcp_stream));
         conversation.observe(segment, quoted);
+        conversation.opened = opened;
+        conversation.opened_overflows = self.http2_lost.overflows();
         if restarted {
             conversation.analysis.mark_reused_ports();
         }
@@ -470,7 +477,7 @@ impl SessionState {
         quoted: bool,
     ) -> StreamAssignment {
         let store_key = ConversationStateKey::Tcp(key);
-        if let Some(ConversationState::Tcp(conversation)) = self
+        let opened = if let Some(ConversationState::Tcp(conversation)) = self
             .conversations
             .get_mut_for_conversation(&mut self.budget, &store_key)
         {
@@ -482,12 +489,15 @@ impl SessionState {
                 };
             }
             self.end_tcp_connection(key);
+            true
         } else {
-            self.end_evicted_connection(key, segment);
-        }
+            self.end_evicted_connection(key, segment)
+        };
 
         let mut conversation = TcpConversation::new(next_stream(&mut self.next_tcp_stream));
         conversation.observe(segment, quoted);
+        conversation.opened = opened;
+        conversation.opened_overflows = self.http2_lost.overflows();
         conversation.packets = 1;
         let assignment = StreamAssignment {
             index: conversation.stream,
@@ -505,10 +515,23 @@ impl SessionState {
     /// (SYN without ACK) starts a new connection either way, so nothing the
     /// tuple holds belongs to it. A SYN-ACK may answer the current
     /// handshake, and other segments continue the connection, so they keep
-    /// their state.
-    fn end_evicted_connection(&mut self, key: ConversationKey, segment: TcpSegment) {
-        if segment.syn && !segment.ack {
+    /// their state. Returns whether the segment ended it.
+    fn end_evicted_connection(&mut self, key: ConversationKey, segment: TcpSegment) -> bool {
+        let opening = segment.syn && !segment.ack;
+        if opening {
             self.end_tcp_connection(key);
+        }
+        opening
+    }
+
+    /// The lost-direction record's overflow count when an opening SYN
+    /// started the connection, while its conversation is stored.
+    pub(super) fn tcp_opened(&self, key: ConversationKey) -> Option<u32> {
+        match self.conversations.peek(&ConversationStateKey::Tcp(key)) {
+            Some(ConversationState::Tcp(conversation)) => {
+                conversation.opened.then_some(conversation.opened_overflows)
+            }
+            _ => None,
         }
     }
 

@@ -804,9 +804,9 @@ pub(super) fn forget_conversation(
 /// body from its suffix (RFC 9113 section 6.1). An evicted loss moves to a
 /// stored direction of the same conversation; with none stored it is kept
 /// here, outside the budget, in a fixed number of slots. Past them
-/// [`Self::overflow`] fails every direction that starts with its peer
-/// absent, other than at a connection preface. That is conservative but
-/// never forgets a loss.
+/// [`Self::overflow`] fails both directions of a conversation that starts
+/// again with neither stored, other than at a connection preface. That is
+/// conservative but never forgets a loss.
 #[derive(Debug, Default)]
 pub(super) struct LostDirections {
     keys: VecDeque<Http2Key>,
@@ -867,13 +867,16 @@ fn take_direction(
     } else {
         lost.take(key)
     };
-    let peer_kept = match http2.peek(&key.peer()) {
-        Some(peer) => peer.peer_body_lost,
-        None => lost.overflow,
+    // With both directions gone and the record full, either may have lost
+    // a body, so this direction carries its peer's loss as well as its own.
+    let (peer_kept, peer_body_lost) = match http2.peek(&key.peer()) {
+        Some(peer) => (peer.peer_body_lost, false),
+        None => (lost.overflow, lost.overflow),
     };
     Http2Direction {
         body_lost: recorded || peer_kept,
         stored_bodies: streams.is_some_and(|streams| streams.holds_bodies(key.direction)),
+        peer_body_lost,
         ..Http2Direction::default()
     }
 }
@@ -1039,6 +1042,7 @@ impl SessionState {
             self.http2_lost.forget(key.conversation);
             let mut direction = self.http2_take_direction(key);
             direction.body_lost = false;
+            direction.peer_body_lost = false;
             self.http2_put_direction(key, direction);
         }
     }
@@ -2679,6 +2683,26 @@ mod tests {
         assert!(!request.dropped);
         let answer = state.http2_data(answered, data_input(b"a", 1, true, 3));
         assert!(!answer.dropped);
+    }
+
+    #[test]
+    fn a_full_lost_direction_record_fails_the_peer_that_starts_second() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        for port in 0..=u16::try_from(MAX_LOST_DIRECTIONS).unwrap_or(u16::MAX) {
+            let (conversation, _) =
+                ConversationKey::ipv4([198, 51, 100, 1], port, [198, 51, 100, 2], 443);
+            state.http2_lost.record(Http2Key {
+                conversation,
+                direction: 0,
+            });
+        }
+        let (client, server) = keys();
+        // The server starts first, so the client's later start finds a peer
+        // and must take the loss the full record could not name from it.
+        state.http2_settings_frame(server);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 1));
+        assert!(tail.dropped, "the full record fails the client's body");
+        assert!(tail.data.is_none());
     }
 
     #[test]

@@ -528,6 +528,7 @@ impl SessionState {
             &mut self.budget,
             &mut self.http2,
             &mut self.http2_streams,
+            &mut self.http2_lost,
             key,
         );
         self.forget_tls_connection(key);

@@ -197,6 +197,14 @@ impl<V: Retained> StateStore<V> {
         self.entries.get(key).map(|entry| &entry.value)
     }
 
+    /// Borrow a retained value without touching its recency.
+    ///
+    /// The charge is not recomputed, so the caller may change only what the
+    /// value's [`StateValue::state_bytes`] does not count.
+    pub(super) fn peek_mut(&mut self, key: &V::Key) -> Option<&mut V> {
+        self.entries.get_mut(key).map(|entry| &mut entry.value)
+    }
+
     /// Number of retained entries.
     pub(super) fn len(&self) -> usize {
         self.entries.len()
@@ -336,9 +344,14 @@ impl<V: Retained> StateStore<V> {
 
     /// Evict the entry stamped `stamp`, if this table holds it.
     pub(super) fn evict(&mut self, budget: &mut Budget, stamp: u64) {
-        if let Some(key) = self.keys.get(&stamp).copied() {
-            self.take_value(budget, &key);
-        }
+        self.take_stamped(budget, stamp);
+    }
+
+    /// Remove and return the entry stamped `stamp` with its key, if this
+    /// table holds it.
+    pub(super) fn take_stamped(&mut self, budget: &mut Budget, stamp: u64) -> Option<(V::Key, V)> {
+        let key = self.keys.get(&stamp).copied()?;
+        self.take_value(budget, &key).map(|value| (key, value))
     }
 
     /// Evict this table's least recently used entry, returning whether it
@@ -354,26 +367,26 @@ impl<V: Retained> StateStore<V> {
     }
 
     /// Insert or replace the value for `key` without settling the ledger,
-    /// returning whether it was retained.
+    /// handing it back if it is not retained.
     ///
     /// Only [`SessionState`] calls this, and it settles the ledger next. A
     /// value that alone exceeds the limit is not retained and
     /// [`SessionState::take_dropped`] becomes true.
-    fn put_value(&mut self, budget: &mut Budget, key: V::Key, value: V) -> bool {
+    fn put_value(&mut self, budget: &mut Budget, key: V::Key, value: V) -> Result<(), V> {
         self.take_value(budget, &key);
         if budget.limit == 0 {
             // Retention was disabled by the operator, so dropping is the
             // configured behaviour rather than a loss worth reporting.
-            return false;
+            return Err(value);
         }
         let charged = Self::charge_for(&value);
         if charged > budget.limit {
             budget.dropped = true;
-            return false;
+            return Err(value);
         }
         let Some(stamp) = budget.stamp(V::TABLE) else {
             budget.dropped = true;
-            return false;
+            return Err(value);
         };
         self.keys.insert(stamp, key);
         self.entries.insert(
@@ -385,7 +398,7 @@ impl<V: Retained> StateStore<V> {
             },
         );
         budget.used = budget.used.saturating_add(charged);
-        true
+        Ok(())
     }
 }
 
@@ -397,9 +410,15 @@ impl SessionState {
     /// nothing; otherwise it is the newest entry and survives the eviction.
     /// Nothing is retained while state is suspended.
     pub(super) fn put<V: Retained>(&mut self, key: V::Key, value: V) -> bool {
+        self.put_or_return(key, value).is_ok()
+    }
+
+    /// Store `value` like [`SessionState::put`], handing it back when it is
+    /// not retained, so the caller can account for what it held.
+    pub(super) fn put_or_return<V: Retained>(&mut self, key: V::Key, value: V) -> Result<(), V> {
         let (store, budget) = V::table(self);
         if budget.suspended {
-            return false;
+            return Err(value);
         }
         let retained = store.put_value(budget, key, value);
         self.settle();
@@ -416,7 +435,7 @@ impl SessionState {
     /// quoted header decodes.
     pub(super) fn put_conversation<V: Retained>(&mut self, key: V::Key, value: V) {
         let (store, budget) = V::table(self);
-        store.put_value(budget, key, value);
+        let _ = store.put_value(budget, key, value);
         self.settle();
     }
 
@@ -434,12 +453,19 @@ impl SessionState {
 
     /// Evict the least recently used entries, whichever tables hold them,
     /// until the ledger fits, and record that the current frame evicted.
+    ///
+    /// An evicted HTTP/2 entry hands its body loss to what remains of its
+    /// conversation; see [`SessionState::http2_evict_direction`].
     fn settle(&mut self) {
         while self.budget.used > self.budget.limit {
             let Some((stamp, table)) = self.budget.order.pop_first() else {
                 break;
             };
-            self.evict(table, stamp);
+            match table {
+                Table::Http2 => self.http2_evict_direction(stamp),
+                Table::Http2Streams => self.http2_evict_streams(stamp),
+                _ => self.evict(table, stamp),
+            }
             self.budget.evicted = true;
         }
     }

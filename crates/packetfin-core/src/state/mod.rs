@@ -284,6 +284,9 @@ pub struct SessionState {
     http2: StateStore<http2::Http2Direction>,
     /// HTTP/2 request/response linkage and DATA bodies per conversation.
     http2_streams: StateStore<http2::Http2Streams>,
+    /// HTTP/2 body loss that outlived its conversation's evicted state, in
+    /// fixed slots outside the budget.
+    http2_lost: http2::LostDirections,
     /// TLS session version per TCP conversation.
     tls: StateStore<TlsConversation>,
     /// TLS record flows and decrypted plaintext streams.
@@ -332,6 +335,7 @@ impl SessionState {
             http: StateStore::default(),
             http2: StateStore::default(),
             http2_streams: StateStore::default(),
+            http2_lost: http2::LostDirections::default(),
             tls: StateStore::default(),
             tls_flows: StateStore::default(),
             tls_handshake: StateStore::default(),

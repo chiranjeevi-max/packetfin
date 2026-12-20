@@ -770,32 +770,6 @@ pub(crate) struct Http2RequestInfo {
     pub(crate) time: Option<Timestamp>,
 }
 
-/// Forget every HTTP/2 entry of one TCP conversation.
-///
-/// A SYN with a new initial sequence number on a known tuple starts a new
-/// connection (RFC 9293 section 3.4.1). That connection has its own preface,
-/// HPACK contexts and streams (RFC 9113 section 3.4, RFC 7541 section 2.2),
-/// so nothing kept for the old one may decode its frames.
-pub(super) fn forget_conversation(
-    budget: &mut Budget,
-    directions: &mut StateStore<Http2Direction>,
-    streams: &mut StateStore<Http2Streams>,
-    lost: &mut LostDirections,
-    conversation: ConversationKey,
-) {
-    lost.forget(conversation);
-    for direction in 0..=1 {
-        directions.take_for_conversation(
-            budget,
-            &Http2Key {
-                conversation,
-                direction,
-            },
-        );
-    }
-    streams.take_for_conversation(budget, &conversation);
-}
-
 /// Body loss of directions evicted with no HTTP/2 state of their
 /// conversation left to carry it.
 ///
@@ -806,9 +780,10 @@ pub(super) fn forget_conversation(
 /// here, outside the budget, in a fixed number of slots. When they run out,
 /// the record forgets the keys it holds and counts an overflow. From then
 /// on, a direction that starts with neither direction of its conversation
-/// stored is failed, unless an opening SYN started its connection after the
-/// last overflow: that SYN cleared what the tuple held, and the record has
-/// kept every loss since. That is conservative but never forgets a loss.
+/// stored is failed, unless its connection completed its handshake after
+/// the last overflow: the handshake cleared what the tuple held, and the
+/// record has kept every loss since. That is conservative but never
+/// forgets a loss.
 #[derive(Debug, Default)]
 pub(super) struct LostDirections {
     keys: VecDeque<Http2Key>,
@@ -833,9 +808,9 @@ impl LostDirections {
     }
 
     /// Whether the record may have forgotten a loss of a conversation
-    /// whose connection an opening SYN started when [`Self::overflows`] was
-    /// `opened`, or that no stored SYN started. A saturated count can no
-    /// longer order an overflow after a SYN.
+    /// whose connection completed its handshake when [`Self::overflows`]
+    /// was `opened`, or with no stored handshake. A saturated count can no
+    /// longer order an overflow after a handshake.
     fn may_have_forgotten(&self, opened: Option<u32>) -> bool {
         self.overflows == u32::MAX || self.overflows > opened.unwrap_or(0)
     }
@@ -858,8 +833,8 @@ impl LostDirections {
         true
     }
 
-    /// Forget a conversation whose connection ended; a new one on its tuple
-    /// starts with no body in progress.
+    /// Forget a conversation whose new connection completed its handshake;
+    /// it starts with no body in progress.
     fn forget(&mut self, conversation: ConversationKey) {
         self.keys.retain(|key| key.conversation != conversation);
     }
@@ -1024,6 +999,44 @@ impl SessionState {
         }
     }
 
+    /// End the HTTP/2 state of a connection a SYN ended.
+    ///
+    /// A new connection has its own preface, HPACK contexts and streams
+    /// (RFC 9113 section 3.4, RFC 7541 section 2.2), so nothing kept for the
+    /// old one may decode its frames. A late or duplicate SYN can end a
+    /// connection that goes on, though, so every body it held unfinished or
+    /// lost stays lost in [`LostDirections`] until the handshake of a new
+    /// connection confirms it; see [`Self::http2_open_connection`].
+    pub(super) fn http2_end_connection(&mut self, conversation: ConversationKey) {
+        let streams = self
+            .http2_streams
+            .take_for_conversation(&mut self.budget, &conversation);
+        let directions = [0, 1].map(|direction| {
+            let key = Http2Key {
+                conversation,
+                direction,
+            };
+            (
+                key,
+                self.http2.take_for_conversation(&mut self.budget, &key),
+            )
+        });
+        if let Some(streams) = streams {
+            self.http2_streams_lost(conversation, &streams);
+        }
+        for (key, direction) in directions {
+            if let Some(direction) = direction {
+                self.http2_direction_lost(key, &direction);
+            }
+        }
+    }
+
+    /// Forget the body loss of a conversation whose new connection
+    /// completed its handshake: nothing of the old connection continues.
+    pub(super) fn http2_open_connection(&mut self, conversation: ConversationKey) {
+        self.http2_lost.forget(conversation);
+    }
+
     /// Keep the loss of `key`'s bodies in what remains of its conversation:
     /// the direction itself, its peer, or [`LostDirections`].
     fn http2_keep_loss(&mut self, key: Http2Key) {
@@ -1057,9 +1070,8 @@ impl SessionState {
     /// Mark a conversation as HTTP/2 when its preface is decoded.
     ///
     /// The preface clears no body loss. A retransmitted or replayed first
-    /// segment carries the same octets after a later loss, so only the
-    /// opening SYN, which ends the tuple's earlier state, marks where a
-    /// connection starts.
+    /// segment carries the same octets after a later loss, so only a
+    /// completed TCP handshake marks where a connection starts.
     pub(crate) fn http2_mark(&mut self, key: Http2Key) {
         if self.budget.suspended() || self.http2.contains_key(&key) {
             return;
@@ -2766,21 +2778,38 @@ mod tests {
         assert!(tail.data.is_none());
     }
 
-    /// Send the opening SYN of a connection on `conversation`.
-    fn open_connection(state: &mut SessionState, conversation: ConversationKey) {
+    /// One segment of the connection on `conversation`.
+    fn segment(
+        state: &mut SessionState,
+        conversation: ConversationKey,
+        direction: usize,
+        (sequence, acknowledgement): (u32, u32),
+        (syn, ack): (bool, bool),
+    ) {
         let _ = state.tcp_stream(
             conversation,
             crate::state::TcpSegment {
-                direction: 0,
-                sequence: 1_000,
-                acknowledgement: 0,
-                syn: true,
-                ack: false,
+                direction,
+                sequence,
+                acknowledgement,
+                syn,
+                ack,
                 fin: false,
                 rst: false,
             },
             false,
         );
+    }
+
+    /// Send the opening SYN with sequence number `isn` on `conversation`.
+    fn open_syn(state: &mut SessionState, conversation: ConversationKey, isn: u32) {
+        segment(state, conversation, 0, (isn, 0), (true, false));
+    }
+
+    /// Complete a handshake on `conversation`: the SYN and its SYN-ACK.
+    fn open_connection(state: &mut SessionState, conversation: ConversationKey) {
+        open_syn(state, conversation, 1_000);
+        segment(state, conversation, 1, (5_000, 1_001), (true, true));
     }
 
     #[test]
@@ -2812,19 +2841,7 @@ mod tests {
         // The connection's segments keep its TCP state in use while other
         // conversations evict its HTTP/2 state.
         evict_until(&mut state, |state| {
-            let _ = state.tcp_stream(
-                client.conversation,
-                crate::state::TcpSegment {
-                    direction: 0,
-                    sequence: 1_001,
-                    acknowledgement: 0,
-                    syn: false,
-                    ack: true,
-                    fin: false,
-                    rst: false,
-                },
-                false,
-            );
+            segment(state, client.conversation, 0, (1_001, 5_001), (false, true));
             !state.http2.contains_key(&client)
                 && !state.http2_streams.contains_key(&client.conversation)
         });
@@ -2832,6 +2849,29 @@ mod tests {
         let tail = state.http2_data(client, data_input(b"B", 1, true, 2));
         assert!(tail.dropped, "the record kept the loss");
         assert!(tail.data.is_none());
+    }
+
+    #[test]
+    fn a_syn_ack_restart_does_not_open_a_connection() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        overflow_lost_directions(&mut state);
+        let (client, _) = keys();
+        // The capture joins mid-connection, so the server's sequence base is
+        // only inferred, and a late SYN-ACK from the original handshake
+        // restarts the conversation. It may answer the current handshake,
+        // so it does not show the connection started after the overflow.
+        for (sequence, syn) in [(5_000, false), (9_000, true)] {
+            segment(
+                &mut state,
+                client.conversation,
+                1,
+                (sequence, 1_001),
+                (syn, true),
+            );
+        }
+        assert_eq!(state.tcp_opened(client.conversation), None);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 1));
+        assert!(tail.dropped, "the record may have forgotten this loss");
     }
 
     #[test]
@@ -2884,15 +2924,75 @@ mod tests {
     }
 
     #[test]
-    fn a_syn_clears_the_loss_of_an_earlier_connection() {
+    fn a_handshake_clears_the_loss_of_an_earlier_connection() {
         let mut state = SessionState::new(64 * 1024 * 1024);
         let (client, _) = keys();
         state.http2_lost.record(client);
-        open_connection(&mut state, client.conversation);
+        open_syn(&mut state, client.conversation, 1_000);
+        assert!(
+            state.http2_lost.contains(client),
+            "a SYN alone may be a duplicate"
+        );
+        segment(
+            &mut state,
+            client.conversation,
+            1,
+            (5_000, 1_001),
+            (true, true),
+        );
         assert!(!state.http2_lost.contains(client));
         state.http2_mark(client);
         let body = state.http2_data(client, data_input(b"A", 1, true, 1));
         assert!(!body.dropped);
+    }
+
+    #[test]
+    fn a_syn_without_its_syn_ack_keeps_the_loss() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, _) = keys();
+        open_connection(&mut state, client.conversation);
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        // A late SYN with another sequence number restarts the
+        // conversation. Neither a retransmitted SYN-ACK of the first
+        // handshake nor the opener's own SYN-ACK answers it, and the
+        // server's ACK shows the connection goes on, so the body's prefix
+        // is lost.
+        open_syn(&mut state, client.conversation, 7_000);
+        for (direction, numbers, flags) in [
+            (1, (5_000, 1_001), (true, true)),
+            (0, (7_000, 7_001), (true, true)),
+            (1, (5_001, 1_002), (false, true)),
+        ] {
+            segment(&mut state, client.conversation, direction, numbers, flags);
+        }
+        assert_eq!(state.tcp_opened(client.conversation), None);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 2));
+        assert!(tail.dropped, "the lost prefix fails the body");
+        assert!(tail.data.is_none());
+    }
+
+    #[test]
+    fn a_new_connection_does_not_inherit_unfinished_bodies() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, server) = keys();
+        open_connection(&mut state, client.conversation);
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        let _ = state.http2_data(server, data_input(b"a", 1, false, 2));
+        open_syn(&mut state, client.conversation, 7_000);
+        segment(
+            &mut state,
+            client.conversation,
+            1,
+            (9_000, 7_001),
+            (true, true),
+        );
+        state.http2_mark(client);
+        let request = state.http2_data(client, data_input(b"q", 1, true, 3));
+        assert!(!request.dropped);
+        assert_eq!(request.data.as_deref(), Some(&b"q"[..]));
+        let answer = state.http2_data(server, data_input(b"r", 1, true, 4));
+        assert!(!answer.dropped);
+        assert_eq!(answer.data.as_deref(), Some(&b"r"[..]));
     }
 
     #[test]

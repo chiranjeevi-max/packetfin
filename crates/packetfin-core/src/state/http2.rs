@@ -44,6 +44,10 @@ pub(crate) const MAX_STREAMS: usize = 256;
 /// instead, which is conservative but never silently forgets a marker.
 const MAX_LOST_STREAMS: usize = 64;
 
+/// Directions whose body loss [`LostDirections`] keeps after the budget
+/// evicted all of their conversation's HTTP/2 state.
+const MAX_LOST_DIRECTIONS: usize = 64;
+
 /// Both body directions of one stream, as [`Http2Stream::unfinished_mask`]
 /// spells them.
 const BODY_DIRECTIONS_MASK: u8 = 0b11;
@@ -88,6 +92,16 @@ pub(crate) struct Http2Key {
     pub(crate) conversation: ConversationKey,
     /// Zero or one, as [`ConversationKey`] assigns it.
     pub(crate) direction: u8,
+}
+
+impl Http2Key {
+    /// The opposite direction of the same conversation.
+    fn peer(self) -> Self {
+        Self {
+            conversation: self.conversation,
+            direction: 1_u8.saturating_sub(self.direction.min(1)),
+        }
+    }
 }
 
 /// Where a header block started and what it promises.
@@ -293,16 +307,20 @@ struct PendingSettings {
 #[derive(Debug)]
 pub(crate) struct Http2Direction {
     table: DynamicTable,
-    /// Largest dynamic table size a block received in this direction may use.
-    peer_table_limit: usize,
-    /// Largest frame payload this direction may send.
+    /// Largest dynamic table size a block received in this direction may
+    /// use; `None` once eviction lost it.
+    peer_table_limit: Option<usize>,
+    /// Largest frame payload this direction may send; `None` once eviction
+    /// lost it.
     ///
     /// SETTINGS_MAX_FRAME_SIZE announces the largest frame the sender is
     /// willing to receive (RFC 9113 section 6.5.2), so a value from the
     /// opposite direction bounds this one's frames.
-    peer_max_frame_size: u32,
-    /// SETTINGS frames this direction sent, oldest first, until each ACK.
-    pending_settings: VecDeque<PendingSettings>,
+    peer_max_frame_size: Option<u32>,
+    /// SETTINGS frames this direction sent, oldest first, until each ACK;
+    /// `None` once eviction lost which are outstanding, so no later ACK can
+    /// be paired with its frame.
+    pending_settings: Option<VecDeque<PendingSettings>>,
     /// SETTINGS frames dropped because the outstanding queue was full.
     ///
     /// Their values are never applied, but each still receives an ACK, so
@@ -331,23 +349,32 @@ pub(crate) struct Http2Direction {
     /// The flag lives outside that table so it survives when the budget
     /// drops or evicts the table; see [`SessionState::http2_take_streams`].
     stored_bodies: bool,
-    windows: Windows,
+    /// The opposite direction's bodies were lost while it was out of the
+    /// store; it takes [`Self::body_lost`] from here when it starts again.
+    peer_body_lost: bool,
+    /// The opposite direction was evicted while this one stayed; it starts
+    /// again with its state lost.
+    peer_state_lost: bool,
+    /// Flow-control windows; `None` once eviction lost them.
+    windows: Option<Windows>,
 }
 
 impl Default for Http2Direction {
     fn default() -> Self {
         Self {
             table: DynamicTable::new(),
-            peer_table_limit: crate::decode::http2::hpack::DEFAULT_TABLE_SIZE,
-            peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
-            pending_settings: VecDeque::new(),
+            peer_table_limit: Some(crate::decode::http2::hpack::DEFAULT_TABLE_SIZE),
+            peer_max_frame_size: Some(DEFAULT_MAX_FRAME_SIZE),
+            pending_settings: Some(VecDeque::new()),
             discarded_settings: 0,
             last_settings_discarded: false,
             pending: None,
             discarding: None,
             body_lost: false,
             stored_bodies: false,
-            windows: Windows::default(),
+            peer_body_lost: false,
+            peer_state_lost: false,
+            windows: Some(Windows::default()),
         }
     }
 }
@@ -358,15 +385,69 @@ impl Http2Direction {
     /// A frame beyond the cap is counted instead of queueing, so the ACK it
     /// later receives consumes no queued value and the queue never grows.
     fn push_pending_settings(&mut self) -> bool {
+        let Some(pending) = &mut self.pending_settings else {
+            return false;
+        };
         // A frame sent after any discarded frame must also be discarded until
         // the count drains: otherwise it enters a slot freed by an earlier
         // ACK and the next ACK would pair with the wrong frame.
-        if self.discarded_settings > 0 || self.pending_settings.len() >= MAX_OUTSTANDING_SETTINGS {
+        if self.discarded_settings > 0 || pending.len() >= MAX_OUTSTANDING_SETTINGS {
             self.discarded_settings = self.discarded_settings.saturating_add(1);
             false
         } else {
-            self.pending_settings.push_back(PendingSettings::default());
+            pending.push_back(PendingSettings::default());
             true
+        }
+    }
+
+    /// Record one SETTINGS value in the newest queued frame, queueing one
+    /// for a caller that recorded no frame boundary.
+    fn pend_setting(&mut self, apply: impl FnOnce(&mut PendingSettings)) {
+        if self.last_settings_discarded {
+            return;
+        }
+        if self
+            .pending_settings
+            .as_ref()
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.push_pending_settings();
+        }
+        if let Some(pending) = self.pending_settings.as_mut().and_then(VecDeque::back_mut) {
+            apply(pending);
+        }
+    }
+
+    /// Start again without the state eviction took: the HPACK table is out
+    /// of step with the peer's encoder, and the limits, windows and
+    /// outstanding SETTINGS are unknown.
+    fn lose_state(&mut self) {
+        self.table.mark_lost();
+        self.forget_limits();
+        self.pending_settings = None;
+        self.windows = None;
+    }
+
+    /// The peer's acknowledged SETTINGS set these limits (RFC 9113 section
+    /// 6.5.3); once the peer lost which of its SETTINGS are outstanding, a
+    /// later ACK may change them unseen.
+    fn forget_limits(&mut self) {
+        self.peer_table_limit = None;
+        self.peer_max_frame_size = None;
+    }
+
+    /// Whether this direction holds a loss of `kind` for its absent peer.
+    fn peer_lost(&self, kind: Lost) -> bool {
+        match kind {
+            Lost::Body => self.peer_body_lost,
+            Lost::State => self.peer_state_lost,
+        }
+    }
+
+    fn peer_lost_mut(&mut self, kind: Lost) -> &mut bool {
+        match kind {
+            Lost::Body => &mut self.peer_body_lost,
+            Lost::State => &mut self.peer_state_lost,
         }
     }
 }
@@ -380,12 +461,12 @@ impl StateValue for Http2Direction {
                     .as_ref()
                     .map_or(0, |pending| pending.bytes.capacity()),
             )
-            .saturating_add(self.windows.state_bytes())
-            .saturating_add(
-                self.pending_settings
+            .saturating_add(self.windows.as_ref().map_or(0, Windows::state_bytes))
+            .saturating_add(self.pending_settings.as_ref().map_or(0, |pending| {
+                pending
                     .capacity()
-                    .saturating_mul(size_of::<PendingSettings>()),
-            )
+                    .saturating_mul(size_of::<PendingSettings>())
+            }))
     }
 }
 
@@ -422,10 +503,20 @@ struct Body {
     total: usize,
     /// END_STREAM arrived for this direction.
     complete: bool,
-    /// The body exceeded [`MAX_BODY_BYTES`] and is not retained.
-    dropped: bool,
+    /// Why the body is not retained, if it is not.
+    failure: Option<BodyFailure>,
     /// Fragment metadata was dropped past [`MAX_BODY_FRAGMENTS`].
     truncated: bool,
+}
+
+/// Why a stream body is not reassembled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BodyFailure {
+    /// The body exceeded [`MAX_BODY_BYTES`].
+    TooLarge,
+    /// Earlier octets of the body never reached it, so the rest is a
+    /// suffix (RFC 9113 section 6.1).
+    Lost,
 }
 
 impl Body {
@@ -440,7 +531,7 @@ impl Body {
     /// that would arrive later are a suffix, so the completing frame must
     /// report the loss instead of assembling a truncated-looking body.
     fn mark_lost(&mut self) {
-        self.dropped = true;
+        self.failure = Some(BodyFailure::Lost);
         self.truncated = false;
         self.total = 0;
         self.fragment_count = 0;
@@ -485,7 +576,9 @@ impl Http2Stream {
     fn unfinished_mask(&self) -> u8 {
         let mut mask = 0_u8;
         for (index, body) in self.bodies.iter().enumerate() {
-            if body.complete || (!body.dropped && body.total == 0 && body.fragments.is_empty()) {
+            if body.complete
+                || (body.failure.is_none() && body.total == 0 && body.fragments.is_empty())
+            {
                 continue;
             }
             let Some(bit) = 1_u8.checked_shl(u32::try_from(index).unwrap_or(u32::MAX)) else {
@@ -556,6 +649,18 @@ impl StateValue for Http2Streams {
 }
 
 impl Http2Streams {
+    /// Whether the table holds an unfinished body of `direction`, or a
+    /// marker that one was lost.
+    fn holds_bodies(&self, direction: u8) -> bool {
+        let bit = if direction & 1 == 0 { 0b01 } else { 0b10 };
+        self.lost_overflow
+            || self.lost_streams.iter().any(|&(_, mask)| mask & bit != 0)
+            || self
+                .streams
+                .iter()
+                .any(|stream| stream.unfinished_mask() & bit != 0)
+    }
+
     fn find(&mut self, stream_id: u32) -> Option<&mut Http2Stream> {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
@@ -692,14 +797,9 @@ pub(crate) struct FragmentResult {
 /// One DATA frame's effect on the stream.
 #[derive(Debug)]
 pub(crate) struct DataOutcome {
-    /// Connection window before this frame's bytes.
-    pub(crate) connection_before: i32,
-    /// Connection window after this frame's bytes.
-    pub(crate) connection_after: i32,
-    /// Stream window before this frame's bytes.
-    pub(crate) stream_before: i32,
-    /// Stream window after this frame's bytes.
-    pub(crate) stream_after: i32,
+    /// The connection and stream windows around this frame's bytes, unless
+    /// eviction lost them.
+    pub(crate) windows: Option<WindowChange>,
     /// The body fragments to show on the completing frame.
     pub(crate) fragments: Vec<BodyFragmentView>,
     /// DATA frames that carried at least one octet.
@@ -708,12 +808,25 @@ pub(crate) struct DataOutcome {
     pub(crate) data: Option<Vec<u8>>,
     /// Total body octets retained.
     pub(crate) total: usize,
-    /// The body exceeded [`MAX_BODY_BYTES`] and is not retained.
-    pub(crate) dropped: bool,
+    /// Why the body is not reassembled, if it is not.
+    pub(crate) failure: Option<BodyFailure>,
     /// Fragment metadata was dropped past [`MAX_BODY_FRAGMENTS`].
     pub(crate) truncated: bool,
     /// A stream was evicted to make room for this one.
     pub(crate) evicted: bool,
+}
+
+/// Flow-control windows before and after one DATA frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowChange {
+    /// Connection window before this frame's bytes.
+    pub(crate) connection_before: i32,
+    /// Connection window after this frame's bytes.
+    pub(crate) connection_after: i32,
+    /// Stream window before this frame's bytes.
+    pub(crate) stream_before: i32,
+    /// Stream window after this frame's bytes.
+    pub(crate) stream_after: i32,
 }
 
 /// One body fragment as the field tree shows it.
@@ -740,28 +853,205 @@ pub(crate) struct Http2RequestInfo {
     pub(crate) time: Option<Timestamp>,
 }
 
-/// Forget every HTTP/2 entry of one TCP conversation.
+/// What an evicted HTTP/2 direction can no longer show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lost {
+    /// The prefix of a body in progress (RFC 9113 section 6.1).
+    Body,
+    /// The direction's own state: its HPACK table (RFC 7541 section 2.2),
+    /// the limits and flow-control windows its peer set (RFC 9113 sections
+    /// 6.5.2 and 6.9), and which of its SETTINGS await an ACK.
+    State,
+}
+
+/// Losses of directions evicted with no HTTP/2 state of their conversation
+/// left to carry them.
 ///
-/// A SYN with a new initial sequence number on a known tuple starts a new
-/// connection (RFC 9293 section 3.4.1). That connection has its own preface,
-/// HPACK contexts and streams (RFC 9113 section 3.4, RFC 7541 section 2.2),
-/// so nothing kept for the old one may decode its frames.
-pub(super) fn forget_conversation(
-    budget: &mut Budget,
-    directions: &mut StateStore<Http2Key, Http2Direction>,
-    streams: &mut StateStore<ConversationKey, Http2Streams>,
-    conversation: ConversationKey,
-) {
-    for direction in 0..=1 {
-        directions.take_for_conversation(
-            budget,
-            &Http2Key {
-                conversation,
-                direction,
-            },
-        );
+/// The budget can evict every HTTP/2 entry, so a loss held only by evicted
+/// entries would vanish with them: a later DATA frame could complete a body
+/// from its suffix, and a direction started again would decode with an
+/// empty table and default limits as if its connection had just opened. An
+/// evicted loss moves to a stored direction of the same conversation; with
+/// none stored it is kept here, outside the budget, in a fixed number of
+/// slots per [`Lost`] kind. When they run out, the record forgets the keys
+/// it holds and notes how many TCP handshakes had completed. From then on, a
+/// direction that starts with neither direction of its conversation stored
+/// takes that loss, unless its connection completed its handshake after the
+/// overflow: the handshake cleared what the tuple held, and the record has
+/// kept every loss since. That is conservative but never forgets a loss.
+#[derive(Debug, Default)]
+pub(super) struct LostDirections {
+    bodies: LostKeys,
+    states: LostKeys,
+    /// TCP handshakes completed so far, saturating.
+    handshakes: u32,
+}
+
+impl LostDirections {
+    fn keys(&self, lost: Lost) -> &LostKeys {
+        match lost {
+            Lost::Body => &self.bodies,
+            Lost::State => &self.states,
+        }
     }
-    streams.take_for_conversation(budget, &conversation);
+
+    fn keys_mut(&mut self, lost: Lost) -> &mut LostKeys {
+        match lost {
+            Lost::Body => &mut self.bodies,
+            Lost::State => &mut self.states,
+        }
+    }
+
+    fn record(&mut self, lost: Lost, key: Http2Key) {
+        let handshakes = self.handshakes;
+        self.keys_mut(lost).record(key, handshakes);
+    }
+
+    /// Whether `key` lost `lost`. The record moves to the caller unless
+    /// `keep`: a direction that will not be stored leaves it for its next
+    /// start.
+    fn claim(&mut self, lost: Lost, key: Http2Key, keep: bool) -> bool {
+        self.keys_mut(lost).claim(key, keep)
+    }
+
+    /// Whether the record may have forgotten a `lost` of a conversation
+    /// whose connection completed handshake number `opened`, or with no
+    /// stored handshake.
+    fn may_have_forgotten(&self, lost: Lost, opened: Option<u32>) -> bool {
+        self.keys(lost).may_have_forgotten(opened)
+    }
+
+    #[cfg(test)]
+    fn contains(&self, lost: Lost, key: Http2Key) -> bool {
+        self.keys(lost).keys.contains(&key)
+    }
+
+    #[cfg(test)]
+    fn overflowed(&self, lost: Lost) -> bool {
+        self.keys(lost).overflowed_at.is_some()
+    }
+
+    /// The number of a handshake completing now.
+    pub(super) fn handshakes(&self) -> u32 {
+        self.handshakes
+    }
+
+    /// A new connection on `conversation` completed its handshake, so
+    /// nothing of an earlier connection continues in it.
+    fn open(&mut self, conversation: ConversationKey) {
+        self.bodies.forget(conversation);
+        self.states.forget(conversation);
+        self.handshakes = self.handshakes.saturating_add(1);
+    }
+}
+
+/// One [`Lost`] kind of [`LostDirections`].
+#[derive(Debug, Default)]
+struct LostKeys {
+    keys: VecDeque<Http2Key>,
+    /// The handshake count when the slots last ran out.
+    overflowed_at: Option<u32>,
+}
+
+impl LostKeys {
+    fn record(&mut self, key: Http2Key, handshakes: u32) {
+        if self.keys.contains(&key) {
+            return;
+        }
+        if self.keys.len() >= MAX_LOST_DIRECTIONS {
+            self.keys = VecDeque::new();
+            self.overflowed_at = Some(handshakes);
+        }
+        self.keys.push_back(key);
+    }
+
+    /// A saturated handshake count can no longer order an overflow after a
+    /// handshake.
+    fn may_have_forgotten(&self, opened: Option<u32>) -> bool {
+        self.overflowed_at
+            .is_some_and(|at| at == u32::MAX || opened.is_none_or(|handshake| handshake < at))
+    }
+
+    fn claim(&mut self, key: Http2Key, keep: bool) -> bool {
+        if keep {
+            return self.keys.contains(&key);
+        }
+        let Some(index) = self.keys.iter().position(|&lost| lost == key) else {
+            return false;
+        };
+        self.keys.remove(index);
+        true
+    }
+
+    fn forget(&mut self, conversation: ConversationKey) {
+        self.keys.retain(|key| key.conversation != conversation);
+    }
+}
+
+/// Take one direction's state, or start it from what remains of its
+/// conversation: the loss `lost` or its peer kept for it, and the bodies
+/// `streams`, its stream table, still holds for it; see
+/// [`SessionState::http2_take_direction`]. A caller that has taken the table
+/// out of the store passes it here, since the store no longer shows it.
+/// `opened` is [`SessionState::tcp_opened`] for the conversation.
+fn take_direction(
+    http2: &mut StateStore<Http2Direction>,
+    budget: &mut Budget,
+    lost: &mut LostDirections,
+    key: Http2Key,
+    streams: Option<&Http2Streams>,
+    opened: Option<u32>,
+) -> Http2Direction {
+    match http2.take_with(budget, &key) {
+        Some(direction) => direction,
+        None => start_direction(http2, lost, key, streams, opened, budget.suspended()),
+    }
+}
+
+/// Start `key` from what remains of its conversation; see
+/// [`take_direction`]. The losses it takes stay recorded while `keep`, for
+/// a direction that will not be stored.
+fn start_direction(
+    http2: &StateStore<Http2Direction>,
+    lost: &mut LostDirections,
+    key: Http2Key,
+    streams: Option<&Http2Streams>,
+    opened: Option<u32>,
+    keep: bool,
+) -> Http2Direction {
+    let peer = http2.peek(&key.peer());
+    // With its peer absent, this direction also takes the peer's recorded
+    // loss, which a later overflow of the record would otherwise forget.
+    // If the record forgot keys, either direction may have lost it.
+    let mut claim = |kind: Lost| {
+        let recorded = lost.claim(kind, key, keep);
+        match peer {
+            Some(peer) => (recorded || peer.peer_lost(kind), false),
+            None => {
+                let forgotten = lost.may_have_forgotten(kind, opened);
+                (
+                    recorded || forgotten,
+                    lost.claim(kind, key.peer(), keep) || forgotten,
+                )
+            }
+        }
+    };
+    let (body_lost, peer_body_lost) = claim(Lost::Body);
+    let (state_lost, peer_state_lost) = claim(Lost::State);
+    let mut direction = Http2Direction {
+        body_lost,
+        stored_bodies: streams.is_some_and(|streams| streams.holds_bodies(key.direction)),
+        peer_body_lost,
+        peer_state_lost,
+        ..Http2Direction::default()
+    };
+    if state_lost {
+        direction.lose_state();
+    }
+    if peer_state_lost || peer.is_some_and(|peer| peer.pending_settings.is_none()) {
+        direction.forget_limits();
+    }
+    direction
 }
 
 impl SessionState {
@@ -788,10 +1078,171 @@ impl SessionState {
             };
             if let Some(mut state) = self.http2.take_with(&mut self.budget, &key) {
                 state.body_lost |= state.stored_bodies;
-                self.http2.put_with(&mut self.budget, key, state);
+                self.http2_put_direction(key, state);
             }
         }
         Http2Streams::default()
+    }
+
+    /// Take one direction's state, or start it.
+    ///
+    /// The shared order can evict a direction while its conversation's
+    /// stream table stays, and the [`Http2Direction::stored_bodies`] marker
+    /// goes with the direction. A started direction therefore takes the
+    /// marker from the bodies the table still holds for it, so losing the
+    /// table later still fails them.
+    fn http2_take_direction(&mut self, key: Http2Key) -> Http2Direction {
+        let opened = self.tcp_opened(key.conversation);
+        let Self {
+            http2,
+            http2_streams,
+            http2_lost,
+            budget,
+            ..
+        } = self;
+        take_direction(
+            http2,
+            budget,
+            http2_lost,
+            key,
+            http2_streams.peek(&key.conversation),
+            opened,
+        )
+    }
+
+    /// Store a direction; if the budget cannot keep it, the body loss it
+    /// carries is handed on as for an eviction.
+    fn http2_put_direction(&mut self, key: Http2Key, direction: Http2Direction) {
+        if let Err(direction) = self.put_or_return(key, direction)
+            && self.http2_retains()
+        {
+            self.http2_direction_lost(key, &direction);
+        }
+    }
+
+    /// Store a stream table; if the budget cannot keep it, its unfinished
+    /// bodies are lost as for an eviction.
+    fn http2_put_streams(&mut self, conversation: ConversationKey, streams: Http2Streams) {
+        if let Err(streams) = self.put_or_return(conversation, streams)
+            && self.http2_retains()
+        {
+            self.http2_streams_lost(conversation, &streams);
+        }
+    }
+
+    /// Whether a value the budget did not keep was lost, rather than kept
+    /// out by a zero limit or a suspended state, which retain nothing on
+    /// purpose.
+    fn http2_retains(&self) -> bool {
+        self.budget.limit() > 0 && !self.budget.suspended()
+    }
+
+    /// Evict the direction stamped `stamp` for the budget, handing on the
+    /// body loss it carries.
+    pub(super) fn http2_evict_direction(&mut self, stamp: u64) {
+        if let Some((key, direction)) = self.http2.take_stamped(&mut self.budget, stamp) {
+            self.http2_direction_lost(key, &direction);
+        }
+    }
+
+    /// Evict the stream table stamped `stamp` for the budget; each
+    /// direction it held unfinished or lost bodies for has lost their
+    /// prefix.
+    pub(super) fn http2_evict_streams(&mut self, stamp: u64) {
+        if let Some((conversation, streams)) =
+            self.http2_streams.take_stamped(&mut self.budget, stamp)
+        {
+            self.http2_streams_lost(conversation, &streams);
+        }
+    }
+
+    /// The direction `key` left the store: its state is lost, and so are
+    /// the losses it carried.
+    fn http2_direction_lost(&mut self, key: Http2Key, direction: &Http2Direction) {
+        self.http2_keep_loss(Lost::State, key);
+        if direction.peer_state_lost {
+            self.http2_keep_loss(Lost::State, key.peer());
+        }
+        if direction.body_lost {
+            self.http2_keep_loss(Lost::Body, key);
+        }
+        if direction.peer_body_lost {
+            self.http2_keep_loss(Lost::Body, key.peer());
+        }
+    }
+
+    fn http2_streams_lost(&mut self, conversation: ConversationKey, streams: &Http2Streams) {
+        for direction in 0..=1 {
+            if streams.holds_bodies(direction) {
+                self.http2_keep_loss(
+                    Lost::Body,
+                    Http2Key {
+                        conversation,
+                        direction,
+                    },
+                );
+            }
+        }
+    }
+
+    /// End the HTTP/2 state of a connection a SYN ended.
+    ///
+    /// A new connection has its own preface, HPACK contexts and streams
+    /// (RFC 9113 section 3.4, RFC 7541 section 2.2), so nothing kept for the
+    /// old one may decode its frames. A late or duplicate SYN can end a
+    /// connection that goes on, though, so the state of each direction and
+    /// every body it held unfinished or lost stay lost in
+    /// [`LostDirections`] until the handshake of a new connection confirms
+    /// it; see [`Self::http2_open_connection`].
+    pub(super) fn http2_end_connection(&mut self, conversation: ConversationKey) {
+        let streams = self
+            .http2_streams
+            .take_for_conversation(&mut self.budget, &conversation);
+        let directions = [0, 1].map(|direction| {
+            let key = Http2Key {
+                conversation,
+                direction,
+            };
+            (
+                key,
+                self.http2.take_for_conversation(&mut self.budget, &key),
+            )
+        });
+        if let Some(streams) = streams {
+            self.http2_streams_lost(conversation, &streams);
+        }
+        for (key, direction) in directions {
+            if let Some(direction) = direction {
+                self.http2_direction_lost(key, &direction);
+            }
+        }
+    }
+
+    /// Forget the losses of a conversation whose new connection completed
+    /// its handshake: nothing of the old connection continues.
+    pub(super) fn http2_open_connection(&mut self, conversation: ConversationKey) {
+        self.http2_lost.open(conversation);
+    }
+
+    /// Keep `key`'s loss of `kind` in what remains of its conversation:
+    /// the direction itself, its peer, or [`LostDirections`].
+    ///
+    /// A stored direction that lost its state already started again
+    /// without it, from the record or its peer, so only a body loss
+    /// changes it.
+    fn http2_keep_loss(&mut self, kind: Lost, key: Http2Key) {
+        if let Some(direction) = self.http2.peek_mut(&key) {
+            if kind == Lost::Body {
+                direction.body_lost = true;
+            }
+        } else if let Some(peer) = self.http2.peek_mut(&key.peer()) {
+            *peer.peer_lost_mut(kind) = true;
+            if kind == Lost::State {
+                peer.forget_limits();
+            }
+        } else {
+            self.http2_lost.record(kind, key);
+        }
     }
 
     /// Whether either direction of a conversation has HTTP/2 state.
@@ -813,14 +1264,16 @@ impl SessionState {
     }
 
     /// Mark a conversation as HTTP/2 when its preface is decoded.
+    ///
+    /// The preface clears no body loss. A retransmitted or replayed first
+    /// segment carries the same octets after a later loss, so only a
+    /// completed TCP handshake marks where a connection starts.
     pub(crate) fn http2_mark(&mut self, key: Http2Key) {
-        if self.budget.suspended() {
+        if self.budget.suspended() || self.http2.contains_key(&key) {
             return;
         }
-        if !self.http2.contains_key(&key) {
-            self.http2
-                .put_with(&mut self.budget, key, Http2Direction::default());
-        }
+        let direction = self.http2_take_direction(key);
+        self.http2_put_direction(key, direction);
     }
 
     /// Buffer one header-block fragment and decode the block at END_HEADERS.
@@ -844,10 +1297,7 @@ impl SessionState {
         fragment: &[u8],
         end_headers: bool,
     ) -> FragmentResult {
-        let mut direction = self
-            .http2
-            .take_with(&mut self.budget, &key)
-            .unwrap_or_default();
+        let mut direction = self.http2_take_direction(key);
         let mut unexpected = false;
         let mut overflow = false;
         // A block already exceeded the bound, so none of its fragments may
@@ -863,7 +1313,7 @@ impl SessionState {
                 }
                 _ => unexpected = true,
             }
-            self.http2.put_with(&mut self.budget, key, direction);
+            self.http2_put_direction(key, direction);
             return FragmentResult {
                 block: None,
                 unexpected,
@@ -885,7 +1335,7 @@ impl SessionState {
                 if !open {
                     direction.pending = None;
                     direction.table.mark_lost();
-                    self.http2.put_with(&mut self.budget, key, direction);
+                    self.http2_put_direction(key, direction);
                     return FragmentResult {
                         block: None,
                         unexpected: true,
@@ -952,7 +1402,7 @@ impl SessionState {
                     block = Some(crate::decode::http2::hpack::decode_block(
                         &bytes,
                         &mut direction.table,
-                        direction.peer_table_limit,
+                        direction.peer_table_limit.unwrap_or(MAX_TABLE_SIZE),
                     ));
                     start = Some(started);
                 }
@@ -988,7 +1438,7 @@ impl SessionState {
             // decoder; later dynamic references cannot be trusted.
             direction.table.mark_lost();
         }
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.http2_put_direction(key, direction);
         FragmentResult {
             block,
             unexpected,
@@ -1004,12 +1454,9 @@ impl SessionState {
     /// bounded outstanding queue until [`Self::http2_settings_ack`] matches
     /// it.
     pub(crate) fn http2_settings_frame(&mut self, key: Http2Key) {
-        let mut direction = self
-            .http2
-            .take_with(&mut self.budget, &key)
-            .unwrap_or_default();
+        let mut direction = self.http2_take_direction(key);
         direction.last_settings_discarded = !direction.push_pending_settings();
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.http2_put_direction(key, direction);
     }
 
     /// Mark a direction's HPACK table out of step after a skipped frame.
@@ -1018,13 +1465,10 @@ impl SessionState {
     /// carried table mutations, so later dynamic references cannot be
     /// resolved (RFC 7541 section 2.2). A pending block is dropped with it.
     pub(crate) fn http2_mark_table_lost(&mut self, key: Http2Key) {
-        let mut direction = self
-            .http2
-            .take_with(&mut self.budget, &key)
-            .unwrap_or_default();
+        let mut direction = self.http2_take_direction(key);
         direction.table.mark_lost();
         direction.pending = None;
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.http2_put_direction(key, direction);
     }
 
     /// Abandon a direction's open header block after its frames were lost.
@@ -1035,18 +1479,15 @@ impl SessionState {
     /// block was open; a direction with neither an open block nor a
     /// discarding marker is returned unchanged.
     pub(crate) fn http2_interrupt_pending(&mut self, key: Http2Key) -> bool {
-        let mut direction = self
-            .http2
-            .take_with(&mut self.budget, &key)
-            .unwrap_or_default();
+        let mut direction = self.http2_take_direction(key);
         if direction.pending.is_none() && direction.discarding.is_none() {
-            self.http2.put_with(&mut self.budget, key, direction);
+            self.http2_put_direction(key, direction);
             return false;
         }
         direction.pending = None;
         direction.discarding = None;
         direction.table.mark_lost();
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.http2_put_direction(key, direction);
         true
     }
 
@@ -1058,12 +1499,9 @@ impl SessionState {
     /// released, so a later END_STREAM reports an incomplete body instead of
     /// assembling the visible fragments as if they were contiguous.
     pub(crate) fn http2_abandon_bodies(&mut self, key: Http2Key) {
-        let mut direction = self
-            .http2
-            .take_with(&mut self.budget, &key)
-            .unwrap_or_default();
+        let mut direction = self.http2_take_direction(key);
         direction.body_lost = true;
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.http2_put_direction(key, direction);
         let mut streams = self.http2_take_streams(key.conversation);
         for stream in &mut streams.streams {
             let Some(body) = stream.bodies.get_mut(usize::from(key.direction & 1)) else {
@@ -1071,8 +1509,7 @@ impl SessionState {
             };
             body.mark_lost();
         }
-        self.http2_streams
-            .put_with(&mut self.budget, key.conversation, streams);
+        self.http2_put_streams(key.conversation, streams);
     }
 
     /// Fail one stream's body in one direction after its DATA frame was cut.
@@ -1083,19 +1520,23 @@ impl SessionState {
         let mut streams = self.http2_take_streams(key.conversation);
         // The failed body is stored state too: losing the table must not
         // let the stream's later DATA complete from a suffix.
-        let mut direction = self
-            .http2
-            .take_with(&mut self.budget, &key)
-            .unwrap_or_default();
+        let opened = self.tcp_opened(key.conversation);
+        let mut direction = take_direction(
+            &mut self.http2,
+            &mut self.budget,
+            &mut self.http2_lost,
+            key,
+            Some(&streams),
+            opened,
+        );
         direction.stored_bodies = true;
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.http2_put_direction(key, direction);
         if let (Some(stream), _) = streams.find_or_insert(stream_id)
             && let Some(body) = stream.bodies.get_mut(usize::from(key.direction & 1))
         {
             body.mark_lost();
         }
-        self.http2_streams
-            .put_with(&mut self.budget, key.conversation, streams);
+        self.http2_put_streams(key.conversation, streams);
     }
 
     /// Apply the values of the acknowledged SETTINGS frame.
@@ -1107,31 +1548,28 @@ impl SessionState {
     /// section 6.3) and SETTINGS_MAX_FRAME_SIZE (RFC 9113 section 6.5.2)
     /// then bound the blocks and frames this direction sends.
     pub(crate) fn http2_settings_ack(&mut self, key: Http2Key) {
-        let peer = Http2Key {
-            conversation: key.conversation,
-            direction: 1_u8.saturating_sub(key.direction.min(1)),
-        };
+        let peer = key.peer();
         let Some(mut settings) = self.http2.take_with(&mut self.budget, &peer) else {
             return;
         };
-        let acknowledged = settings.pending_settings.pop_front();
+        let acknowledged = settings
+            .pending_settings
+            .as_mut()
+            .and_then(VecDeque::pop_front);
         if acknowledged.is_none() && settings.discarded_settings > 0 {
             // RFC 9113 section 6.5: this ACK acknowledges a frame whose
             // values were dropped past the queue cap, so it consumes the
             // count and applies nothing.
             settings.discarded_settings = settings.discarded_settings.saturating_sub(1);
         }
-        self.http2.put_with(&mut self.budget, peer, settings);
+        self.http2_put_direction(peer, settings);
         let Some(acknowledged) = acknowledged else {
             return;
         };
         if acknowledged.header_table_size.is_none() && acknowledged.max_frame_size.is_none() {
             return;
         }
-        let mut direction = self
-            .http2
-            .take_with(&mut self.budget, &key)
-            .unwrap_or_default();
+        let mut direction = self.http2_take_direction(key);
         if let Some(value) = acknowledged.header_table_size {
             let limit = usize::try_from(value)
                 .unwrap_or(MAX_TABLE_SIZE)
@@ -1144,14 +1582,14 @@ impl SessionState {
                 // encoder already shrank below the new maximum owes nothing.
                 direction.table.require_size_update();
             }
-            direction.peer_table_limit = limit;
+            direction.peer_table_limit = Some(limit);
         }
         if let Some(value) = acknowledged.max_frame_size
             && (DEFAULT_MAX_FRAME_SIZE..=MAX_MAX_FRAME_SIZE).contains(&value)
         {
-            direction.peer_max_frame_size = value;
+            direction.peer_max_frame_size = Some(value);
         }
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.http2_put_direction(key, direction);
     }
 
     /// Record one SETTINGS value.
@@ -1165,10 +1603,7 @@ impl SessionState {
     /// data it sends (RFC 9113 section 6.9.2). The header table size stays
     /// queued until the frame is acknowledged (RFC 9113 section 6.5.3).
     pub(crate) fn http2_settings(&mut self, key: Http2Key, id: u16, value: u32) {
-        let peer = Http2Key {
-            conversation: key.conversation,
-            direction: 1_u8.saturating_sub(key.direction.min(1)),
-        };
+        let peer = key.peer();
         match id {
             1 => {
                 let capped = u32::try_from(
@@ -1177,48 +1612,24 @@ impl SessionState {
                         .min(MAX_TABLE_SIZE),
                 )
                 .unwrap_or(u32::MAX);
-                let mut direction = self
-                    .http2
-                    .take_with(&mut self.budget, &key)
-                    .unwrap_or_default();
-                if !direction.last_settings_discarded {
-                    if direction.pending_settings.is_empty() {
-                        // A caller that recorded no frame boundary still
-                        // queues this value so a later ACK can activate it.
-                        direction.push_pending_settings();
-                    }
-                    if let Some(pending) = direction.pending_settings.back_mut() {
-                        pending.header_table_size = Some(capped);
-                    }
-                }
-                self.http2.put_with(&mut self.budget, key, direction);
+                let mut direction = self.http2_take_direction(key);
+                direction.pend_setting(|pending| pending.header_table_size = Some(capped));
+                self.http2_put_direction(key, direction);
             }
             4 => {
-                let mut direction = self
-                    .http2
-                    .take_with(&mut self.budget, &peer)
-                    .unwrap_or_default();
-                let window = i32::try_from(value).unwrap_or(i32::MAX);
-                direction.windows.set_initial_stream_window(window);
-                self.http2.put_with(&mut self.budget, peer, direction);
+                let mut direction = self.http2_take_direction(peer);
+                if let Some(windows) = &mut direction.windows {
+                    windows.set_initial_stream_window(i32::try_from(value).unwrap_or(i32::MAX));
+                }
+                self.http2_put_direction(peer, direction);
             }
             5 => {
                 // RFC 9113 section 6.5.2: a value outside 16384..=16777215 is
                 // a connection error, so it is kept but not applied by the
                 // ACK.
-                let mut direction = self
-                    .http2
-                    .take_with(&mut self.budget, &key)
-                    .unwrap_or_default();
-                if !direction.last_settings_discarded {
-                    if direction.pending_settings.is_empty() {
-                        direction.push_pending_settings();
-                    }
-                    if let Some(pending) = direction.pending_settings.back_mut() {
-                        pending.max_frame_size = Some(value);
-                    }
-                }
-                self.http2.put_with(&mut self.budget, key, direction);
+                let mut direction = self.http2_take_direction(key);
+                direction.pend_setting(|pending| pending.max_frame_size = Some(value));
+                self.http2_put_direction(key, direction);
             }
             _ => {}
         }
@@ -1228,13 +1639,18 @@ impl SessionState {
     ///
     /// This is the acknowledged SETTINGS_MAX_FRAME_SIZE announced by the
     /// opposite direction, or the 16384 default before any (RFC 9113 section
-    /// 6.5.2).
+    /// 6.5.2). Once eviction lost it, only the largest value a setting may
+    /// take bounds the frames.
     pub(crate) fn http2_peer_max_frame_size(&mut self, key: Http2Key) -> u32 {
-        self.http2
-            .get_with(&mut self.budget, &key)
-            .map_or(DEFAULT_MAX_FRAME_SIZE, |direction| {
-                direction.peer_max_frame_size
-            })
+        let limit = match self.http2.get_with(&mut self.budget, &key) {
+            Some(direction) => direction.peer_max_frame_size,
+            None => {
+                let opened = self.tcp_opened(key.conversation);
+                start_direction(&self.http2, &mut self.http2_lost, key, None, opened, true)
+                    .peer_max_frame_size
+            }
+        };
+        limit.unwrap_or(MAX_MAX_FRAME_SIZE)
     }
 
     /// Account one DATA frame and retain its body fragment.
@@ -1250,36 +1666,45 @@ impl SessionState {
         // Taken first, so a lost table has failed this direction's bodies
         // before `body_lost` is read below.
         let mut streams = self.http2_take_streams(key.conversation);
-        let mut direction = self
-            .http2
-            .take_with(&mut self.budget, &key)
-            .unwrap_or_default();
-        direction.windows.begin_frame(file);
-        let connection_before = direction.windows.snapshot_connection;
-        let stream_before = direction.windows.snapshot_stream(stream_id);
-        let length = i32::try_from(flow_length).unwrap_or(i32::MAX);
-        // RFC 9113 section 6.9.1: sending DATA consumes the sender's
-        // connection and stream windows, and section 6.1 charges the entire
-        // frame payload, padding included, so the persistent deltas debit.
-        direction.windows.add_connection(-length);
-        direction.windows.add_stream(stream_id, -length);
-        let connection_after = connection_before.saturating_sub(length);
-        let stream_after = stream_before.saturating_sub(length);
+        let opened = self.tcp_opened(key.conversation);
+        let mut direction = take_direction(
+            &mut self.http2,
+            &mut self.budget,
+            &mut self.http2_lost,
+            key,
+            Some(&streams),
+            opened,
+        );
+        let windows = direction.windows.as_mut().map(|windows| {
+            windows.begin_frame(file);
+            let connection_before = windows.snapshot_connection;
+            let stream_before = windows.snapshot_stream(stream_id);
+            let length = i32::try_from(flow_length).unwrap_or(i32::MAX);
+            // RFC 9113 section 6.9.1: sending DATA consumes the sender's
+            // connection and stream windows, and section 6.1 charges the
+            // entire frame payload, padding included, so the persistent
+            // deltas debit.
+            windows.add_connection(-length);
+            windows.add_stream(stream_id, -length);
+            WindowChange {
+                connection_before,
+                connection_after: connection_before.saturating_sub(length),
+                stream_before,
+                stream_after: stream_before.saturating_sub(length),
+            }
+        });
         let body_lost = direction.body_lost;
         direction.stored_bodies |= !data.is_empty();
-        self.http2.put_with(&mut self.budget, key, direction);
+        self.http2_put_direction(key, direction);
 
         let (stream, evicted) = streams.find_or_insert(stream_id);
         let mut outcome = DataOutcome {
-            connection_before,
-            connection_after,
-            stream_before,
-            stream_after,
+            windows,
             fragments: Vec::new(),
             fragment_count: 0,
             data: None,
             total: 0,
-            dropped: false,
+            failure: None,
             truncated: false,
             evicted,
         };
@@ -1290,17 +1715,13 @@ impl SessionState {
                 body.reset();
             }
             if body_lost {
-                body.dropped = true;
-                body.bytes.clear();
-                body.fragments.clear();
-                body.total = 0;
-                body.fragment_count = 0;
+                body.mark_lost();
             }
-            if !body.dropped {
+            if body.failure.is_none() {
                 let offset = body.total;
                 let next = offset.saturating_add(data.len());
                 if next > MAX_BODY_BYTES {
-                    body.dropped = true;
+                    body.failure = Some(BodyFailure::TooLarge);
                     body.fragments.clear();
                     body.bytes.clear();
                     body.bytes.shrink_to_fit();
@@ -1324,12 +1745,12 @@ impl SessionState {
                 }
             }
             outcome.total = body.total;
-            outcome.dropped = body.dropped;
+            outcome.failure = body.failure;
             outcome.fragment_count = body.fragment_count;
             outcome.truncated = body.truncated;
             if end_stream {
                 body.complete = true;
-                if !body.dropped {
+                if body.failure.is_none() {
                     // The views are built once, on the frame that prints
                     // them; a partial frame only appends its bytes.
                     outcome.fragments = body
@@ -1346,12 +1767,12 @@ impl SessionState {
                 }
             }
         }
-        self.http2_streams
-            .put_with(&mut self.budget, key.conversation, streams);
+        self.http2_put_streams(key.conversation, streams);
         outcome
     }
 
-    /// Account one WINDOW_UPDATE and return the window before and after.
+    /// Account one WINDOW_UPDATE and return the window before and after,
+    /// unless eviction lost the window.
     ///
     /// RFC 9113 section 6.9: a WINDOW_UPDATE sent by one endpoint grants send
     /// credit to its peer, so the increment belongs to the opposite
@@ -1362,30 +1783,24 @@ impl SessionState {
         stream_id: u32,
         increment: u32,
         file: u64,
-    ) -> (i32, i32) {
-        let peer = Http2Key {
-            conversation: key.conversation,
-            direction: 1_u8.saturating_sub(key.direction.min(1)),
-        };
-        let mut direction = self
-            .http2
-            .take_with(&mut self.budget, &peer)
-            .unwrap_or_default();
-        direction.windows.begin_frame(file);
-        let delta = i32::try_from(increment).unwrap_or(i32::MAX);
-        let (before, after) = if stream_id == 0 {
-            direction.windows.add_connection(delta);
-            (
-                direction.windows.snapshot_connection,
-                direction.windows.snapshot_connection.saturating_add(delta),
-            )
-        } else {
-            direction.windows.add_stream(stream_id, delta);
-            let before = direction.windows.snapshot_stream(stream_id);
-            (before, before.saturating_add(delta))
-        };
-        self.http2.put_with(&mut self.budget, peer, direction);
-        (before, after)
+    ) -> Option<(i32, i32)> {
+        let peer = key.peer();
+        let mut direction = self.http2_take_direction(peer);
+        let change = direction.windows.as_mut().map(|windows| {
+            windows.begin_frame(file);
+            let delta = i32::try_from(increment).unwrap_or(i32::MAX);
+            if stream_id == 0 {
+                windows.add_connection(delta);
+                let before = windows.snapshot_connection;
+                (before, before.saturating_add(delta))
+            } else {
+                windows.add_stream(stream_id, delta);
+                let before = windows.snapshot_stream(stream_id);
+                (before, before.saturating_add(delta))
+            }
+        });
+        self.http2_put_direction(peer, direction);
+        change
     }
 
     /// Record the request a stream carries.
@@ -1406,8 +1821,7 @@ impl SessionState {
             stream.request_time = time;
             stream.request_uri = uri;
         }
-        self.http2_streams
-            .put_with(&mut self.budget, conversation, streams);
+        self.http2_put_streams(conversation, streams);
     }
 
     /// Record the first response frame of a stream and return its request.
@@ -1432,8 +1846,7 @@ impl SessionState {
         if let Some(stream) = stream {
             stream.response_frame = frame;
         }
-        self.http2_streams
-            .put_with(&mut self.budget, conversation, streams);
+        self.http2_put_streams(conversation, streams);
         info
     }
 
@@ -1460,8 +1873,7 @@ impl SessionState {
                 }
             }
         }
-        self.http2_streams
-            .put_with(&mut self.budget, conversation, streams);
+        self.http2_put_streams(conversation, streams);
     }
 
     /// The request URI associated with a stream, for response frames.
@@ -1474,8 +1886,7 @@ impl SessionState {
         let uri = streams
             .find(stream_id)
             .and_then(|stream| stream.request_uri.clone());
-        self.http2_streams
-            .put_with(&mut self.budget, conversation, streams);
+        self.http2_put_streams(conversation, streams);
         uri
     }
 }
@@ -1556,25 +1967,29 @@ mod tests {
         let (client, _) = keys();
         let first = state.http2_data(client, data_input(b"a", 1, false, 1));
         assert_eq!(
-            (first.connection_before, first.connection_after),
-            (65535, 65534)
+            first.windows,
+            Some(window_change((65535, 65534), (65535, 65534)))
         );
         let second = state.http2_data(client, data_input(b"b", 1, false, 2));
         assert_eq!(
-            (second.connection_before, second.connection_after),
-            (65534, 65533)
+            second.windows,
+            Some(window_change((65534, 65533), (65534, 65533)))
         );
-        assert_eq!((second.stream_before, second.stream_after), (65534, 65533));
     }
 
     #[test]
     fn a_window_update_credits_the_peer_direction() {
         let mut state = SessionState::new(64 * 1024 * 1024);
         let (client, server) = keys();
-        let (before, after) = state.http2_window_update(client, 0, 100, 1);
-        assert_eq!((before, after), (65535, 65635));
+        assert_eq!(
+            state.http2_window_update(client, 0, 100, 1),
+            Some((65535, 65635))
+        );
         let data = state.http2_data(server, data_input(b"a", 1, false, 2));
-        assert_eq!(data.connection_before, 65635);
+        assert_eq!(
+            data.windows.map(|windows| windows.connection_before),
+            Some(65635)
+        );
     }
 
     #[test]
@@ -1583,11 +1998,18 @@ mod tests {
         let (client, server) = keys();
         state.http2_settings(client, 4, 1000);
         let data = state.http2_data(server, data_input(b"a", 1, false, 1));
-        assert_eq!(data.stream_before, 1000);
+        assert_eq!(
+            data.windows.map(|windows| windows.stream_before),
+            Some(1000)
+        );
         state.http2_settings(client, 4, 900);
         let next = state.http2_data(server, data_input(b"b", 1, false, 2));
         // The one octet already sent came out of the new 900 window.
-        assert_eq!((next.stream_before, next.stream_after), (899, 898));
+        assert_eq!(
+            next.windows
+                .map(|windows| (windows.stream_before, windows.stream_after)),
+            Some((899, 898))
+        );
     }
 
     #[test]
@@ -1613,6 +2035,16 @@ mod tests {
         }
     }
 
+    /// The connection and stream windows before and after one frame.
+    fn window_change(connection: (i32, i32), stream: (i32, i32)) -> WindowChange {
+        WindowChange {
+            connection_before: connection.0,
+            connection_after: connection.1,
+            stream_before: stream.0,
+            stream_after: stream.1,
+        }
+    }
+
     /// Inputs for one DATA frame on stream 1.
     fn data_input(data: &[u8], flow_length: usize, end_stream: bool, frame: u64) -> Http2Data<'_> {
         Http2Data {
@@ -1634,12 +2066,8 @@ mod tests {
         // the body keeps only the five unpadded octets.
         let outcome = state.http2_data(client, data_input(b"hello", 9, true, 1));
         assert_eq!(
-            (outcome.connection_before, outcome.connection_after),
-            (65535, 65526)
-        );
-        assert_eq!(
-            (outcome.stream_before, outcome.stream_after),
-            (65535, 65526)
+            outcome.windows,
+            Some(window_change((65535, 65526), (65535, 65526)))
         );
         assert_eq!(outcome.data.as_deref(), Some(b"hello".as_slice()));
     }
@@ -2129,7 +2557,7 @@ mod tests {
             },
         );
         assert_eq!(start.total, 1);
-        assert!(!start.dropped);
+        assert!(!start.failure.is_some());
         // The frame cap skipped bytes 2 and 3 in this direction, so the visible
         // fragments must not complete as if the body were contiguous.
         state.http2_abandon_bodies(client);
@@ -2144,7 +2572,7 @@ mod tests {
                 file: 3,
             },
         );
-        assert!(end.dropped);
+        assert!(end.failure.is_some());
         assert_eq!(end.total, 0);
         assert!(end.data.is_none());
     }
@@ -2210,7 +2638,7 @@ mod tests {
         let (client, _) = keys();
         let start = state.http2_data(client, data_input(b"A", 1, false, 1));
         assert_eq!(start.total, 1);
-        assert!(!start.dropped);
+        assert!(!start.failure.is_some());
         // One stream per slot fills the table; the last creation evicts
         // stream 1, the least recently used.
         for index in 0..MAX_STREAMS {
@@ -2241,7 +2669,10 @@ mod tests {
             },
         );
         assert!(suffix.evicted, "the recreated stream evicts another one");
-        assert!(suffix.dropped, "the missing prefix fails the body");
+        assert!(
+            suffix.failure.is_some(),
+            "the missing prefix fails the body"
+        );
         assert_eq!(suffix.total, 0);
         assert_eq!(suffix.fragment_count, 0);
         assert!(suffix.data.is_none());
@@ -2278,11 +2709,14 @@ mod tests {
         fill(&mut state, 2, 2);
         // Stream 1 returns after its first eviction: the body is failed.
         let first = state.http2_data(client, data(1, b"B", false, 1000));
-        assert!(first.dropped);
+        assert!(first.failure.is_some());
         // A second eviction of the failed, still unfinished body.
         fill(&mut state, 2000, 2000);
         let second = state.http2_data(client, data(1, b"C", true, 5000));
-        assert!(second.dropped, "the second eviction kept the loss");
+        assert!(
+            second.failure.is_some(),
+            "the second eviction kept the loss"
+        );
         assert!(second.data.is_none());
     }
 
@@ -2307,13 +2741,59 @@ mod tests {
         // Another path recreates the table before stream 1 sends again.
         state.http2_record_request(client.conversation, 3, 3, 3, None, None);
         let tail = state.http2_data(client, data(1, b"tail", true, 4));
-        assert!(tail.dropped, "the lost prefix fails the body");
+        assert!(tail.failure.is_some(), "the lost prefix fails the body");
         assert!(tail.data.is_none());
         // The server stored no body in the lost table, so its bodies are
         // whole.
         let answer = state.http2_data(server, data(3, b"ok", true, 5));
-        assert!(!answer.dropped);
+        assert!(!answer.failure.is_some());
         assert_eq!(answer.data.as_deref(), Some(&b"ok"[..]));
+    }
+
+    #[test]
+    fn a_body_stays_lost_when_its_direction_is_evicted_before_its_table() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, server) = keys();
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        // One shared order can evict the direction first; a SETTINGS frame
+        // recreates it, and the stream table is evicted after that.
+        let _ = state.http2.take_with(&mut state.budget, &client);
+        state.http2_settings_frame(client);
+        state.http2_settings_frame(server);
+        let _ = state
+            .http2_streams
+            .take_with(&mut state.budget, &client.conversation);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 2));
+        assert!(tail.failure.is_some(), "the lost prefix fails the body");
+        assert!(tail.data.is_none());
+        // The server stored no body in the lost table, so its bodies are
+        // whole.
+        let answer = state.http2_data(
+            server,
+            Http2Data {
+                stream_id: 3,
+                ..data_input(b"ok", 2, true, 3)
+            },
+        );
+        assert!(!answer.failure.is_some());
+        assert_eq!(answer.data.as_deref(), Some(&b"ok"[..]));
+    }
+
+    #[test]
+    fn an_empty_data_frame_keeps_the_marker_of_an_evicted_direction() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, _) = keys();
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        let _ = state.http2.take_with(&mut state.budget, &client);
+        // An empty DATA frame recreates the direction while its stream
+        // table is out of the store, then the table is evicted.
+        let _ = state.http2_data(client, data_input(b"", 0, false, 2));
+        let _ = state
+            .http2_streams
+            .take_with(&mut state.budget, &client.conversation);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 3));
+        assert!(tail.failure.is_some(), "the lost prefix fails the body");
+        assert!(tail.data.is_none());
     }
 
     #[test]
@@ -2336,7 +2816,571 @@ mod tests {
         let _ = state.http2_data(server, data(3, &chunk, false, 3));
         assert!(state.take_dropped());
         let tail = state.http2_data(client, data(1, b"tail", true, 4));
-        assert!(tail.dropped, "the cut prefix stays lost");
+        assert!(tail.failure.is_some(), "the cut prefix stays lost");
+    }
+
+    /// Start one direction of other conversations, oldest first, until
+    /// `gone` holds, so the budget evicts the state stored before them.
+    fn evict_until(state: &mut SessionState, mut gone: impl FnMut(&mut SessionState) -> bool) {
+        for port in 1..=u16::MAX {
+            if gone(state) {
+                break;
+            }
+            let (conversation, _) =
+                ConversationKey::ipv4([198, 51, 100, 1], port, [198, 51, 100, 2], 443);
+            state.http2_settings_frame(Http2Key {
+                conversation,
+                direction: 0,
+            });
+        }
+        assert!(gone(state), "the budget evicted the state");
+        assert!(state.take_evicted());
+    }
+
+    #[test]
+    fn a_body_stays_lost_when_its_whole_conversation_is_evicted() {
+        let mut state = SessionState::new(64 * 1024);
+        let (client, _) = keys();
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        evict_until(&mut state, |state| {
+            !state.http2.contains_key(&client)
+                && !state.http2_streams.contains_key(&client.conversation)
+        });
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 2));
+        assert!(tail.failure.is_some(), "the lost prefix fails the body");
+        assert!(tail.data.is_none());
+    }
+
+    #[test]
+    fn a_surviving_peer_keeps_the_loss_of_an_evicted_direction() {
+        let mut state = SessionState::new(64 * 1024);
+        let (client, server) = keys();
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        state.http2_settings_frame(server);
+        evict_until(&mut state, |state| {
+            !state.http2_streams.contains_key(&client.conversation)
+        });
+        assert!(!state.http2.contains_key(&client));
+        assert!(
+            state
+                .http2
+                .peek(&server)
+                .is_some_and(|server| server.peer_body_lost),
+            "the server direction holds the client's loss"
+        );
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 2));
+        assert!(tail.failure.is_some(), "the lost prefix fails the body");
+        // The server stored no body in the lost table, so its bodies are
+        // whole.
+        let answer = state.http2_data(
+            server,
+            Http2Data {
+                stream_id: 3,
+                ..data_input(b"ok", 2, true, 3)
+            },
+        );
+        assert!(!answer.failure.is_some());
+        assert_eq!(answer.data.as_deref(), Some(&b"ok"[..]));
+    }
+
+    #[test]
+    fn a_dropped_table_keeps_its_loss_when_the_direction_is_evicted() {
+        let mut state = SessionState::new(64 * 1024);
+        let (client, _) = keys();
+        let chunk = vec![0x41_u8; 40 * 1024];
+        let _ = state.http2_data(client, data_input(&chunk, chunk.len(), false, 1));
+        // The second chunk makes the stream table larger than the whole
+        // budget, so it is dropped with the body's prefix.
+        let _ = state.http2_data(client, data_input(&chunk, chunk.len(), false, 2));
+        assert!(state.take_dropped(), "the budget dropped the stream table");
+        evict_until(&mut state, |state| !state.http2.contains_key(&client));
+        let tail = state.http2_data(client, data_input(b"tail", 4, true, 3));
+        assert!(tail.failure.is_some(), "the lost prefix fails the body");
+        assert!(tail.data.is_none());
+    }
+
+    #[test]
+    fn a_full_lost_direction_record_fails_directions_without_a_peer() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        for port in 0..=u16::try_from(MAX_LOST_DIRECTIONS).unwrap_or(u16::MAX) {
+            let (conversation, _) =
+                ConversationKey::ipv4([198, 51, 100, 1], port, [198, 51, 100, 2], 443);
+            state.http2_lost.record(
+                Lost::Body,
+                Http2Key {
+                    conversation,
+                    direction: 0,
+                },
+            );
+        }
+        assert!(state.http2_lost.overflowed(Lost::Body));
+        let (client, server) = keys();
+        // A direction with nothing of its conversation left may have lost a
+        // body the record could not name.
+        let tail = state.http2_data(server, data_input(b"B", 1, true, 1));
+        assert!(tail.failure.is_some(), "the full record fails the body");
+        // An opening SYN after the overflow starts a connection the record
+        // has kept every loss of.
+        let (other, _) = ConversationKey::ipv4([192, 0, 2, 7], 40_001, [192, 0, 2, 8], 443);
+        open_connection(&mut state, other);
+        let (opened, answered) = (
+            Http2Key {
+                conversation: other,
+                direction: client.direction,
+            },
+            Http2Key {
+                conversation: other,
+                direction: server.direction,
+            },
+        );
+        state.http2_mark(opened);
+        let request = state.http2_data(opened, data_input(b"q", 1, true, 2));
+        assert!(!request.failure.is_some());
+        let answer = state.http2_data(answered, data_input(b"a", 1, true, 3));
+        assert!(!answer.failure.is_some());
+    }
+
+    #[test]
+    fn a_full_lost_direction_record_fails_the_peer_that_starts_second() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        for port in 0..=u16::try_from(MAX_LOST_DIRECTIONS).unwrap_or(u16::MAX) {
+            let (conversation, _) =
+                ConversationKey::ipv4([198, 51, 100, 1], port, [198, 51, 100, 2], 443);
+            state.http2_lost.record(
+                Lost::Body,
+                Http2Key {
+                    conversation,
+                    direction: 0,
+                },
+            );
+        }
+        let (client, server) = keys();
+        // The server starts first, so the client's later start finds a peer
+        // and must take the loss the full record could not name from it.
+        state.http2_settings_frame(server);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 1));
+        assert!(
+            tail.failure.is_some(),
+            "the full record fails the client's body"
+        );
+        assert!(tail.data.is_none());
+    }
+
+    /// Fill the lost-direction record past its slots with other
+    /// conversations.
+    fn overflow_lost_directions(state: &mut SessionState) {
+        for port in 0..=u16::try_from(MAX_LOST_DIRECTIONS).unwrap_or(u16::MAX) {
+            let (conversation, _) =
+                ConversationKey::ipv4([198, 51, 100, 1], port, [198, 51, 100, 2], 443);
+            state.http2_lost.record(
+                Lost::Body,
+                Http2Key {
+                    conversation,
+                    direction: 0,
+                },
+            );
+        }
+        assert!(state.http2_lost.overflowed(Lost::Body));
+    }
+
+    #[test]
+    fn a_peer_started_before_an_overflow_keeps_the_recorded_loss() {
+        let mut state = SessionState::new(64 * 1024);
+        let (client, server) = keys();
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        evict_until(&mut state, |state| {
+            !state.http2.contains_key(&client)
+                && !state.http2_streams.contains_key(&client.conversation)
+        });
+        assert!(state.http2_lost.contains(Lost::Body, client));
+        // The server starts first and takes the client's recorded loss, so
+        // the record overflowing afterwards cannot forget it.
+        state.http2_settings_frame(server);
+        assert!(!state.http2_lost.contains(Lost::Body, client));
+        overflow_lost_directions(&mut state);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 2));
+        assert!(tail.failure.is_some(), "the lost prefix fails the body");
+        assert!(tail.data.is_none());
+    }
+
+    /// One segment of the connection on `conversation`.
+    fn segment(
+        state: &mut SessionState,
+        conversation: ConversationKey,
+        direction: usize,
+        (sequence, acknowledgement): (u32, u32),
+        (syn, ack): (bool, bool),
+    ) {
+        let _ = state.tcp_stream(
+            conversation,
+            crate::state::TcpSegment {
+                direction,
+                sequence,
+                acknowledgement,
+                syn,
+                ack,
+                fin: false,
+                rst: false,
+            },
+            false,
+        );
+    }
+
+    /// Send the opening SYN with sequence number `isn` on `conversation`.
+    fn open_syn(state: &mut SessionState, conversation: ConversationKey, isn: u32) {
+        segment(state, conversation, 0, (isn, 0), (true, false));
+    }
+
+    /// Complete a handshake on `conversation`: the SYN and its SYN-ACK.
+    fn open_connection(state: &mut SessionState, conversation: ConversationKey) {
+        open_syn(state, conversation, 1_000);
+        segment(state, conversation, 1, (5_000, 1_001), (true, true));
+    }
+
+    #[test]
+    fn a_connection_opened_after_an_overflow_keeps_whole_bodies() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        overflow_lost_directions(&mut state);
+        let (client, server) = keys();
+        open_connection(&mut state, client.conversation);
+        // The server's SETTINGS arrive first and, through
+        // SETTINGS_INITIAL_WINDOW_SIZE, start the client direction too.
+        state.http2_settings_frame(server);
+        state.http2_settings(server, 4, 65_535);
+        state.http2_mark(client);
+        let request = state.http2_data(client, data_input(b"q", 1, true, 1));
+        assert!(!request.failure.is_some());
+        assert_eq!(request.data.as_deref(), Some(&b"q"[..]));
+        let answer = state.http2_data(server, data_input(b"a", 1, true, 2));
+        assert!(!answer.failure.is_some());
+        assert_eq!(answer.data.as_deref(), Some(&b"a"[..]));
+    }
+
+    #[test]
+    fn a_connection_opened_after_an_overflow_records_its_loss() {
+        let mut state = SessionState::new(64 * 1024);
+        overflow_lost_directions(&mut state);
+        let (client, _) = keys();
+        open_connection(&mut state, client.conversation);
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        // The connection's segments keep its TCP state in use while other
+        // conversations evict its HTTP/2 state.
+        evict_until(&mut state, |state| {
+            segment(state, client.conversation, 0, (1_001, 5_001), (false, true));
+            !state.http2.contains_key(&client)
+                && !state.http2_streams.contains_key(&client.conversation)
+        });
+        assert!(state.tcp_opened(client.conversation).is_some());
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 2));
+        assert!(tail.failure.is_some(), "the record kept the loss");
+        assert!(tail.data.is_none());
+    }
+
+    #[test]
+    fn a_syn_ack_restart_does_not_open_a_connection() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        overflow_lost_directions(&mut state);
+        let (client, _) = keys();
+        // The capture joins mid-connection, so the server's sequence base is
+        // only inferred, and a late SYN-ACK from the original handshake
+        // restarts the conversation. It may answer the current handshake,
+        // so it does not show the connection started after the overflow.
+        for (sequence, syn) in [(5_000, false), (9_000, true)] {
+            segment(
+                &mut state,
+                client.conversation,
+                1,
+                (sequence, 1_001),
+                (syn, true),
+            );
+        }
+        assert_eq!(state.tcp_opened(client.conversation), None);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 1));
+        assert!(
+            tail.failure.is_some(),
+            "the record may have forgotten this loss"
+        );
+    }
+
+    #[test]
+    fn an_overflow_after_the_syn_fails_directions_without_a_peer() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, _) = keys();
+        open_connection(&mut state, client.conversation);
+        overflow_lost_directions(&mut state);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 1));
+        assert!(
+            tail.failure.is_some(),
+            "the record may have forgotten this loss"
+        );
+    }
+
+    #[test]
+    fn a_preface_without_a_syn_keeps_a_full_record_loss() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        overflow_lost_directions(&mut state);
+        let (client, _) = keys();
+        state.http2_mark(client);
+        let body = state.http2_data(client, data_input(b"A", 1, true, 1));
+        assert!(
+            body.failure.is_some(),
+            "nothing shows the connection started here"
+        );
+    }
+
+    #[test]
+    fn a_preface_after_an_eviction_keeps_the_loss() {
+        let mut state = SessionState::new(64 * 1024);
+        let (client, _) = keys();
+        state.http2_mark(client);
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        evict_until(&mut state, |state| {
+            !state.http2.contains_key(&client)
+                && !state.http2_streams.contains_key(&client.conversation)
+        });
+        // A retransmitted first segment repeats the preface; the body's
+        // prefix is still lost.
+        state.http2_mark(client);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 2));
+        assert!(tail.failure.is_some(), "the lost prefix fails the body");
+        assert!(tail.data.is_none());
+    }
+
+    #[test]
+    fn a_repeated_preface_keeps_a_later_loss() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, _) = keys();
+        state.http2_mark(client);
+        state.http2_abandon_bodies(client);
+        state.http2_mark(client);
+        let body = state.http2_data(client, data_input(b"A", 1, true, 1));
+        assert!(body.failure.is_some(), "skipped frames still fail the body");
+    }
+
+    #[test]
+    fn a_handshake_clears_the_loss_of_an_earlier_connection() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, _) = keys();
+        state.http2_lost.record(Lost::Body, client);
+        open_syn(&mut state, client.conversation, 1_000);
+        assert!(
+            state.http2_lost.contains(Lost::Body, client),
+            "a SYN alone may be a duplicate"
+        );
+        segment(
+            &mut state,
+            client.conversation,
+            1,
+            (5_000, 1_001),
+            (true, true),
+        );
+        assert!(!state.http2_lost.contains(Lost::Body, client));
+        state.http2_mark(client);
+        let body = state.http2_data(client, data_input(b"A", 1, true, 1));
+        assert!(!body.failure.is_some());
+    }
+
+    #[test]
+    fn a_syn_without_its_syn_ack_keeps_the_loss() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, _) = keys();
+        open_connection(&mut state, client.conversation);
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        // A late SYN with another sequence number restarts the
+        // conversation. Neither a retransmitted SYN-ACK of the first
+        // handshake nor the opener's own SYN-ACK answers it, and the
+        // server's ACK shows the connection goes on, so the body's prefix
+        // is lost.
+        open_syn(&mut state, client.conversation, 7_000);
+        for (direction, numbers, flags) in [
+            (1, (5_000, 1_001), (true, true)),
+            (0, (7_000, 7_001), (true, true)),
+            (1, (5_001, 1_002), (false, true)),
+        ] {
+            segment(&mut state, client.conversation, direction, numbers, flags);
+        }
+        assert_eq!(state.tcp_opened(client.conversation), None);
+        let tail = state.http2_data(client, data_input(b"B", 1, true, 2));
+        assert!(tail.failure.is_some(), "the lost prefix fails the body");
+        assert!(tail.data.is_none());
+    }
+
+    /// The server raises the largest frame the client may send to 32768,
+    /// and the client acknowledges it.
+    fn raise_client_frame_limit(state: &mut SessionState) {
+        let (client, server) = keys();
+        state.http2_settings_frame(server);
+        state.http2_settings(server, 5, 32_768);
+        state.http2_settings_ack(client);
+        assert_eq!(state.http2_peer_max_frame_size(client), 32_768);
+    }
+
+    /// Whether `key` is stored with its HPACK table out of step.
+    fn table_lost(state: &SessionState, key: Http2Key) -> bool {
+        state
+            .http2
+            .peek(&key)
+            .is_some_and(|direction| direction.table.is_lost())
+    }
+
+    #[test]
+    fn an_evicted_direction_starts_again_with_its_state_lost() {
+        let mut state = SessionState::new(64 * 1024);
+        let (client, server) = keys();
+        raise_client_frame_limit(&mut state);
+        let _ = state.http2_data(client, data_input(b"a", 1, true, 1));
+        evict_until(&mut state, |state| {
+            let _ = state.http2.get_with(&mut state.budget, &server);
+            !state.http2.contains_key(&client)
+        });
+        assert!(
+            state
+                .http2
+                .peek(&server)
+                .is_some_and(|server| server.peer_state_lost),
+            "the server direction holds the client's lost state"
+        );
+        // The acknowledged limit went with the client direction, so only
+        // the protocol maximum bounds its frames (RFC 9113 section 6.5.2).
+        assert_eq!(state.http2_peer_max_frame_size(client), MAX_MAX_FRAME_SIZE);
+        // The server's WINDOW_UPDATE credits a window that is gone.
+        assert_eq!(state.http2_window_update(server, 0, 10, 2), None);
+        assert!(table_lost(&state, client));
+        let data = state.http2_data(client, data_input(b"b", 1, true, 3));
+        assert_eq!(data.windows, None);
+        assert!(data.failure.is_none(), "no body was in progress");
+    }
+
+    #[test]
+    fn a_whole_evicted_conversation_starts_again_with_its_state_lost() {
+        let mut state = SessionState::new(64 * 1024);
+        let (client, server) = keys();
+        raise_client_frame_limit(&mut state);
+        evict_until(&mut state, |state| {
+            !state.http2.contains_key(&client) && !state.http2.contains_key(&server)
+        });
+        assert!(state.http2_lost.contains(Lost::State, client));
+        assert_eq!(state.http2_peer_max_frame_size(client), MAX_MAX_FRAME_SIZE);
+        assert!(
+            state.http2_lost.contains(Lost::State, client),
+            "reading the limit claims nothing"
+        );
+        let data = state.http2_data(client, data_input(b"b", 1, true, 1));
+        assert_eq!(data.windows, None);
+        assert!(table_lost(&state, client));
+    }
+
+    #[test]
+    fn a_lost_settings_queue_leaves_the_peer_limits_unknown() {
+        let mut state = SessionState::new(64 * 1024);
+        let (client, server) = keys();
+        raise_client_frame_limit(&mut state);
+        // The server sends another SETTINGS frame and is evicted before the
+        // client acknowledges it, so that ACK can change the client's limit
+        // unseen.
+        state.http2_settings_frame(server);
+        state.http2_settings(server, 5, 16_384);
+        evict_until(&mut state, |state| {
+            let _ = state.http2.get_with(&mut state.budget, &client);
+            !state.http2.contains_key(&server)
+        });
+        assert_eq!(state.http2_peer_max_frame_size(client), MAX_MAX_FRAME_SIZE);
+        state.http2_settings_ack(client);
+        assert_eq!(
+            state.http2_peer_max_frame_size(client),
+            MAX_MAX_FRAME_SIZE,
+            "the ACK cannot be paired with its frame"
+        );
+    }
+
+    #[test]
+    fn a_direction_starting_beside_a_lost_settings_queue_has_unknown_limits() {
+        let mut state = SessionState::new(64 * 1024);
+        let (client, server) = keys();
+        // The server raises the client's limit, but the client has sent
+        // nothing yet when the server is evicted.
+        state.http2_settings_frame(server);
+        state.http2_settings(server, 5, 32_768);
+        evict_until(&mut state, |state| !state.http2.contains_key(&server));
+        state.http2_settings_frame(server);
+        assert!(!state.http2.contains_key(&client));
+        state.http2_settings_ack(client);
+        assert_eq!(
+            state.http2_peer_max_frame_size(client),
+            MAX_MAX_FRAME_SIZE,
+            "the raised limit may be acknowledged unseen"
+        );
+    }
+
+    #[test]
+    fn a_handshake_clears_a_lost_state() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, _) = keys();
+        state.http2_lost.record(Lost::State, client);
+        open_connection(&mut state, client.conversation);
+        assert!(!state.http2_lost.contains(Lost::State, client));
+        assert_eq!(
+            state.http2_peer_max_frame_size(client),
+            DEFAULT_MAX_FRAME_SIZE
+        );
+        let data = state.http2_data(client, data_input(b"a", 1, true, 1));
+        assert!(data.windows.is_some());
+        assert!(!table_lost(&state, client));
+    }
+
+    #[test]
+    fn a_full_state_record_loses_the_state_of_directions_without_a_handshake() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        for port in 0..=u16::try_from(MAX_LOST_DIRECTIONS).unwrap_or(u16::MAX) {
+            let (conversation, _) =
+                ConversationKey::ipv4([198, 51, 100, 1], port, [198, 51, 100, 2], 443);
+            state.http2_lost.record(
+                Lost::State,
+                Http2Key {
+                    conversation,
+                    direction: 0,
+                },
+            );
+        }
+        assert!(state.http2_lost.overflowed(Lost::State));
+        assert!(!state.http2_lost.overflowed(Lost::Body));
+        let (client, _) = keys();
+        let joined = state.http2_data(client, data_input(b"a", 1, true, 1));
+        assert_eq!(joined.windows, None, "the record may have forgotten it");
+        assert!(joined.failure.is_none(), "the body record did not overflow");
+        let (other, _) = ConversationKey::ipv4([192, 0, 2, 7], 40_001, [192, 0, 2, 8], 443);
+        open_connection(&mut state, other);
+        let opened = Http2Key {
+            conversation: other,
+            direction: 0,
+        };
+        let fresh = state.http2_data(opened, data_input(b"a", 1, true, 2));
+        assert!(fresh.windows.is_some(), "it opened after the overflow");
+        assert!(!table_lost(&state, opened));
+    }
+
+    #[test]
+    fn a_new_connection_does_not_inherit_unfinished_bodies() {
+        let mut state = SessionState::new(64 * 1024 * 1024);
+        let (client, server) = keys();
+        open_connection(&mut state, client.conversation);
+        let _ = state.http2_data(client, data_input(b"A", 1, false, 1));
+        let _ = state.http2_data(server, data_input(b"a", 1, false, 2));
+        open_syn(&mut state, client.conversation, 7_000);
+        segment(
+            &mut state,
+            client.conversation,
+            1,
+            (9_000, 7_001),
+            (true, true),
+        );
+        state.http2_mark(client);
+        let request = state.http2_data(client, data_input(b"q", 1, true, 3));
+        assert!(!request.failure.is_some());
+        assert_eq!(request.data.as_deref(), Some(&b"q"[..]));
+        let answer = state.http2_data(server, data_input(b"r", 1, true, 4));
+        assert!(!answer.failure.is_some());
+        assert_eq!(answer.data.as_deref(), Some(&b"r"[..]));
     }
 
     #[test]
@@ -2376,7 +3420,7 @@ mod tests {
                 file: 10_000,
             },
         );
-        assert!(fresh.dropped);
+        assert!(fresh.failure.is_some());
         assert_eq!(fresh.total, 0);
         assert!(fresh.data.is_none());
     }
@@ -2435,8 +3479,8 @@ mod tests {
         // does a HEADERS frame that ends its stream, which reaches the body
         // path with no flow-controlled octets. Neither may queue a stream
         // entry that could displace an open stream's window.
-        let (before, after) = state.http2_window_update(client, 7, 0, 1);
-        assert_eq!(before, after);
+        let change = state.http2_window_update(client, 7, 0, 1);
+        assert!(change.is_some_and(|(before, after)| before == after));
         let _ = state.http2_data(
             server,
             Http2Data {
@@ -2455,7 +3499,8 @@ mod tests {
             let streams = state
                 .http2
                 .peek(&key)
-                .map_or(0, |direction| direction.windows.streams.len());
+                .and_then(|direction| direction.windows.as_ref())
+                .map_or(0, |windows| windows.streams.len());
             assert_eq!(streams, 0);
         }
     }
@@ -2480,10 +3525,10 @@ mod tests {
         // is a suffix and the body fails; stream 3 had none, so its first
         // DATA frame is a whole body.
         let late = state.http2_data(client, data(1, b"c", true, 2));
-        assert!(late.dropped);
+        assert!(late.failure.is_some());
         assert!(late.data.is_none());
         let fresh = state.http2_data(client, data(3, b"x", true, 3));
-        assert!(!fresh.dropped);
+        assert!(!fresh.failure.is_some());
         assert_eq!(fresh.total, 1);
     }
 
@@ -2504,10 +3549,10 @@ mod tests {
         // Stream 1's next DATA frame was cut short.
         state.http2_abandon_stream_body(client, 1);
         let other = state.http2_data(client, data(3, b"c", true, 2));
-        assert!(!other.dropped, "stream 3 lost nothing");
+        assert!(!other.failure.is_some(), "stream 3 lost nothing");
         assert_eq!(other.total, 2);
         let cut = state.http2_data(client, data(1, b"d", true, 2));
-        assert!(cut.dropped);
+        assert!(cut.failure.is_some());
     }
 
     #[test]
@@ -2534,7 +3579,8 @@ mod tests {
         let retained = state
             .http2
             .peek(&client)
-            .map_or(0, |direction| direction.windows.streams.len());
+            .and_then(|direction| direction.windows.as_ref())
+            .map_or(0, |windows| windows.streams.len());
         assert!(
             retained <= MAX_STREAMS,
             "{retained} stream windows retained for {streams} streams"
@@ -2555,7 +3601,12 @@ mod tests {
                 file: u64::from(streams).saturating_add(1),
             },
         );
-        assert_eq!((again.stream_before, again.stream_after), (65534, 65533));
+        assert_eq!(
+            again
+                .windows
+                .map(|windows| (windows.stream_before, windows.stream_after)),
+            Some((65534, 65533))
+        );
     }
 
     #[test]
@@ -2587,6 +3638,9 @@ mod tests {
         }
         let last = send(&mut state, 1, true);
         let debited = i32::try_from(others).unwrap_or(i32::MAX);
-        assert_eq!(last.stream_before, 65_535_i32.saturating_sub(debited));
+        assert_eq!(
+            last.windows.map(|windows| windows.stream_before),
+            Some(65_535_i32.saturating_sub(debited))
+        );
     }
 }

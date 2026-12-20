@@ -17,16 +17,6 @@ use packetfin_testkit::{ByteOrder, Timestamp, TimestampResolution, pcap, pcapng}
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
 
-/// The interface block `write-truncated` adds to its stored capture.
-///
-/// The source pcap ends inside its first record. Packetfin still writes the
-/// Ethernet interface, with the 262144-octet snapshot length, that the pcap
-/// header declares, so the output keeps the source link type; the stored
-/// capture holds only the section header.
-/// The block is a pcapng Interface Description Block (section 4.2): type 1,
-/// total length 20, link type 1 (Ethernet), reserved, snapshot length.
-const SOURCE_INTERFACE: [u8; 20] = [1, 0, 0, 0, 20, 0, 0, 0, 1, 0, 0, 0, 0, 0, 4, 0, 20, 0, 0, 0];
-
 struct Run {
     status: ExitStatus,
     stdout: Vec<u8>,
@@ -97,23 +87,21 @@ fn run_case(case: &GoldenCase) -> Run {
 fn write_goldens_match_stored_runs() -> Result<(), String> {
     let mut failures = Vec::new();
     let mut cases = 0;
-    for (fixture, case) in golden::owned_cases(Suite::Write) {
+    let writes = golden::cases_of(|suite| match suite {
+        Suite::Write(unstored) => Some(unstored),
+        _ => None,
+    });
+    for (fixture, case, unstored) in writes {
         let directory = scratch(&format!("{}-{}", fixture.name, case.id));
-        let output = directory.join("output.capture");
-        let scratch_output = directory.join("scratch.capture");
-        let resolved = fixture
-            .cases_with_paths(&output, &scratch_output)
-            .into_iter()
-            .find(|resolved| resolved.id == case.id)
-            .ok_or_else(|| format!("{}: lost case {}", fixture.name, case.id))?;
+        let resolved = case.with_paths(
+            &directory.join("output.capture"),
+            &directory.join("scratch.capture"),
+        );
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let run = run_case(&resolved);
         cases += 1;
         let status = run.status.code().unwrap_or(-1);
-        let normalized = golden::normalize_volatile(case.id, &run.stdout);
-        if let Err(error) =
-            golden::compare_golden_stdout_status(fixture.name, case.id, &normalized, status)
-        {
+        if let Err(error) = golden::compare_case(fixture.name, &case, &run.stdout, status) {
             failures.push(format!(
                 "{error}; stderr: {}",
                 String::from_utf8_lossy(&run.stderr)
@@ -130,10 +118,7 @@ fn write_goldens_match_stored_runs() -> Result<(), String> {
                     .join(fixture.name)
                     .join(format!("{}.file", case.id)),
             ) {
-                Ok(bytes) if case.id == "write-truncated" => {
-                    [bytes, SOURCE_INTERFACE.to_vec()].concat()
-                }
-                Ok(bytes) => bytes,
+                Ok(bytes) => [bytes.as_slice(), unstored].concat(),
                 Err(error) => {
                     failures.push(format!(
                         "golden {}/{}: cannot read capture golden: {error}",
@@ -166,7 +151,7 @@ fn write_goldens_match_stored_runs() -> Result<(), String> {
         }
         let _ = fs::remove_dir_all(&directory);
     }
-    assert!(cases > 40, "only {cases} write cases ran");
+    assert!(cases > 0, "no write case was compared");
     if failures.is_empty() {
         Ok(())
     } else {

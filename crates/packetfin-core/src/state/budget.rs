@@ -1,17 +1,19 @@
 //! Bounded least-recently-used storage for cross-packet state.
 //!
-//! Every table a decoder keeps between frames is meant to live in one
-//! [`StateStore`] keyed by a state-kind enum, so the global limit and the
-//! least-recently-used order are shared across conversation, fragment,
-//! reassembly and template state. [`SessionState`] owns the budget ledger and
-//! a store borrows it for each operation; keeping the ledger on the session
-//! lets the session own the store without a second copy of the budget.
+//! Every table a decoder keeps between frames is a [`StateStore`] owned by
+//! [`SessionState`] and declared in `tables.rs`, and every table charges one
+//! [`Budget`]. The budget's clock stamps each entry when it is stored or
+//! used, and its order lists every retained entry of every table by that
+//! stamp. A store only inserts, re-stamps and removes; [`SessionState`]
+//! performs every insertion and then evicts the oldest entries in that
+//! order, whichever tables hold them, until the ledger fits again.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::mem::size_of;
 
 use super::SessionState;
+use super::tables::Table;
 use crate::tree::{ExpertInfo, Group, Severity};
 
 /// A value retained between frames.
@@ -19,25 +21,28 @@ use crate::tree::{ExpertInfo, Group, Severity};
 /// The store accounts `size_of::<Self>()` plus whatever heap buffers the
 /// value reports here, so [`state_bytes`](Self::state_bytes) must cover every
 /// allocation the value owns and nothing it borrows.
-pub trait StateValue {
+pub(crate) trait StateValue {
     /// Bytes allocated outside the value's inline representation.
     fn state_bytes(&self) -> usize;
 }
 
-/// What one insertion did to the store.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PutOutcome {
-    /// Entries evicted to make room for the inserted value.
-    pub evicted: usize,
-    /// Whether the inserted value itself could not be retained.
-    pub dropped: bool,
-    /// Bytes the inserted value was charged, including bookkeeping overhead.
-    ///
-    /// Zero when the value was dropped or state is suspended.
-    pub charged: usize,
+/// A value type held by exactly one session table.
+///
+/// `tables.rs` declares each table once and implements this trait from that
+/// list, so a store's table follows from its value type.
+pub(super) trait Retained: StateValue + Sized {
+    /// The table's key: inline data such as a copied address/port tuple,
+    /// identifier or address. Heap buffers belong in the value.
+    type Key: Copy + Eq + Hash;
+
+    /// The table that holds this value type.
+    const TABLE: Table;
+
+    /// The value's table and the session budget.
+    fn table(state: &mut SessionState) -> (&mut StateStore<Self>, &mut Budget);
 }
 
-/// Session-wide retention limit and least-recently-used clock.
+/// Session-wide retention limit and least-recently-used order.
 ///
 /// One ledger belongs to each [`SessionState`] and every state table borrows
 /// it for each operation, so no table can exceed the budget configured for
@@ -49,6 +54,9 @@ pub(super) struct Budget {
     clock: u64,
     suspended: bool,
     dropped: bool,
+    evicted: bool,
+    /// Every retained entry's stamp, oldest first, with the table holding it.
+    order: BTreeMap<u64, Table>,
 }
 
 impl Budget {
@@ -64,6 +72,8 @@ impl Budget {
             clock: 0,
             suspended: false,
             dropped: false,
+            evicted: false,
+            order: BTreeMap::new(),
         }
     }
 
@@ -90,6 +100,15 @@ impl Budget {
         std::mem::take(&mut self.dropped)
     }
 
+    /// Whether older state has been evicted to make room since the last
+    /// check.
+    ///
+    /// Like [`Budget::take_dropped`], the frame being decoded consumes this
+    /// once, so one expert covers every eviction that frame caused.
+    pub(super) fn take_evicted(&mut self) -> bool {
+        std::mem::take(&mut self.evicted)
+    }
+
     /// Suspend or resume state retention, returning the previous setting.
     ///
     /// Quoted ICMP headers decode through the ordinary dispatch tables but
@@ -101,22 +120,27 @@ impl Budget {
         std::mem::replace(&mut self.suspended, suspended)
     }
 
-    fn next_stamp(&mut self) -> u64 {
-        self.clock = self.clock.saturating_add(1);
-        self.clock
+    /// A fresh stamp for `table`, entered in the session order.
+    ///
+    /// `None` once the clock is exhausted: a session would have to store or
+    /// use state more than `u64::MAX` times, so from then on the order
+    /// simply stops changing and new values are not retained.
+    fn stamp(&mut self, table: Table) -> Option<u64> {
+        let stamp = self.clock.checked_add(1)?;
+        self.clock = stamp;
+        self.order.insert(stamp, table);
+        Some(stamp)
     }
 }
 
-/// Bytes charged per entry beyond its inline value and keys.
+/// Bytes charged per entry beyond its inline value, keys and stamps.
 ///
 /// The ledger must bound resident memory, not just inline values. Floods of
 /// short conversations and of fragment buffers showed the raw `Entry` charge
 /// under-counting RSS several-fold: the hash-map bucket array, tombstones
-/// from insert/evict churn, the least-recently-used tree node and allocator
-/// slack were free. The constant is the measured amortised cost of that
-/// bookkeeping. At 640 bytes a UDP conversation is charged 768 bytes, a
-/// 1,000,000-flow conversation flood stays below 300 MiB, and a 1,000,000-
-/// datagram IPv4 fragment flood peaks at about 205 MiB.
+/// from insert/evict churn, the stamp-index tree nodes and allocator slack
+/// were free. The constant is the measured amortised cost of that
+/// bookkeeping; `tools/memory` holds the flood cases that check it.
 const MAP_ENTRY_OVERHEAD: usize = 640;
 
 /// The expert item reported when a state value cannot be retained.
@@ -128,139 +152,159 @@ pub(crate) fn state_dropped_expert() -> ExpertInfo {
     }
 }
 
+/// The expert item reported when older state is evicted to make room.
+///
+/// The evicted state belonged to other conversations or datagrams, which
+/// may later decode without it, so its loss is reported on the frame whose
+/// state needed the room.
+pub(crate) fn state_evicted_expert() -> ExpertInfo {
+    ExpertInfo {
+        severity: Severity::Note,
+        group: Group::Sequence,
+        message: "state budget exhausted; older state evicted".to_string(),
+    }
+}
+
 #[derive(Debug)]
 struct Entry<V> {
     value: V,
     bytes: usize,
-    /// Stamp in the session's least-recently-used index.
+    /// Stamp in the session's least-recently-used order.
     stamp: u64,
 }
 
-/// A typed table of values retained under one session budget.
-///
-/// The key must be inline data (a copied address/port tuple, identifier or
-/// address); heap buffers belong in the value and are reported by
-/// [`StateValue`].
+/// One typed table of values retained under the session budget.
 #[derive(Debug)]
-pub struct StateStore<K, V> {
-    entries: HashMap<K, Entry<V>>,
-    /// Insertion or last-touch stamp to key. Stamps come from the session
-    /// clock and are unique, so the first entry is always the least recently
-    /// used one.
-    lru: BTreeMap<u64, K>,
+pub(super) struct StateStore<V: Retained> {
+    entries: HashMap<V::Key, Entry<V>>,
+    /// Each entry's stamp to its key, so the session can evict by stamp and
+    /// a table with its own caps can find its oldest entry.
+    keys: BTreeMap<u64, V::Key>,
 }
 
-impl<K, V> Default for StateStore<K, V>
-where
-    K: Copy + Eq + Hash,
-    V: StateValue,
-{
+impl<V: Retained> Default for StateStore<V> {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<K, V> StateStore<K, V>
-where
-    K: Copy + Eq + Hash,
-    V: StateValue,
-{
-    /// Create an empty table.
-    pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            lru: BTreeMap::new(),
+            keys: BTreeMap::new(),
         }
     }
+}
 
+impl<V: Retained> StateStore<V> {
     /// Read a retained value without touching its recency.
-    #[cfg(test)]
-    pub(super) fn peek(&self, key: &K) -> Option<&V> {
+    pub(super) fn peek(&self, key: &V::Key) -> Option<&V> {
         self.entries.get(key).map(|entry| &entry.value)
     }
 
+    /// Borrow a retained value without touching its recency.
+    ///
+    /// The charge is not recomputed, so the caller may change only what the
+    /// value's [`StateValue::state_bytes`] does not count.
+    pub(super) fn peek_mut(&mut self, key: &V::Key) -> Option<&mut V> {
+        self.entries.get_mut(key).map(|entry| &mut entry.value)
+    }
+
     /// Number of retained entries.
-    pub fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Bytes this table retains, including the session's entry accounting.
-    ///
-    /// [`SessionState::used`] is the global total when the store holds every
-    /// table.
-    pub fn used(&self) -> usize {
+    pub(super) fn used(&self) -> usize {
         self.entries.values().map(|entry| entry.bytes).sum()
     }
 
     /// Whether no entry is retained.
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Bytes one entry with this key and value is charged.
+    /// Bytes one entry with this value is charged.
     ///
-    /// The inline footprint covers both the stored entry and the key copy in
-    /// the least-recently-used index; variable-length key parts are not
-    /// supported, so they do not need to be counted here.
-    pub fn charge_for(value: &V) -> usize {
+    /// The inline footprint covers the stored entry, the key copy in the
+    /// stamp index and the stamp in the session order; variable-length key
+    /// parts are not supported, so they do not need to be counted here.
+    pub(super) fn charge_for(value: &V) -> usize {
         size_of::<Entry<V>>()
             .saturating_add(value.state_bytes())
-            .saturating_add(size_of::<K>().saturating_mul(2))
+            .saturating_add(size_of::<V::Key>().saturating_mul(2))
+            .saturating_add(size_of::<(u64, Table)>())
             .saturating_add(MAP_ENTRY_OVERHEAD)
     }
 
     /// Whether a value is retained for `key`.
-    pub(super) fn contains_key(&self, key: &K) -> bool {
+    pub(super) fn contains_key(&self, key: &V::Key) -> bool {
         self.entries.contains_key(key)
+    }
+
+    /// Mark `key` most recently used, returning its entry.
+    ///
+    /// With the clock exhausted the entry keeps its stamp.
+    fn restamp(&mut self, budget: &mut Budget, key: &V::Key) -> Option<&mut Entry<V>> {
+        let entry = self.entries.get_mut(key)?;
+        if let Some(stamp) = budget.stamp(V::TABLE) {
+            budget.order.remove(&entry.stamp);
+            self.keys.remove(&entry.stamp);
+            self.keys.insert(stamp, *key);
+            entry.stamp = stamp;
+        }
+        Some(entry)
     }
 
     /// Read a retained value and mark it most recently used.
     ///
     /// Returns `None` while state is suspended, leaving the recency order
     /// untouched.
-    pub(super) fn get_with(&mut self, budget: &mut Budget, key: &K) -> Option<&V> {
+    pub(super) fn get_with(&mut self, budget: &mut Budget, key: &V::Key) -> Option<&V> {
         if budget.suspended {
             return None;
         }
-        let old_stamp = self.entries.get(key)?.stamp;
-        self.lru.remove(&old_stamp);
-        let stamp = self.next_stamp(budget);
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.stamp = stamp;
-        }
-        self.lru.insert(stamp, *key);
-        self.entries.get(key).map(|entry| &entry.value)
+        self.restamp(budget, key).map(|entry| &entry.value)
     }
 
-    /// Evict the least recently used entry, returning whether one was
-    /// removed.
-    pub(super) fn evict_oldest_with(&mut self, budget: &mut Budget) -> bool {
-        if budget.suspended {
-            return false;
+    /// Borrow a retained conversation and mark it most recently used, even
+    /// while quoted-header state is suspended.
+    ///
+    /// This is the common per-packet path: nothing is inserted, so the
+    /// value's charge is unchanged unless the caller grows it and then has
+    /// [`SessionState::recharge`] settle the ledger. Returning a borrow
+    /// avoids the remove-and-reinsert round trip of [`SessionState::put`].
+    pub(super) fn get_mut_for_conversation(
+        &mut self,
+        budget: &mut Budget,
+        key: &V::Key,
+    ) -> Option<&mut V> {
+        self.restamp(budget, key).map(|entry| &mut entry.value)
+    }
+
+    /// Recompute an entry's charge after mutating its value in place;
+    /// [`SessionState::recharge`] settles the ledger next.
+    ///
+    /// An entry that has grown past the limit can never be kept, so it is
+    /// released at once rather than after every older entry of the session
+    /// has been evicted for it, and [`SessionState::take_dropped`] becomes
+    /// true.
+    fn recharge(&mut self, budget: &mut Budget, key: &V::Key) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        let old = entry.bytes;
+        let new = Self::charge_for(&entry.value);
+        if new > budget.limit {
+            self.take_value(budget, key);
+            budget.dropped = true;
+            return;
         }
-        let Some((&stamp, &key)) = self.lru.first_key_value() else {
-            return false;
-        };
-        self.lru.remove(&stamp);
-        let Some(entry) = self.entries.remove(&key) else {
-            return false;
-        };
-        budget.used = budget.used.saturating_sub(entry.bytes);
-        true
+        entry.bytes = new;
+        budget.used = budget.used.saturating_sub(old).saturating_add(new);
     }
 
     /// Remove and return the value for `key`.
     ///
     /// Returns `None` while state is suspended, leaving the table untouched.
-    pub fn take(&mut self, state: &mut SessionState, key: &K) -> Option<V> {
-        self.take_with(&mut state.budget, key)
-    }
-
-    /// Remove and return the value for `key` against a split-out ledger.
-    ///
-    /// The session's own tables use this form so the table and the ledger can
-    /// be borrowed at the same time.
-    pub(super) fn take_with(&mut self, budget: &mut Budget, key: &K) -> Option<V> {
+    pub(super) fn take_with(&mut self, budget: &mut Budget, key: &V::Key) -> Option<V> {
         if budget.suspended {
             return None;
         }
@@ -272,13 +316,14 @@ where
     /// Conversation stream numbers classify traffic and are assigned inside
     /// quoted ICMP headers too, so only analysis and reassembly state is
     /// suspended for those copies.
-    pub(super) fn take_for_conversation(&mut self, budget: &mut Budget, key: &K) -> Option<V> {
+    pub(super) fn take_for_conversation(&mut self, budget: &mut Budget, key: &V::Key) -> Option<V> {
         self.take_value(budget, key)
     }
 
-    fn take_value(&mut self, budget: &mut Budget, key: &K) -> Option<V> {
+    fn take_value(&mut self, budget: &mut Budget, key: &V::Key) -> Option<V> {
         let entry = self.entries.remove(key)?;
-        self.lru.remove(&entry.stamp);
+        self.keys.remove(&entry.stamp);
+        budget.order.remove(&entry.stamp);
         budget.used = budget.used.saturating_sub(entry.bytes);
         Some(entry.value)
     }
@@ -288,151 +333,62 @@ where
     /// The end-of-pass bookkeeping needs to see each remaining value (for
     /// example to mark unanswered DNS queries) without paying for a second
     /// collection.
-    pub(super) fn drain_with(&mut self, budget: &mut Budget, mut visit: impl FnMut(&K, &V)) {
+    pub(super) fn drain_with(&mut self, budget: &mut Budget, mut visit: impl FnMut(&V::Key, &V)) {
         for (key, entry) in self.entries.drain() {
+            budget.order.remove(&entry.stamp);
             budget.used = budget.used.saturating_sub(entry.bytes);
             visit(&key, &entry.value);
         }
-        self.lru.clear();
+        self.keys.clear();
     }
 
-    /// Borrow a retained conversation and mark it most recently used.
-    ///
-    /// This is the common per-packet path: no value is inserted, so no
-    /// eviction can happen and the value's charge is unchanged. Returning a
-    /// borrow here avoids the remove-and-reinsert round trip that the
-    /// general [`StateStore::put`] path needs for arbitrary values.
-    pub(super) fn get_mut_for_conversation(
-        &mut self,
-        budget: &mut Budget,
-        key: &K,
-    ) -> Option<&mut V> {
-        let entry = self.entries.get_mut(key)?;
-        let old_stamp = entry.stamp;
-        self.lru.remove(&old_stamp);
-        let stamp = budget.next_stamp();
-        entry.stamp = stamp;
-        self.lru.insert(stamp, *key);
-        Some(&mut entry.value)
+    /// Evict the entry stamped `stamp`, if this table holds it.
+    pub(super) fn evict(&mut self, budget: &mut Budget, stamp: u64) {
+        self.take_stamped(budget, stamp);
     }
 
-    /// Recompute an entry's charge after mutating its value in place.
+    /// Remove and return the entry stamped `stamp` with its key, if this
+    /// table holds it.
+    pub(super) fn take_stamped(&mut self, budget: &mut Budget, stamp: u64) -> Option<(V::Key, V)> {
+        let key = self.keys.get(&stamp).copied()?;
+        self.take_value(budget, &key).map(|value| (key, value))
+    }
+
+    /// Evict this table's least recently used entry, returning whether it
+    /// held one.
     ///
-    /// The conversation accessor borrows a value so the caller can update it
-    /// without a remove/insert round trip; when the value's heap buffers can
-    /// grow, this method brings the ledger back in line. A missing key is a
-    /// no-op.
-    pub(super) fn recharge_for_conversation(&mut self, budget: &mut Budget, key: &K) {
-        let Some(entry) = self.entries.get_mut(key) else {
-            return;
+    /// Only a table with caps of its own evicts this way; the session budget
+    /// evicts across tables.
+    pub(super) fn evict_oldest(&mut self, budget: &mut Budget) -> bool {
+        let Some((_, &key)) = self.keys.first_key_value() else {
+            return false;
         };
-        let old = entry.bytes;
-        let new = Self::charge_for(&entry.value);
-        entry.bytes = new;
-        if new >= old {
-            budget.used = budget.used.saturating_add(new - old);
-        } else {
-            budget.used = budget.used.saturating_sub(old - new);
-        }
+        self.take_value(budget, &key).is_some()
     }
 
-    /// Evict least-recently-used entries until the ledger fits again.
+    /// Insert or replace the value for `key` without settling the ledger,
+    /// handing it back if it is not retained.
     ///
-    /// The entry just updated is protected only in the sense that it is now
-    /// the most recently used one: if it alone exceeds the limit it is still
-    /// removed and the loss flag is set, matching [`StateStore::put`].
-    pub(super) fn shrink_to_fit(&mut self, budget: &mut Budget, key: &K) {
-        while budget.used > budget.limit {
-            let Some((&oldest_stamp, &oldest_key)) = self.lru.first_key_value() else {
-                break;
-            };
-            let Some(removed) = self.entries.remove(&oldest_key) else {
-                self.lru.remove(&oldest_stamp);
-                continue;
-            };
-            self.lru.remove(&oldest_stamp);
-            budget.used = budget.used.saturating_sub(removed.bytes);
-            if oldest_key == *key {
-                budget.dropped = true;
-            }
-        }
-    }
-
-    /// Mark an existing entry as the most recently used one.
-    ///
-    /// A missing key and a suspended session are both no-ops.
-    pub fn touch(&mut self, state: &mut SessionState, key: &K) {
-        self.touch_with(&mut state.budget, key);
-    }
-
-    pub(super) fn touch_with(&mut self, budget: &mut Budget, key: &K) {
-        if budget.suspended {
-            return;
-        }
-        let Some(old_stamp) = self.entries.get(key).map(|entry| entry.stamp) else {
-            return;
-        };
-        self.lru.remove(&old_stamp);
-        let stamp = self.next_stamp(budget);
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.stamp = stamp;
-        }
-        self.lru.insert(stamp, *key);
-    }
-
-    /// Insert or replace the value for `key`, evicting least-recently-used
-    /// entries until it fits.
-    ///
-    /// The inserted entry is never chosen for eviction while another entry
-    /// exists: only when it alone exceeds the budget is it dropped and
+    /// Only [`SessionState`] calls this, and it settles the ledger next. A
+    /// value that alone exceeds the limit is not retained and
     /// [`SessionState::take_dropped`] becomes true.
-    pub fn put(&mut self, state: &mut SessionState, key: K, value: V) -> PutOutcome {
-        self.put_with(&mut state.budget, key, value)
-    }
-
-    pub(super) fn put_with(&mut self, budget: &mut Budget, key: K, value: V) -> PutOutcome {
-        if budget.suspended {
-            return PutOutcome::default();
-        }
-        self.put_value(budget, key, value)
-    }
-
-    /// Insert or replace a conversation even while quoted-header state is
-    /// suspended; see [`StateStore::take_for_conversation`].
-    pub(super) fn put_for_conversation(
-        &mut self,
-        budget: &mut Budget,
-        key: K,
-        value: V,
-    ) -> PutOutcome {
-        self.put_value(budget, key, value)
-    }
-
-    fn put_value(&mut self, budget: &mut Budget, key: K, value: V) -> PutOutcome {
-        if let Some(old) = self.entries.remove(&key) {
-            self.lru.remove(&old.stamp);
-            budget.used = budget.used.saturating_sub(old.bytes);
-        }
-        let charged = Self::charge_for(&value);
+    fn put_value(&mut self, budget: &mut Budget, key: V::Key, value: V) -> Result<(), V> {
+        self.take_value(budget, &key);
         if budget.limit == 0 {
             // Retention was disabled by the operator, so dropping is the
             // configured behaviour rather than a loss worth reporting.
-            return PutOutcome {
-                evicted: 0,
-                dropped: true,
-                charged: 0,
-            };
+            return Err(value);
         }
+        let charged = Self::charge_for(&value);
         if charged > budget.limit {
             budget.dropped = true;
-            return PutOutcome {
-                evicted: 0,
-                dropped: true,
-                charged: 0,
-            };
+            return Err(value);
         }
-
-        let stamp = self.next_stamp(budget);
+        let Some(stamp) = budget.stamp(V::TABLE) else {
+            budget.dropped = true;
+            return Err(value);
+        };
+        self.keys.insert(stamp, key);
         self.entries.insert(
             key,
             Entry {
@@ -441,166 +397,301 @@ where
                 stamp,
             },
         );
-        self.lru.insert(stamp, key);
         budget.used = budget.used.saturating_add(charged);
+        Ok(())
+    }
+}
 
-        let mut evicted = 0;
-        while budget.used > budget.limit {
-            let Some((&oldest_stamp, &oldest_key)) = self.lru.first_key_value() else {
-                break;
-            };
-            let Some(removed) = self.entries.remove(&oldest_key) else {
-                self.lru.remove(&oldest_stamp);
-                continue;
-            };
-            self.lru.remove(&oldest_stamp);
-            budget.used = budget.used.saturating_sub(removed.bytes);
-            if oldest_key == key {
-                budget.dropped = true;
-                return PutOutcome {
-                    evicted,
-                    dropped: true,
-                    charged: 0,
-                };
-            }
-            evicted += 1;
-        }
-
-        PutOutcome {
-            evicted,
-            dropped: false,
-            charged,
-        }
+impl SessionState {
+    /// Store `value` in its table, then evict the least recently used state
+    /// of any table until the budget fits; returns whether it was retained.
+    ///
+    /// A value that alone exceeds the limit is not stored, and evicts
+    /// nothing; otherwise it is the newest entry and survives the eviction.
+    /// Nothing is retained while state is suspended.
+    pub(super) fn put<V: Retained>(&mut self, key: V::Key, value: V) -> bool {
+        self.put_or_return(key, value).is_ok()
     }
 
-    fn next_stamp(&mut self, budget: &mut Budget) -> u64 {
-        if budget.clock == u64::MAX {
-            // Rebuild this table's order from scratch rather than let two
-            // entries share a stamp. A session decodes fewer frames than this
-            // in practice, so the path exists only to keep the invariant
-            // total.
-            let ordered: Vec<K> = std::mem::take(&mut self.lru).into_values().collect();
-            for (index, key) in ordered.into_iter().enumerate() {
-                let stamp = u64::try_from(index).unwrap_or(u64::MAX) + 1;
-                self.lru.insert(stamp, key);
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.stamp = stamp;
-                }
-            }
-            budget.clock = self.lru.len() as u64;
+    /// Store `value` like [`SessionState::put`], handing it back when it is
+    /// not retained, so the caller can account for what it held.
+    pub(super) fn put_or_return<V: Retained>(&mut self, key: V::Key, value: V) -> Result<(), V> {
+        let (store, budget) = V::table(self);
+        if budget.suspended {
+            return Err(value);
         }
-        budget.next_stamp()
+        let retained = store.put_value(budget, key, value);
+        self.settle();
+        retained
+    }
+
+    /// Store a conversation even while quoted-header state is suspended,
+    /// then settle the budget like [`SessionState::put`].
+    ///
+    /// Conversation stream numbers classify traffic and are assigned inside
+    /// quoted ICMP headers too, so only analysis and reassembly state is
+    /// suspended for those copies. The budget is not: the conversation may
+    /// evict older state of any table, so the memory bound holds while a
+    /// quoted header decodes.
+    pub(super) fn put_conversation<V: Retained>(&mut self, key: V::Key, value: V) {
+        let (store, budget) = V::table(self);
+        let _ = store.put_value(budget, key, value);
+        self.settle();
+    }
+
+    /// Recharge an entry whose value grew or shrank in place, then settle
+    /// the budget, suspended or not.
+    ///
+    /// The entry is the most recently used one after the borrow that
+    /// changed it, so it survives the eviction unless it alone exceeds the
+    /// limit; then it is released and the current frame reports the loss.
+    pub(super) fn recharge<V: Retained>(&mut self, key: &V::Key) {
+        let (store, budget) = V::table(self);
+        store.recharge(budget, key);
+        self.settle();
+    }
+
+    /// Evict the least recently used entries, whichever tables hold them,
+    /// until the ledger fits, and record that the current frame evicted.
+    ///
+    /// An evicted HTTP/2 entry hands its body loss to what remains of its
+    /// conversation; see [`SessionState::http2_evict_direction`].
+    fn settle(&mut self) {
+        while self.budget.used > self.budget.limit {
+            let Some((stamp, table)) = self.budget.order.pop_first() else {
+                break;
+            };
+            match table {
+                Table::Http2 => self.http2_evict_direction(stamp),
+                Table::Http2Streams => self.http2_evict_streams(stamp),
+                _ => self.evict(table, stamp),
+            }
+            self.budget.evicted = true;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::template::{ExporterAddress, TemplateField, TemplateKind};
+    use crate::state::{ConversationKey, SequenceKey, SequenceState, TemplateEntry, TemplateKey};
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    struct TestKey(u8);
-
-    struct TestValue(usize);
-
-    impl StateValue for TestValue {
-        fn state_bytes(&self) -> usize {
-            self.0
+    fn sequence_key(domain: u32) -> SequenceKey {
+        SequenceKey {
+            exporter: ExporterAddress::V4([192, 0, 2, 1]),
+            port: 2055,
+            transport: 17,
+            domain,
         }
     }
 
-    fn budget(limit: usize) -> SessionState {
-        SessionState::new(limit)
+    fn sequence(expected: u32) -> SequenceState {
+        SequenceState {
+            expected,
+            previous_frame: 1,
+        }
     }
 
-    fn one_entry() -> usize {
-        StateStore::<TestKey, TestValue>::charge_for(&TestValue(0))
+    fn template_key(id: u16) -> TemplateKey {
+        TemplateKey {
+            exporter: ExporterAddress::V4([192, 0, 2, 1]),
+            port: 2055,
+            transport: 17,
+            domain: 7,
+            template_id: id,
+        }
+    }
+
+    fn template(fields: usize) -> TemplateEntry {
+        TemplateEntry {
+            kind: TemplateKind::Data,
+            scope_count: 0,
+            frame: 1,
+            fields: vec![
+                TemplateField {
+                    element: 8,
+                    length: 4,
+                    enterprise: None,
+                };
+                fields
+            ],
+        }
+    }
+
+    fn sequence_charge() -> usize {
+        StateStore::<SequenceState>::charge_for(&sequence(0))
+    }
+
+    fn template_charge(fields: usize) -> usize {
+        StateStore::<TemplateEntry>::charge_for(&template(fields))
+    }
+
+    /// The session order and the tables agree entry for entry and byte for
+    /// byte.
+    fn assert_consistent(state: &SessionState) {
+        let (entries, bytes) = state.table_totals();
+        assert_eq!(state.budget.order.len(), entries);
+        assert_eq!(state.used(), bytes);
+        assert!(state.used() <= state.limit());
     }
 
     #[test]
     fn used_tracks_exact_charges_and_take_releases_them() {
-        let mut state = budget(10_000);
-        let mut store = StateStore::new();
-        let first = store.put(&mut state, TestKey(1), TestValue(100));
-        assert_eq!(first.charged, one_entry() + 100);
-        assert_eq!(state.used(), first.charged);
-        assert_eq!(store.used(), first.charged);
-        let second = store.put(&mut state, TestKey(2), TestValue(200));
-        assert_eq!(state.used(), first.charged + second.charged);
-        assert_eq!(store.used(), state.used());
-        assert_eq!(store.len(), 2);
+        let mut state = SessionState::new(1 << 20);
+        assert!(state.put(sequence_key(1), sequence(1)));
+        assert!(state.put(template_key(1), template(4)));
+        assert_eq!(state.used(), sequence_charge() + template_charge(4));
+        assert_eq!(state.sequences.used(), sequence_charge());
+        assert_eq!(state.templates.used(), template_charge(4));
+        assert_consistent(&state);
 
-        assert_eq!(
-            store.take(&mut state, &TestKey(1)).map(|value| value.0),
-            Some(100)
-        );
-        assert_eq!(state.used(), second.charged);
-        assert_eq!(
-            store.take(&mut state, &TestKey(2)).map(|value| value.0),
-            Some(200)
-        );
+        assert!(state.remove_template(&template_key(1)));
+        assert_eq!(state.used(), sequence_charge());
+        let taken = state
+            .sequences
+            .take_with(&mut state.budget, &sequence_key(1));
+        assert_eq!(taken, Some(sequence(1)));
         assert_eq!(state.used(), 0);
+        assert_consistent(&state);
     }
 
     #[test]
     fn replacing_a_key_releases_the_old_charge_and_stamp() {
-        let mut state = budget(one_entry().saturating_mul(2).saturating_add(20));
-        let mut store = StateStore::new();
-        store.put(&mut state, TestKey(1), TestValue(10));
-        let replacement = store.put(&mut state, TestKey(1), TestValue(20));
-        assert_eq!(replacement.charged, one_entry() + 20);
-        assert_eq!(state.used(), replacement.charged);
-        assert_eq!(store.used(), replacement.charged);
-        assert_eq!(store.len(), 1);
-
-        let other = store.put(&mut state, TestKey(2), TestValue(0));
-        assert_eq!(other.evicted, 0, "the replacement must leave one slot free");
-        assert_eq!(state.used(), replacement.charged + other.charged);
+        let mut state = SessionState::new(1 << 20);
+        state.put(template_key(1), template(1));
+        state.put(template_key(1), template(3));
+        assert_eq!(state.used(), template_charge(3));
+        assert_eq!(state.templates.len(), 1);
+        assert_consistent(&state);
     }
 
     #[test]
-    fn touch_changes_eviction_order() {
-        let charge = one_entry();
-        let mut state = budget(charge * 2);
-        let mut store = StateStore::new();
-        store.put(&mut state, TestKey(1), TestValue(0));
-        store.put(&mut state, TestKey(2), TestValue(0));
-        store.touch(&mut state, &TestKey(1));
+    fn a_lookup_changes_eviction_order() {
+        let mut state = SessionState::new(sequence_charge() * 2);
+        state.put(sequence_key(1), sequence(1));
+        state.put(sequence_key(2), sequence(2));
+        assert!(state.lookup_sequence(&sequence_key(1)).is_some());
 
-        let outcome = store.put(&mut state, TestKey(3), TestValue(0));
-        assert_eq!(outcome.evicted, 1);
-        assert!(!outcome.dropped);
-        assert_eq!(state.used(), charge * 2);
-        assert!(store.take(&mut state, &TestKey(1)).is_some());
-        assert!(store.take(&mut state, &TestKey(2)).is_none());
-        assert!(store.take(&mut state, &TestKey(3)).is_some());
+        assert!(state.put(sequence_key(3), sequence(3)));
+        assert!(state.sequences.peek(&sequence_key(1)).is_some());
+        assert!(state.sequences.peek(&sequence_key(2)).is_none());
+        assert!(state.sequences.peek(&sequence_key(3)).is_some());
+        assert_consistent(&state);
     }
 
     #[test]
     fn eviction_keeps_the_inserted_entry() {
-        let charge = one_entry();
-        let mut state = budget(charge);
-        let mut store = StateStore::new();
-        store.put(&mut state, TestKey(1), TestValue(0));
-        let outcome = store.put(&mut state, TestKey(2), TestValue(0));
-        assert_eq!(outcome.evicted, 1);
-        assert!(!outcome.dropped);
-        assert_eq!(outcome.charged, charge);
-        assert_eq!(state.used(), charge);
-        assert!(store.take(&mut state, &TestKey(1)).is_none());
-        assert!(store.take(&mut state, &TestKey(2)).is_some());
+        let mut state = SessionState::new(sequence_charge());
+        state.put(sequence_key(1), sequence(1));
+        assert!(state.put(sequence_key(2), sequence(2)));
+        assert!(state.sequences.peek(&sequence_key(1)).is_none());
+        assert!(state.sequences.peek(&sequence_key(2)).is_some());
+        assert!(!state.take_dropped(), "evicting older state is not a loss");
+        assert!(state.take_evicted());
+        assert!(!state.take_evicted(), "a frame consumes the note once");
+        assert_consistent(&state);
+    }
+
+    #[test]
+    fn a_newer_entry_evicts_the_oldest_entry_of_another_table() {
+        // One byte short of room for both.
+        let mut state = SessionState::new(template_charge(8) + sequence_charge() - 1);
+        state.put(sequence_key(1), sequence(1));
+        assert!(state.put(template_key(1), template(8)));
+
+        assert!(state.sequences.is_empty());
+        assert!(state.templates.peek(&template_key(1)).is_some());
+        assert!(!state.take_dropped());
+        assert_consistent(&state);
+    }
+
+    #[test]
+    fn the_least_recently_used_entry_goes_first_whichever_table_holds_it() {
+        let mut state = SessionState::new(template_charge(8) + sequence_charge());
+        state.put(template_key(1), template(8));
+        state.put(sequence_key(1), sequence(1));
+        assert!(state.put(sequence_key(2), sequence(2)));
+
+        assert!(state.templates.is_empty());
+        assert_eq!(state.sequences.len(), 2);
+        assert_consistent(&state);
+    }
+
+    #[test]
+    fn growth_in_place_evicts_older_state_before_the_grown_entry() {
+        let mut state = SessionState::new(template_charge(8) + sequence_charge() - 1);
+        state.put(sequence_key(1), sequence(1));
+        state.put(template_key(1), template(1));
+        if let Some(entry) = state
+            .templates
+            .get_mut_for_conversation(&mut state.budget, &template_key(1))
+        {
+            entry.fields = template(8).fields;
+        }
+        state.recharge::<TemplateEntry>(&template_key(1));
+
+        assert_eq!(state.used(), template_charge(8));
+        assert!(state.sequences.is_empty());
+        assert!(!state.take_dropped());
+        assert_consistent(&state);
+    }
+
+    #[test]
+    fn an_entry_that_grows_past_the_limit_is_reported_lost() {
+        let mut state = SessionState::new(template_charge(1));
+        state.put(template_key(1), template(1));
+        if let Some(entry) = state
+            .templates
+            .get_mut_for_conversation(&mut state.budget, &template_key(1))
+        {
+            entry.fields = template(2).fields;
+        }
+        state.recharge::<TemplateEntry>(&template_key(1));
+
+        assert_eq!(state.used(), 0);
+        assert!(state.templates.is_empty());
+        assert!(state.take_dropped());
+        assert_consistent(&state);
+    }
+
+    #[test]
+    fn an_entry_that_outgrows_the_limit_evicts_nothing_else() {
+        let mut state = SessionState::new(template_charge(1) + sequence_charge());
+        state.put(sequence_key(1), sequence(1));
+        state.put(template_key(1), template(1));
+        if let Some(entry) = state
+            .templates
+            .get_mut_for_conversation(&mut state.budget, &template_key(1))
+        {
+            entry.fields = template(64).fields;
+        }
+        state.recharge::<TemplateEntry>(&template_key(1));
+
+        assert!(state.templates.is_empty());
+        assert!(
+            state.sequences.peek(&sequence_key(1)).is_some(),
+            "older state that fits stays"
+        );
+        assert_eq!(state.used(), sequence_charge());
+        assert!(state.take_dropped());
+        assert!(!state.take_evicted());
+        assert_consistent(&state);
     }
 
     #[test]
     fn a_value_larger_than_the_budget_is_dropped() {
-        let mut state = budget(one_entry() + 50);
-        let mut store = StateStore::new();
-        let outcome = store.put(&mut state, TestKey(1), TestValue(51));
-        assert!(outcome.dropped);
-        assert_eq!(outcome.evicted, 0);
-        assert_eq!(outcome.charged, 0);
-        assert_eq!(state.used(), 0);
-        assert!(store.is_empty());
+        let mut state = SessionState::new(template_charge(1));
+        state.put(sequence_key(1), sequence(1));
+        assert!(!state.put(template_key(1), template(2)));
+        assert!(
+            state.sequences.peek(&sequence_key(1)).is_some(),
+            "a value that cannot fit evicts nothing"
+        );
+        assert!(state.templates.is_empty());
         assert!(state.take_dropped());
+        assert!(!state.take_evicted());
+        assert_consistent(&state);
         let expert = state_dropped_expert();
         assert_eq!(expert.severity, Severity::Warning);
         assert_eq!(expert.group, Group::Sequence);
@@ -609,34 +700,64 @@ mod tests {
 
     #[test]
     fn zero_budget_retains_nothing() {
-        let mut state = budget(0);
-        let mut store = StateStore::new();
-        let outcome = store.put(&mut state, TestKey(1), TestValue(0));
-        assert!(outcome.dropped);
+        let mut state = SessionState::new(0);
+        assert!(!state.put(sequence_key(1), sequence(1)));
         assert_eq!(state.used(), 0);
-        assert!(store.is_empty());
+        assert!(state.sequences.is_empty());
         assert!(
             !state.take_dropped(),
             "disabled retention is not a state loss"
         );
+        assert!(!state.take_evicted());
+        assert_consistent(&state);
     }
 
     #[test]
     fn suspended_state_neither_reads_nor_writes() {
-        let mut state = budget(10_000);
-        let mut store = StateStore::new();
-        store.put(&mut state, TestKey(1), TestValue(10));
+        let mut state = SessionState::new(1 << 20);
+        state.put(sequence_key(1), sequence(1));
 
         assert!(!state.set_suspended(true));
-        assert!(store.take(&mut state, &TestKey(1)).is_none());
-        let outcome = store.put(&mut state, TestKey(2), TestValue(10));
-        assert_eq!(outcome, PutOutcome::default());
-        store.touch(&mut state, &TestKey(1));
-        assert_eq!(store.len(), 1);
-        assert_eq!(state.used(), one_entry() + 10);
+        assert!(state.lookup_sequence(&sequence_key(1)).is_none());
+        assert!(!state.put(sequence_key(2), sequence(2)));
+        assert_eq!(state.sequences.len(), 1);
+        assert_eq!(state.used(), sequence_charge());
 
         assert!(state.set_suspended(false));
-        assert!(store.take(&mut state, &TestKey(1)).is_some());
-        assert_eq!(state.used(), 0);
+        assert!(state.lookup_sequence(&sequence_key(1)).is_some());
+        assert_consistent(&state);
+    }
+
+    #[test]
+    fn a_conversation_stored_while_suspended_still_settles_the_budget() {
+        let (conversation, _) = ConversationKey::ipv4([192, 0, 2, 1], 53, [192, 0, 2, 2], 1024);
+        let mut probe = SessionState::new(1 << 20);
+        probe.udp_stream_timed(conversation, true, None);
+        let conversation_charge = probe.used();
+        assert!(sequence_charge() <= conversation_charge);
+
+        let mut state = SessionState::new(conversation_charge);
+        state.put(sequence_key(1), sequence(1));
+        state.set_suspended(true);
+        state.udp_stream_timed(conversation, true, None);
+
+        assert!(state.sequences.is_empty(), "older state made room");
+        assert_eq!(state.conversations.len(), 1);
+        assert_consistent(&state);
+    }
+
+    #[test]
+    fn an_exhausted_clock_stops_retaining_new_values() {
+        let mut state = SessionState::new(1 << 20);
+        state.put(sequence_key(1), sequence(1));
+        state.budget.clock = u64::MAX;
+
+        assert!(!state.put(sequence_key(2), sequence(2)));
+        assert!(state.take_dropped());
+        assert!(
+            state.lookup_sequence(&sequence_key(1)).is_some(),
+            "a lookup keeps the old stamp"
+        );
+        assert_consistent(&state);
     }
 }

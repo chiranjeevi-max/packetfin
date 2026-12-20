@@ -172,9 +172,15 @@ fn stored_frame_fields(name: &str) -> golden::Golden {
 }
 
 fn assert_golden(name: &str, run: &Run) {
-    if let Err(message) =
-        golden::compare_golden_stdout_status(name, "frame-fields", &run.stdout, status_code(run))
-    {
+    let Some(case) = fixture(name)
+        .cases()
+        .into_iter()
+        .find(|case| case.id == "frame-fields")
+    else {
+        eprintln!("{name} has no frame-fields case");
+        std::process::exit(1);
+    };
+    if let Err(message) = golden::compare_case(name, &case, &run.stdout, status_code(run)) {
         eprintln!("{message}");
         eprintln!("observed stderr: {}", stderr_text(run));
         eprintln!(

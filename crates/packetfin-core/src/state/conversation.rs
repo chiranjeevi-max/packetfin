@@ -148,6 +148,14 @@ pub(crate) struct TcpSegment {
     pub(crate) rst: bool,
 }
 
+impl TcpSegment {
+    /// A SYN without ACK opens a connection. A SYN-ACK may answer the
+    /// current handshake, so it does not.
+    fn opening(self) -> bool {
+        self.syn && !self.ack
+    }
+}
+
 /// The stream number and packet number assigned to one packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StreamAssignment {
@@ -170,6 +178,17 @@ pub(crate) struct TcpConversation {
     analysis: Box<TcpAnalysisState>,
     /// Whether this conversation has seen a FIN or RST.
     saw_rst_or_fin: bool,
+    /// The direction whose opening SYN started this conversation, until the
+    /// SYN-ACK that acknowledges it completes the handshake.
+    syn_direction: Option<u8>,
+    /// The connection completed its handshake here, so nothing of an
+    /// earlier connection on the tuple continues in it; false when the
+    /// capture joined the connection after its start.
+    opened: bool,
+    /// How many handshakes the session completed before this one, which
+    /// orders it against overflows of the HTTP/2 lost-direction record.
+    /// Kept beside `opened` so the conversation's size does not grow.
+    handshake: u32,
 }
 
 /// Whether a SYN continues the existing conversation or starts a new one.
@@ -188,6 +207,9 @@ impl TcpConversation {
             packets: 0,
             analysis: Box::new(TcpAnalysisState::default()),
             saw_rst_or_fin: false,
+            syn_direction: None,
+            opened: false,
+            handshake: 0,
         }
     }
 
@@ -222,6 +244,42 @@ impl TcpConversation {
         // closure state even though they do not seed sequence bases.
         self.saw_rst_or_fin |= segment.rst || (segment.fin && segment.ack);
         Disposition::Keep
+    }
+
+    /// Start the conversation from its first segment, an opening SYN or not.
+    /// A quoted header is not traffic, so it opens nothing.
+    fn start(&mut self, segment: TcpSegment, quoted: bool) {
+        if segment.opening() && !quoted {
+            self.syn_direction = u8::try_from(segment.direction).ok();
+        }
+    }
+
+    /// Whether `segment` completes the handshake of the opening SYN: a
+    /// SYN-ACK from the peer acknowledging its sequence number (RFC 9293
+    /// section 3.5). A late or duplicate SYN on a connection that goes on
+    /// draws an ACK instead (section 3.10.7.4), so the connection stays
+    /// unconfirmed. On success the conversation records `handshake`, its
+    /// number.
+    fn complete_handshake(&mut self, segment: TcpSegment, quoted: bool, handshake: u32) -> bool {
+        let Some(syn_direction) = self.syn_direction else {
+            return false;
+        };
+        let opener = usize::from(syn_direction);
+        let answers = !quoted
+            && segment.syn
+            && segment.ack
+            && segment.direction == opener ^ 1
+            && self
+                .analysis
+                .direction(opener)
+                .and_then(|endpoint| endpoint.base())
+                == Some(segment.acknowledgement.wrapping_sub(1));
+        if answers {
+            self.syn_direction = None;
+            self.opened = true;
+            self.handshake = handshake;
+        }
+        answers
     }
 }
 
@@ -359,6 +417,11 @@ impl SessionState {
         {
             Some(ConversationState::Tcp(conversation)) => {
                 if conversation.observe(segment, quoted) == Disposition::Keep {
+                    let opened = conversation.complete_handshake(
+                        segment,
+                        quoted,
+                        self.http2_lost.handshakes(),
+                    );
                     conversation.packets = conversation.packets.saturating_add(1);
                     let stream = conversation.stream;
                     let packet_number = conversation.packets;
@@ -370,20 +433,24 @@ impl SessionState {
                         file,
                         quoted,
                     );
-                    self.conversations
-                        .recharge_for_conversation(&mut self.budget, &store_key);
-                    self.conversations
-                        .shrink_to_fit(&mut self.budget, &store_key);
+                    self.recharge::<ConversationState>(&store_key);
+                    if opened {
+                        self.http2_open_connection(key);
+                    }
                     return state;
                 }
                 self.end_tcp_connection(key);
                 true
             }
-            _ => false,
+            _ => {
+                self.end_evicted_connection(key, segment);
+                false
+            }
         };
 
         let mut conversation = TcpConversation::new(next_stream(&mut self.next_tcp_stream));
         conversation.observe(segment, quoted);
+        conversation.start(segment, quoted);
         if restarted {
             conversation.analysis.mark_reused_ports();
         }
@@ -396,11 +463,7 @@ impl SessionState {
             file,
             quoted,
         );
-        self.conversations.put_for_conversation(
-            &mut self.budget,
-            store_key,
-            ConversationState::Tcp(conversation),
-        );
+        self.put_conversation(store_key, ConversationState::Tcp(conversation));
         state
     }
 
@@ -479,28 +542,59 @@ impl SessionState {
             .get_mut_for_conversation(&mut self.budget, &store_key)
         {
             if conversation.observe(segment, quoted) == Disposition::Keep {
+                let opened =
+                    conversation.complete_handshake(segment, quoted, self.http2_lost.handshakes());
                 conversation.packets = conversation.packets.saturating_add(1);
-                return StreamAssignment {
+                let assignment = StreamAssignment {
                     index: conversation.stream,
                     packet_number: conversation.packets,
                 };
+                if opened {
+                    self.http2_open_connection(key);
+                }
+                return assignment;
             }
             self.end_tcp_connection(key);
+        } else {
+            self.end_evicted_connection(key, segment);
         }
 
         let mut conversation = TcpConversation::new(next_stream(&mut self.next_tcp_stream));
         conversation.observe(segment, quoted);
+        conversation.start(segment, quoted);
         conversation.packets = 1;
         let assignment = StreamAssignment {
             index: conversation.stream,
             packet_number: conversation.packets,
         };
-        self.conversations.put_for_conversation(
-            &mut self.budget,
-            store_key,
-            ConversationState::Tcp(conversation),
-        );
+        self.put_conversation(store_key, ConversationState::Tcp(conversation));
         assignment
+    }
+
+    /// End what an earlier connection left on a tuple whose conversation is
+    /// gone, when a SYN opens a new one there.
+    ///
+    /// Eviction can remove the conversation and keep its application state,
+    /// and without the conversation no restart is detected. An opening SYN
+    /// (SYN without ACK) starts a new connection either way, so nothing the
+    /// tuple holds belongs to it. A SYN-ACK may answer the current
+    /// handshake, and other segments continue the connection, so they keep
+    /// their state.
+    fn end_evicted_connection(&mut self, key: ConversationKey, segment: TcpSegment) {
+        if segment.opening() {
+            self.end_tcp_connection(key);
+        }
+    }
+
+    /// The number of the handshake that opened the connection, while its
+    /// conversation is stored.
+    pub(super) fn tcp_opened(&self, key: ConversationKey) -> Option<u32> {
+        match self.conversations.peek(&ConversationStateKey::Tcp(key)) {
+            Some(ConversationState::Tcp(conversation)) => {
+                conversation.opened.then_some(conversation.handshake)
+            }
+            _ => None,
+        }
     }
 
     /// End a TCP connection whose endpoints a new SYN reuses.
@@ -509,18 +603,14 @@ impl SessionState {
     /// takes a new stream number, and nothing the old one left pending can
     /// answer or continue in it. Its DNS queries, HTTP/1.x requests and
     /// CONNECT tunnel, HTTP/2 connection state and TLS record state end
-    /// here.
+    /// here; an HTTP/2 body loss lasts until the new connection completes
+    /// its handshake, since the SYN may be a duplicate.
     fn end_tcp_connection(&mut self, key: ConversationKey) {
         self.conversations
             .take_for_conversation(&mut self.budget, &ConversationStateKey::Tcp(key));
         self.dns_tcp.take_for_conversation(&mut self.budget, &key);
         self.http.take_for_conversation(&mut self.budget, &key);
-        super::http2::forget_conversation(
-            &mut self.budget,
-            &mut self.http2,
-            &mut self.http2_streams,
-            key,
-        );
+        self.http2_end_connection(key);
         self.forget_tls_connection(key);
     }
 
@@ -550,15 +640,10 @@ impl SessionState {
         } else {
             timestamp.and_then(timestamp_nanos)
         };
-        let Self {
-            budget,
-            conversations,
-            next_udp_stream,
-            ..
-        } = self;
         let store_key = ConversationStateKey::Udp(key);
-        if let Some(ConversationState::Udp(conversation)) =
-            conversations.get_mut_for_conversation(budget, &store_key)
+        if let Some(ConversationState::Udp(conversation)) = self
+            .conversations
+            .get_mut_for_conversation(&mut self.budget, &store_key)
         {
             if !quoted {
                 conversation.packets = conversation.packets.saturating_add(1);
@@ -574,7 +659,7 @@ impl SessionState {
         }
 
         let mut conversation = UdpConversation {
-            stream: next_stream(next_udp_stream),
+            stream: next_stream(&mut self.next_udp_stream),
             packets: u32::from(!quoted),
             first_time: NO_UDP_TIME,
             last_time: NO_UDP_TIME,
@@ -584,7 +669,7 @@ impl SessionState {
             index: conversation.stream,
             packet_number: conversation.packets,
         };
-        conversations.put_for_conversation(budget, store_key, ConversationState::Udp(conversation));
+        self.put_conversation(store_key, ConversationState::Udp(conversation));
         (assignment, times)
     }
 }
@@ -599,6 +684,7 @@ fn next_stream(counter: &mut u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::stream::{DnsConversation, HttpConversation};
     use crate::state::{DEFAULT_STATE_BUDGET, SessionState, StateStore};
 
     const SOURCE: [u8; 4] = [192, 0, 2, 1];
@@ -726,6 +812,78 @@ mod tests {
                 packet_number: 3
             }
         );
+    }
+
+    /// Record one segment through the stream-only or the analysis path.
+    fn open(state: &mut SessionState, key: ConversationKey, segment: TcpSegment, analyzed: bool) {
+        if !analyzed {
+            state.tcp_stream(key, segment, false);
+            return;
+        }
+        let observation = TcpObservation {
+            direction: segment.direction,
+            sequence: segment.sequence,
+            acknowledgement: segment.acknowledgement,
+            window: 65_535,
+            payload_len: 0,
+            syn: segment.syn,
+            ack: segment.ack,
+            fin: segment.fin,
+            rst: segment.rst,
+            psh: false,
+            wscale: None,
+            has_sack: false,
+            sack_delivered: 0,
+            frame: 1,
+            timestamp: None,
+            ulp: None,
+            payload: Vec::new(),
+        };
+        let options = TcpAnalysisOptions {
+            analyze: true,
+            relative: true,
+            track_bytes_in_flight: true,
+            default_window_scaling: -1,
+            fastrt_supersedes_ooo: true,
+        };
+        state.tcp_observe(key, observation, options, 1, false);
+    }
+
+    #[test]
+    fn a_syn_whose_conversation_was_evicted_ends_the_old_connection() {
+        let (key, direction) = tcp_key(40_000, 443);
+        let store_key = ConversationStateKey::Tcp(key);
+        for analyzed in [false, true] {
+            let mut state = SessionState::new(1 << 20);
+            open(&mut state, key, syn(direction, 1_000), analyzed);
+            assert!(state.put(key, HttpConversation::default()));
+            assert!(state.put(key, DnsConversation::default()));
+            state
+                .conversations
+                .take_for_conversation(&mut state.budget, &store_key);
+            // A later segment of the same connection keeps what it left, and
+            // so does a SYN-ACK, which may still belong to its handshake.
+            open(&mut state, key, plain(direction, 1_001), analyzed);
+            assert!(state.http.contains_key(&key), "analyzed {analyzed}");
+            state
+                .conversations
+                .take_for_conversation(&mut state.budget, &store_key);
+            open(
+                &mut state,
+                key,
+                syn_ack(1 - direction, 9_000, 1_001),
+                analyzed,
+            );
+            assert!(state.http.contains_key(&key), "analyzed {analyzed}");
+            state
+                .conversations
+                .take_for_conversation(&mut state.budget, &store_key);
+            // A SYN opens a new connection (RFC 9293 section 3.5), which
+            // must not inherit the evicted one's requests or tunnel.
+            open(&mut state, key, syn(direction, 2_000), analyzed);
+            assert!(!state.http.contains_key(&key), "analyzed {analyzed}");
+            assert!(!state.dns_tcp.contains_key(&key), "analyzed {analyzed}");
+        }
     }
 
     #[test]
@@ -1160,17 +1318,16 @@ mod tests {
 
     #[test]
     fn a_tcp_put_evicts_an_older_udp_conversation() {
-        let udp_charge = StateStore::<ConversationStateKey, ConversationState>::charge_for(
-            &ConversationState::Udp(UdpConversation {
+        let udp_charge =
+            StateStore::<ConversationState>::charge_for(&ConversationState::Udp(UdpConversation {
                 stream: 0,
                 packets: 0,
                 first_time: NO_UDP_TIME,
                 last_time: NO_UDP_TIME,
-            }),
-        );
-        let tcp_charge = StateStore::<ConversationStateKey, ConversationState>::charge_for(
-            &ConversationState::Tcp(TcpConversation::new(0)),
-        );
+            }));
+        let tcp_charge = StateStore::<ConversationState>::charge_for(&ConversationState::Tcp(
+            TcpConversation::new(0),
+        ));
         let budget = udp_charge
             .saturating_mul(2)
             .saturating_add(tcp_charge)
@@ -1264,16 +1421,15 @@ mod tests {
 
     #[test]
     fn a_million_conversations_exceed_the_default_budget() {
-        let udp_charge = StateStore::<ConversationStateKey, ConversationState>::charge_for(
-            &ConversationState::Udp(UdpConversation {
+        let udp_charge =
+            StateStore::<ConversationState>::charge_for(&ConversationState::Udp(UdpConversation {
                 stream: 0,
                 packets: 0,
                 first_time: NO_UDP_TIME,
                 last_time: NO_UDP_TIME,
-            }),
-        );
+            }));
         assert_eq!(
-            udp_charge, 768,
+            udp_charge, 784,
             "recalibrate MAP_ENTRY_OVERHEAD and the flood benchmark when sizes change"
         );
         assert!(

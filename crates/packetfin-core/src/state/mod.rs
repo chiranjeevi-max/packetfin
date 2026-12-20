@@ -20,11 +20,13 @@ mod renumber;
 mod sequence;
 mod snmp;
 mod stream;
+mod tables;
 mod tcp;
 mod template;
 
 pub(crate) use http2::{
-    BlockFragment, BlockOrigin, BlockStart, BodyFragmentView, DataOutcome, Http2Data, Http2Key,
+    BlockFragment, BlockOrigin, BlockStart, BodyFailure, BodyFragmentView, DataOutcome, Http2Data,
+    Http2Key,
 };
 pub(crate) use stream::{
     PduAction, PlaintextAlpn, ReassembledPdu, ReassemblyReport, SegmentDataPiece, Ulp,
@@ -44,21 +46,19 @@ pub use annotations::{
     apply_dns_annotations, expert_label_only, expert_offending,
 };
 pub(crate) use annotations::{add_request_link, add_retransmission, add_time};
-use budget::Budget;
-pub use budget::{PutOutcome, StateStore, StateValue};
+pub(crate) use budget::StateValue;
+use budget::{Budget, StateStore};
+use conversation::ConversationState;
 pub(crate) use conversation::{ConversationKey, StreamAssignment, TcpSegment};
-use conversation::{ConversationState, ConversationStateKey};
 pub(crate) use dns::{DnsTransaction, DnsTransactionKey};
 pub(crate) use fragment::{
     Frag4Key, Frag6Key, FragmentKey, FragmentOutcome, FragmentPart, FragmentRecord, Reassembly,
 };
 pub use renumber::RenumberMap;
-use sequence::SequenceCache;
 pub(crate) use sequence::{SequenceKey, SequenceState};
 pub(crate) use snmp::{SnmpTransaction, SnmpTransactionKey};
 use stream::{DnsConversation, HttpConversation, TlsConversation, TlsHandshake};
 pub(crate) use stream::{DnsRequestOutcome, DnsResponseOutcome, HttpRequestInfo, elapsed_nanos};
-use template::TemplateCache;
 pub(crate) use template::{
     ExporterAddress, MAX_TEMPLATE_FIELDS, TemplateEntry, TemplateField, TemplateKey, TemplateKind,
 };
@@ -265,31 +265,37 @@ pub enum PassMode {
 #[derive(Debug)]
 pub struct SessionState {
     budget: Budget,
-    /// One table for TCP and UDP so a single LRU and byte budget cover both.
-    conversations: StateStore<ConversationStateKey, ConversationState>,
-    /// One table for IPv4 and IPv6 fragments so the global LRU covers both.
-    fragments: StateStore<FragmentKey, fragment::FragmentBuffer>,
-    templates: TemplateCache,
-    sequences: SequenceCache,
+    /// TCP and UDP conversations, keyed by transport.
+    conversations: StateStore<ConversationState>,
+    /// IPv4 and IPv6 fragment buffers.
+    fragments: StateStore<fragment::FragmentBuffer>,
+    /// NetFlow v9 and IPFIX templates, with caps of their own.
+    templates: StateStore<TemplateEntry>,
+    /// Flow export sequence expectations.
+    sequences: StateStore<SequenceState>,
     /// DNS transaction state for UDP-family messages, bounded by the ledger.
-    dns: StateStore<DnsTransactionKey, DnsTransaction>,
+    dns: StateStore<DnsTransaction>,
     /// Pending SNMP requests, bounded by the same ledger.
-    snmp: StateStore<SnmpTransactionKey, SnmpTransaction>,
+    snmp: StateStore<SnmpTransaction>,
     /// DNS-over-TCP transaction state.
-    dns_tcp: StateStore<ConversationKey, DnsConversation>,
+    dns_tcp: StateStore<DnsConversation>,
     /// HTTP request/response tail per TCP conversation.
-    http: StateStore<ConversationKey, HttpConversation>,
+    http: StateStore<HttpConversation>,
     /// HTTP/2 header compression, windows and pending blocks per direction.
-    http2: StateStore<Http2Key, http2::Http2Direction>,
+    http2: StateStore<http2::Http2Direction>,
     /// HTTP/2 request/response linkage and DATA bodies per conversation.
-    http2_streams: StateStore<ConversationKey, http2::Http2Streams>,
+    http2_streams: StateStore<http2::Http2Streams>,
+    /// HTTP/2 body loss that outlived its conversation's evicted state, in
+    /// fixed slots outside the budget.
+    http2_lost: http2::LostDirections,
     /// TLS session version per TCP conversation.
-    tls: StateStore<ConversationKey, TlsConversation>,
+    tls: StateStore<TlsConversation>,
     /// TLS record flows and decrypted plaintext streams.
-    tls_flows: StateStore<ConversationKey, TlsFlow>,
+    tls_flows: StateStore<TlsFlow>,
     /// TLS handshake fragments carried across segments.
-    tls_handshake: StateStore<stream::TlsHandshakeKey, TlsHandshake>,
-    tls_plaintext: StateStore<stream::TlsPlaintextKey, stream::TlsPlaintext>,
+    tls_handshake: StateStore<TlsHandshake>,
+    /// TLS plaintext framing per conversation.
+    tls_plaintext: StateStore<stream::TlsPlaintext>,
     tls_secrets: TlsSecretCache,
     keylog: Option<Arc<KeyLog>>,
     export_tls_keys: bool,
@@ -320,20 +326,21 @@ impl SessionState {
     pub fn with_annotations(limit: usize, annotations: AnnotationStore) -> Self {
         Self {
             budget: Budget::new(limit),
-            conversations: StateStore::new(),
-            fragments: StateStore::new(),
-            templates: TemplateCache::new(),
-            sequences: SequenceCache::new(),
-            dns: StateStore::new(),
-            snmp: StateStore::new(),
-            dns_tcp: StateStore::new(),
-            http: StateStore::new(),
-            http2: StateStore::new(),
-            http2_streams: StateStore::new(),
-            tls: StateStore::new(),
-            tls_flows: StateStore::new(),
-            tls_handshake: StateStore::new(),
-            tls_plaintext: StateStore::new(),
+            conversations: StateStore::default(),
+            fragments: StateStore::default(),
+            templates: StateStore::default(),
+            sequences: StateStore::default(),
+            dns: StateStore::default(),
+            snmp: StateStore::default(),
+            dns_tcp: StateStore::default(),
+            http: StateStore::default(),
+            http2: StateStore::default(),
+            http2_streams: StateStore::default(),
+            http2_lost: http2::LostDirections::default(),
+            tls: StateStore::default(),
+            tls_flows: StateStore::default(),
+            tls_handshake: StateStore::default(),
+            tls_plaintext: StateStore::default(),
             tls_secrets: TlsSecretCache::new(),
             keylog: None,
             export_tls_keys: false,
@@ -390,6 +397,13 @@ impl SessionState {
         self.budget.take_dropped()
     }
 
+    /// Whether older state has been evicted to make room since the last
+    /// check; the decoder consumes this once per frame, like
+    /// [`SessionState::take_dropped`].
+    pub(crate) fn take_evicted(&mut self) -> bool {
+        self.budget.take_evicted()
+    }
+
     /// Install the loaded TLS key log for this session.
     ///
     /// The CLI reads the file once at startup; the decoder only receives the
@@ -435,7 +449,7 @@ impl SessionState {
 
     /// Return a TLS flow to the state store.
     pub(crate) fn put_tls_flow(&mut self, key: ConversationKey, flow: TlsFlow) {
-        self.tls_flows.put_with(&mut self.budget, key, flow);
+        self.put(key, flow);
     }
 
     /// Copy a cached TLS master secret by session id or ticket.
@@ -469,7 +483,7 @@ impl SessionState {
 
     /// Store or replace a DNS transaction.
     pub(crate) fn dns_put(&mut self, key: DnsTransactionKey, value: DnsTransaction) {
-        let _ = self.dns.put_with(&mut self.budget, key, value);
+        self.put(key, value);
     }
 
     /// Take a pending SNMP request out of its table.
@@ -479,7 +493,7 @@ impl SessionState {
 
     /// Store a pending SNMP request.
     pub(crate) fn snmp_put(&mut self, key: SnmpTransactionKey, value: SnmpTransaction) {
-        let _ = self.snmp.put_with(&mut self.budget, key, value);
+        self.put(key, value);
     }
 
     /// Apply the final TLS version label to every frame of a conversation.
@@ -519,13 +533,7 @@ impl SessionState {
         key: Frag4Key,
         part: FragmentPart<'_>,
     ) -> FragmentOutcome {
-        insert_fragment(
-            &mut self.fragments,
-            &mut self.budget,
-            FragmentKey::Ipv4(key),
-            part,
-            fragment::MAX_IPV4_DATAGRAM,
-        )
+        self.insert_fragment(FragmentKey::Ipv4(key), part, fragment::MAX_IPV4_DATAGRAM)
     }
 
     /// Add one IPv6 fragment to its datagram buffer and possibly reassemble.
@@ -534,73 +542,59 @@ impl SessionState {
         key: Frag6Key,
         part: FragmentPart<'_>,
     ) -> FragmentOutcome {
-        insert_fragment(
-            &mut self.fragments,
-            &mut self.budget,
-            FragmentKey::Ipv6(key),
-            part,
-            fragment::MAX_ASSEMBLED,
-        )
+        self.insert_fragment(FragmentKey::Ipv6(key), part, fragment::MAX_ASSEMBLED)
+    }
+
+    /// Add a fragment to the shared table and retain or release its buffer.
+    fn insert_fragment(
+        &mut self,
+        key: FragmentKey,
+        part: FragmentPart<'_>,
+        max_len: usize,
+    ) -> FragmentOutcome {
+        let mut buffer = self
+            .fragments
+            .take_with(&mut self.budget, &key)
+            .unwrap_or_default();
+        let outcome = buffer.insert(part, max_len);
+        // A quoted header retains nothing, and keeps its own outcome.
+        if outcome.keep_buffer()
+            && !buffer.is_empty()
+            && !self.budget.suspended()
+            && !self.put(key, buffer)
+        {
+            return FragmentOutcome::NotRetained;
+        }
+        outcome
     }
 
     /// Return a template and mark it most recently used.
     pub(crate) fn lookup_template(&mut self, key: &TemplateKey) -> Option<TemplateEntry> {
-        let Self {
-            budget, templates, ..
-        } = self;
-        templates.lookup(budget, key)
+        self.templates.get_with(&mut self.budget, key).cloned()
     }
 
-    /// Insert or replace a template in the bounded template cache.
-    pub(crate) fn store_template(&mut self, key: TemplateKey, entry: TemplateEntry) -> PutOutcome {
-        let Self {
-            budget, templates, ..
-        } = self;
-        templates.insert(budget, key, entry)
+    /// Insert or replace a template within the template caps and the
+    /// session budget.
+    pub(crate) fn store_template(&mut self, key: TemplateKey, entry: TemplateEntry) {
+        if template::make_room(&mut self.templates, &mut self.budget, &key, &entry) {
+            self.put(key, entry);
+        }
     }
 
     /// Remove a withdrawn template.
     pub(crate) fn remove_template(&mut self, key: &TemplateKey) -> bool {
-        let Self {
-            budget, templates, ..
-        } = self;
-        templates.remove(budget, key)
+        self.templates.take_with(&mut self.budget, key).is_some()
     }
 
     /// Return the sequence expectation state for one exporter stream.
     pub(crate) fn lookup_sequence(&mut self, key: &SequenceKey) -> Option<SequenceState> {
-        let Self {
-            budget, sequences, ..
-        } = self;
-        sequences.lookup(budget, key)
+        self.sequences.get_with(&mut self.budget, key).copied()
     }
 
     /// Remember the last sequence number and frame for one exporter stream.
-    pub(crate) fn store_sequence(&mut self, key: SequenceKey, state: SequenceState) -> PutOutcome {
-        let Self {
-            budget, sequences, ..
-        } = self;
-        sequences.insert(budget, key, state)
+    pub(crate) fn store_sequence(&mut self, key: SequenceKey, state: SequenceState) {
+        self.put(key, state);
     }
-}
-
-/// Add a fragment to the shared table and retain or release its buffer.
-fn insert_fragment(
-    store: &mut StateStore<FragmentKey, fragment::FragmentBuffer>,
-    budget: &mut Budget,
-    key: FragmentKey,
-    part: FragmentPart<'_>,
-    max_len: usize,
-) -> FragmentOutcome {
-    let mut buffer = store.take_with(budget, &key).unwrap_or_default();
-    let outcome = buffer.insert(part, max_len);
-    if outcome.keep_buffer() && !buffer.is_empty() {
-        let inserted = store.put_with(budget, key, buffer);
-        if inserted.dropped {
-            return FragmentOutcome::NotRetained;
-        }
-    }
-    outcome
 }
 
 /// Decode a capture's frames in order with state shared between them.
@@ -834,8 +828,10 @@ impl DecodeSession {
             observe_only,
         );
         if self.state.take_dropped() {
-            let expert = budget::state_dropped_expert();
-            packet.tree.frame.add_expert(expert);
+            packet.tree.frame.add_expert(budget::state_dropped_expert());
+        }
+        if self.state.take_evicted() {
+            packet.tree.frame.add_expert(budget::state_evicted_expert());
         }
         packet
     }
@@ -941,20 +937,19 @@ mod tests {
 
     #[test]
     fn a_drop_before_a_frame_becomes_a_warning_on_that_frame() {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        struct Key(u8);
-        struct Value;
-
-        impl StateValue for Value {
-            fn state_bytes(&self) -> usize {
-                0
-            }
-        }
-
         let mut session = DecodeSession::with_budget(DecodeOptions::default(), 1);
-        let mut store = StateStore::<Key, Value>::new();
-        let outcome = store.put(&mut session.state, Key(1), Value);
-        assert!(outcome.dropped);
+        let key = SequenceKey {
+            exporter: ExporterAddress::V4([192, 0, 2, 1]),
+            port: 2055,
+            transport: 17,
+            domain: 0,
+        };
+        let state = SequenceState {
+            expected: 1,
+            previous_frame: 1,
+        };
+        session.state.store_sequence(key, state);
+        assert!(session.state.lookup_sequence(&key).is_none());
 
         let packet = session.decode(&frame());
         let experts = &packet.tree.frame.experts;

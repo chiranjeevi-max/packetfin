@@ -232,6 +232,101 @@ fn state_budget_changes_stream_retention() {
     assert_eq!(String::from_utf8_lossy(&disabled.stdout), expected);
 }
 
+/// A frame whose own state the budget cannot keep carries the loss expert
+/// in every tree output; disabling retention is not a loss.
+#[test]
+fn state_loss_expert_renders_in_every_tree_output() {
+    const LOSS: &str = "state budget exhausted; state dropped";
+    let capture = fixture_path("udp-streams.pcap");
+    // Raw JSON carries an expert's keys but never its text.
+    let formats: [(&[&str], &str); 5] = [
+        (&["-V"], LOSS),
+        (&["-T", "pdml"], LOSS),
+        (&["-T", "json"], LOSS),
+        (&["-T", "jsonraw"], "\"_ws.expert.message_raw\""),
+        (&["-T", "ek"], LOSS),
+    ];
+    for (format, marker) in formats {
+        for (budget, lost) in [("1", true), ("0", false)] {
+            let mut args = vec!["-n", "-c", "1", "--pf-state-budget", budget, "-r", &capture];
+            args.extend_from_slice(format);
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(0), "{format:?} budget {budget}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                stdout.contains(marker),
+                lost,
+                "{format:?} budget {budget}:\n{stdout}"
+            );
+        }
+    }
+}
+
+/// The frame's experts are frame children, so `-j frame` filters them and
+/// `-J frame` expands them in every format that takes a child filter.
+#[test]
+fn frame_experts_follow_the_frame_child_filter() {
+    let capture = fixture_path("udp-streams.pcap");
+    // Each format's marker for a filtered expert and for its expanded message.
+    let formats: [(&str, &str, &str); 3] = [
+        (
+            "pdml",
+            "<field name=\"filtered\" value=\"_ws.expert\" />",
+            "name=\"_ws.expert.message\"",
+        ),
+        (
+            "json",
+            "\"filtered\": \"_ws.expert\"",
+            "\"_ws.expert.message\"",
+        ),
+        (
+            "ek",
+            "\"filtered\":\"_ws.expert\"",
+            "\"_ws_expert__ws_expert_message\"",
+        ),
+    ];
+    for (format, filtered, expanded) in formats {
+        for (option, hidden) in [("-j", true), ("-J", false)] {
+            let output = run(&[
+                "-n",
+                "-c",
+                "1",
+                "--pf-state-budget",
+                "1",
+                "-T",
+                format,
+                option,
+                "frame",
+                "-r",
+                &capture,
+            ]);
+            assert_eq!(output.status.code(), Some(0), "{format} {option}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                (stdout.contains(filtered), stdout.contains(expanded)),
+                (hidden, !hidden),
+                "{format} {option} frame:\n{stdout}"
+            );
+        }
+    }
+}
+
+/// Each frame that evicts older state to make room carries one note, and
+/// a budget with room to spare evicts nothing.
+#[test]
+fn state_eviction_note_marks_each_evicting_frame() {
+    const NOTE: &str = "[Expert Info (Note/Sequence): state budget exhausted; older state evicted]";
+    let capture = fixture_path("udp-streams.pcap");
+    // Room for one 784-byte UDP conversation: frames 3 to 8 each start a
+    // conversation that evicts the previous one.
+    for (budget, notes) in [("800", 6), ("268435456", 0)] {
+        let output = run(&["-n", "-V", "--pf-state-budget", budget, "-r", &capture]);
+        assert_eq!(output.status.code(), Some(0), "budget {budget}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.matches(NOTE).count(), notes, "budget {budget}");
+    }
+}
+
 /// Replace the PDML `<pdml ... time="...">` wall-clock attribute with a
 /// fixed placeholder. Two invocations can straddle a second boundary even
 /// when their packet output is identical; this test compares packet limits,

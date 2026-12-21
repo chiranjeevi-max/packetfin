@@ -66,7 +66,7 @@ F	Explicit Congestion Notification	ip.dsfield.ecn	FT_UINT8	ip	BASE_DEC	0x3
 F	Total Length	ip.len	FT_UINT16	ip	BASE_DEC	0x0	
 F	Identification	ip.id	FT_UINT16	ip	BASE_HEX_DEC	0x0	
 F	Flags	ip.flags	FT_UINT8	ip	BASE_HEX	0xe0	
-F	Reserved bit	ip.flags.rb	FT_BOOLEAN	ip	8	0x80	
+F	Reserved bit	ip.flags.rb	FT_BOOLEAN	ip	8	0x80	Reserved bit (must be zero; RFC 791)
 F	Don't fragment	ip.flags.df	FT_BOOLEAN	ip	8	0x40	
 F	More fragments	ip.flags.mf	FT_BOOLEAN	ip	8	0x20	
 F	Fragment Offset	ip.frag_offset	FT_UINT16	ip	BASE_DEC	0x1fff	
@@ -237,23 +237,23 @@ F	Time since first frame in this TCP stream	tcp.time_relative	FT_RELATIVE_TIME	t
 F	Time since previous frame in this TCP stream	tcp.time_delta	FT_RELATIVE_TIME	tcp		0x0	Time delta from previous frame in this TCP stream
 F	TCP segment data	tcp.segment_data	FT_BYTES	tcp		0x0	A data segment used in reassembly of an upper-layer protocol (ULP)
 F	TCP payload	tcp.payload	FT_BYTES	tcp		0x0	The TCP payload of this packet
-F	Invalid length for option	tcp.option.len.invalid	FT_NONE	tcp		0x0	
-F	This frame is a (suspected) retransmission	tcp.analysis.retransmission	FT_NONE	tcp		0x0	
-F	This frame is a (suspected) fast retransmission	tcp.analysis.fast_retransmission	FT_NONE	tcp		0x0	
-F	This frame is a (suspected) spurious retransmission	tcp.analysis.spurious_retransmission	FT_NONE	tcp		0x0	
-F	This frame is a (suspected) out-of-order segment	tcp.analysis.out_of_order	FT_NONE	tcp		0x0	
-F	A new tcp session is started with the same ports as an earlier session in this trace	tcp.analysis.reused_ports	FT_NONE	tcp		0x0	
-F	Previous segment(s) not captured (common at capture start)	tcp.analysis.lost_segment	FT_NONE	tcp		0x0	
-F	ACKed segment that wasn't captured (common at capture start)	tcp.analysis.ack_lost_segment	FT_NONE	tcp		0x0	
-F	TCP window update	tcp.analysis.window_update	FT_NONE	tcp		0x0	
-F	TCP window specified by the receiver is now completely full	tcp.analysis.window_full	FT_NONE	tcp		0x0	
-F	TCP keep-alive segment	tcp.analysis.keep_alive	FT_NONE	tcp		0x0	
-F	ACK to a TCP keep-alive segment	tcp.analysis.keep_alive_ack	FT_NONE	tcp		0x0	
-F	TCP Zero Window Probe	tcp.analysis.zero_window_probe	FT_NONE	tcp		0x0	
-F	TCP Zero Window segment	tcp.analysis.zero_window	FT_NONE	tcp		0x0	
-F	ACK to a TCP Zero Window Probe	tcp.analysis.zero_window_probe_ack	FT_NONE	tcp		0x0	
-F	The SYN packet does not contain a MSS option	tcp.options.mss.absent	FT_NONE	tcp		0x0	
-F	The SYN packet does not contain a SACK PERM option	tcp.options.sack_perm.absent	FT_NONE	tcp		0x0	
+F	Invalid length for option	tcp.option.len.invalid	FT_NONE	tcp		0x0	Expert_Item
+F	This frame is a (suspected) retransmission	tcp.analysis.retransmission	FT_NONE	tcp		0x0	Expert_Item
+F	This frame is a (suspected) fast retransmission	tcp.analysis.fast_retransmission	FT_NONE	tcp		0x0	Expert_Item
+F	This frame is a (suspected) spurious retransmission	tcp.analysis.spurious_retransmission	FT_NONE	tcp		0x0	Expert_Item
+F	This frame is a (suspected) out-of-order segment	tcp.analysis.out_of_order	FT_NONE	tcp		0x0	Expert_Item
+F	A new tcp session is started with the same ports as an earlier session in this trace	tcp.analysis.reused_ports	FT_NONE	tcp		0x0	Expert_Item
+F	Previous segment(s) not captured (common at capture start)	tcp.analysis.lost_segment	FT_NONE	tcp		0x0	Expert_Item
+F	ACKed segment that wasn't captured (common at capture start)	tcp.analysis.ack_lost_segment	FT_NONE	tcp		0x0	Expert_Item
+F	TCP window update	tcp.analysis.window_update	FT_NONE	tcp		0x0	Expert_Item
+F	TCP window specified by the receiver is now completely full	tcp.analysis.window_full	FT_NONE	tcp		0x0	Expert_Item
+F	TCP keep-alive segment	tcp.analysis.keep_alive	FT_NONE	tcp		0x0	Expert_Item
+F	ACK to a TCP keep-alive segment	tcp.analysis.keep_alive_ack	FT_NONE	tcp		0x0	Expert_Item
+F	TCP Zero Window Probe	tcp.analysis.zero_window_probe	FT_NONE	tcp		0x0	Expert_Item
+F	TCP Zero Window segment	tcp.analysis.zero_window	FT_NONE	tcp		0x0	Expert_Item
+F	ACK to a TCP Zero Window Probe	tcp.analysis.zero_window_probe_ack	FT_NONE	tcp		0x0	Expert_Item
+F	The SYN packet does not contain a MSS option	tcp.options.mss.absent	FT_NONE	tcp		0x0	Expert_Item
+F	The SYN packet does not contain a SACK PERM option	tcp.options.sack_perm.absent	FT_NONE	tcp		0x0	Expert_Item
 F	Source Port	udp.srcport	FT_UINT16	udp	BASE_PT_UDP	0x0	
 F	Destination Port	udp.dstport	FT_UINT16	udp	BASE_PT_UDP	0x0	
 F	Source or Destination Port	udp.port	FT_UINT16	udp	BASE_PT_UDP	0x0	
@@ -264,7 +264,7 @@ F	Checksum	udp.checksum	FT_UINT16	udp	BASE_HEX	0x0	Checksum over the pseudo-head
 F	Calculated Checksum	udp.checksum_calculated	FT_UINT16	udp	BASE_HEX	0x0	The expected UDP checksum field as calculated from the UDP packet
 F	Checksum Status	udp.checksum.status	FT_UINT8	udp	BASE_NONE	0x0	
 F	Time since first frame	udp.time_relative	FT_RELATIVE_TIME	udp		0x0	Time relative to first frame in this UDP stream
-F	Time since previous frame	udp.time_delta	FT_RELATIVE_TIME	udp		0x0	Time delta from previous frame in UDP stream
+F	Time since previous frame	udp.time_delta	FT_RELATIVE_TIME	udp		0x0	Time delta from previous frame in this UDP stream
 F	Payload	udp.payload	FT_BYTES	udp		0x0	
 F	Length	dns.length	FT_UINT16	dns	BASE_DEC	0x0	Length of DNS-over-TCP request or response
 F	Transaction ID	dns.id	FT_UINT16	dns	BASE_HEX	0x0	Identification of transaction
@@ -344,9 +344,9 @@ F	Retransmitted response. Original response in	dns.retransmit_response_in	FT_FRA
 F	Time	dns.time	FT_RELATIVE_TIME	dns		0x0	The time between the Query and the Response
 F	Unsolicited	dns.unsolicited	FT_BOOLEAN	dns	0	0x0	This is an unsolicited response
 F	Data	dns.data	FT_BYTES	dns		0x0	
-F	DNS query retransmission	dns.retransmit_request	FT_NONE	dns		0x0	
-F	DNS response retransmission	dns.retransmit_response	FT_NONE	dns		0x0	
-F	DNS response missing	dns.response_missing	FT_NONE	dns		0x0	
+F	DNS query retransmission	dns.retransmit_request	FT_NONE	dns		0x0	Expert_Item
+F	DNS response retransmission	dns.retransmit_response	FT_NONE	dns		0x0	Expert_Item
+F	DNS response missing	dns.response_missing	FT_NONE	dns		0x0	Expert_Item
 F	Frame is BOOTP	dhcp.bootp	FT_BOOLEAN	dhcp	0	0x0	
 F	Message type	dhcp.type	FT_UINT8	dhcp	BASE_DEC	0x0	
 F	Hardware type	dhcp.hw.type	FT_UINT8	dhcp	BASE_HEX	0x0	
@@ -422,18 +422,18 @@ F	Server ID Override	dhcp.option.agent_information_option.server_id_override	FT_
 F	Relay Agent Identifier	dhcp.option.agent_information_option.relay_agent_id	FT_BYTES	dhcp		0x0	Option 82:12 Relay Agent Identifier
 F	Access Technology Type	dhcp.option.agent_information_option.ani_att	FT_UINT8	dhcp	BASE_DEC	0x0	Option 82:13 Access Technology Type
 F	Option End	dhcp.option.end	FT_UINT8	dhcp	BASE_DEC	0x0	Option 255: End
-F	length isn't 0	dhcp.bad_length	FT_NONE	dhcp		0x0	
-F	no room left in option for suboption value	dhcp.missing_subopt_value	FT_NONE	dhcp		0x0	
-F	no room left in option for suboption length	dhcp.missing_subopt_length	FT_NONE	dhcp		0x0	
-F	For the data, please refer to the last option of this type	dhcp.option.refer_last_option	FT_NONE	dhcp		0x0	
-F	overload option makes no sense in the file or sname field	dhcp.option.option_overload.wrong_field	FT_NONE	dhcp		0x0	
-F	file overload end option missing	dhcp.option.option_overload.file_end_missing	FT_NONE	dhcp		0x0	
-F	sname overload end option missing	dhcp.option.option_overload.sname_end_missing	FT_NONE	dhcp		0x0	
-F	Seconds elapsed appears to be encoded as little-endian	dhcp.secs_le	FT_NONE	dhcp		0x0	
-F	End option missing	dhcp.end_option_missing	FT_NONE	dhcp		0x0	
-F	Client address not given	dhcp.client_address_not_given	FT_NONE	dhcp		0x0	
-F	Server name option overloaded by DHCP	dhcp.server_name_overloaded_by_dhcp	FT_NONE	dhcp		0x0	
-F	Boot file name option overloaded by DHCP	dhcp.boot_filename_overloaded_by_dhcp	FT_NONE	dhcp		0x0	
+F	length isn't 0	dhcp.bad_length	FT_NONE	dhcp		0x0	Expert_Item
+F	no room left in option for suboption value	dhcp.missing_subopt_value	FT_NONE	dhcp		0x0	Expert_Item
+F	no room left in option for suboption length	dhcp.missing_subopt_length	FT_NONE	dhcp		0x0	Expert_Item
+F	For the data, please refer to the last option of this type	dhcp.option.refer_last_option	FT_NONE	dhcp		0x0	Expert_Item
+F	overload option makes no sense in the file or sname field	dhcp.option.option_overload.wrong_field	FT_NONE	dhcp		0x0	Expert_Item
+F	file overload end option missing	dhcp.option.option_overload.file_end_missing	FT_NONE	dhcp		0x0	Expert_Item
+F	sname overload end option missing	dhcp.option.option_overload.sname_end_missing	FT_NONE	dhcp		0x0	Expert_Item
+F	Seconds elapsed appears to be encoded as little-endian	dhcp.secs_le	FT_NONE	dhcp		0x0	Expert_Item
+F	End option missing	dhcp.end_option_missing	FT_NONE	dhcp		0x0	Expert_Item
+F	Client address not given	dhcp.client_address_not_given	FT_NONE	dhcp		0x0	Expert_Item
+F	Server name option overloaded by DHCP	dhcp.server_name_overloaded_by_dhcp	FT_NONE	dhcp		0x0	Expert_Item
+F	Boot file name option overloaded by DHCP	dhcp.boot_filename_overloaded_by_dhcp	FT_NONE	dhcp		0x0	Expert_Item
 F	Message type	dhcpv6.msgtype	FT_UINT8	dhcpv6	BASE_DEC	0x0	
 F	Hopcount	dhcpv6.hopcount	FT_UINT8	dhcpv6	BASE_DEC	0x0	
 F	Transaction ID	dhcpv6.xid	FT_UINT24	dhcpv6	BASE_HEX	0x0	
@@ -475,8 +475,8 @@ F	Preferred lifetime	dhcpv6.iaprefix.pref_lifetime	FT_UINT32	dhcpv6	BASE_DEC	0x0
 F	Valid lifetime	dhcpv6.iaprefix.valid_lifetime	FT_UINT32	dhcpv6	BASE_DEC	0x0	
 F	Prefix length	dhcpv6.iaprefix.pref_len	FT_UINT8	dhcpv6	BASE_DEC	0x0	
 F	Prefix address	dhcpv6.iaprefix.pref_addr	FT_IPv6	dhcpv6		0x0	
-F	Malformed option	dhcpv6.malformed_option	FT_NONE	dhcpv6		0x0	
-F	Obsoleted option	dhcpv6.obsoleted_option	FT_NONE	dhcpv6		0x0	
+F	Malformed option	dhcpv6.malformed_option	FT_NONE	dhcpv6		0x0	Expert_Item
+F	Obsoleted option	dhcpv6.obsoleted_option	FT_NONE	dhcpv6		0x0	Expert_Item
 F	Flags	ntp.flags	FT_UINT8	ntp	BASE_HEX	0x0	Flags (Leap/Version/Mode)
 F	Leap Indicator	ntp.flags.li	FT_UINT8	ntp	BASE_DEC	0xc0	Warning of an impending leap second to be inserted or deleted in the last minute of the current month
 F	Version number	ntp.flags.vn	FT_UINT8	ntp	BASE_DEC	0x38	
@@ -604,7 +604,7 @@ F	Reserved	erspan.pid7.rsvd1	FT_UINT32	erspan	BASE_DEC	0x3f00000
 F	Source Index	erspan.pid7.source_index	FT_UINT32	erspan	BASE_DEC	0xfffff	
 F	Upper 32-bit Timestamp	erspan.pid7.timestamp	FT_UINT32	erspan	BASE_DEC	0x0	
 F	Reserved	erspan.pid.rsvd	FT_UINT64	erspan	BASE_DEC	0x3ffffff	
-F	Unknown version, please report or test to use fake ERSPAN preference	erspan.version.unknown	FT_NONE	erspan		0x0	
+F	Unknown version, please report or test to use fake ERSPAN preference	erspan.version.unknown	FT_NONE	erspan		0x0	Expert_Item
 F	Version	geneve.version	FT_UINT8	geneve	BASE_DEC	0x0	
 F	Flags	geneve.flags	FT_UINT8	geneve	BASE_HEX	0x0	
 F	Operations, Administration and Management Frame	geneve.flags.oam	FT_BOOLEAN	geneve	8	0x80	
@@ -622,8 +622,8 @@ F	Reserved	geneve.option.flags.reserved	FT_BOOLEAN	geneve	8	0xe0
 F	Length	geneve.option.length	FT_UINT8	geneve	BASE_DEC	0x0	
 F	Option	geneve.option	FT_BYTES	geneve		0x0	
 F	Unknown Option Data	geneve.option.unknown.data	FT_BYTES	geneve		0x0	
-F	Unknown version	geneve.version.unknown	FT_NONE	geneve		0x0	
-F	Invalid length for option	geneve.option.length.invalid	FT_NONE	geneve		0x0	
+F	Unknown version	geneve.version.unknown	FT_NONE	geneve		0x0	Expert_Item
+F	Invalid length for option	geneve.option.length.invalid	FT_NONE	geneve		0x0	Expert_Item
 F	Protocol Type	gre.proto	FT_UINT16	gre	BASE_HEX	0x0	The protocol that is GRE encapsulated
 F	Flags and Version	gre.flags_and_version	FT_UINT16	gre	BASE_HEX	0x0	The GRE flags are encoded in the first two octets
 F	Checksum Bit	gre.flags.checksum	FT_BOOLEAN	gre	16	0x8000	Indicates if the Checksum field is present
@@ -648,7 +648,7 @@ F	Address Family	gre.routing.address_family	FT_UINT16	gre	BASE_DEC	0x0	The Addre
 F	SRE Offset	gre.routing.sre_offset	FT_UINT8	gre	BASE_DEC	0x0	The Address Family field contains a two octet value which indicates the syntax and semantics of the Routing Information field
 F	SRE Length	gre.routing.src_length	FT_UINT8	gre	BASE_DEC	0x0	The SRE Length field contains the number of octets in the SRE
 F	Routing Information	gre.routing.information	FT_BYTES	gre		0x0	The Routing Information field contains data which may be used in routing this packet
-F	Incorrect GRE Checksum	gre.checksum.incorrect	FT_NONE	gre		0x0	
+F	Incorrect GRE Checksum	gre.checksum.incorrect	FT_NONE	gre		0x0	Expert_Item
 F	MPLS Label	mpls.label	FT_UINT32	mpls	BASE_DEC_HEX	0xfffff000	
 F	MPLS Experimental Bits	mpls.exp	FT_UINT32	mpls	BASE_DEC	0xe00	
 F	MPLS Bottom Of Label Stack	mpls.bottom	FT_UINT32	mpls	BASE_DEC	0x100	
@@ -686,8 +686,8 @@ F	Authentication Length	bfd.auth.len	FT_UINT8	bfd	BASE_DEC	0x0	The length, in by
 F	Authentication Key ID	bfd.auth.key	FT_UINT8	bfd	BASE_DEC	0x0	The Authentication Key ID, identifies which password is in use for this packet
 F	Password	bfd.auth.password	FT_STRING	bfd		0x0	The simple password in use on this session
 F	Sequence Number	bfd.auth.seq_num	FT_UINT32	bfd	BASE_HEX	0x0	The Sequence Number is periodically incremented to prevent replay attacks
-F	Length of authentication section is invalid	bfd.auth.len.invalid	FT_NONE	bfd		0x0	
-F	Authentication flag is set in a BFD packet, but no authentication data is present	bfd.auth.no_data	FT_NONE	bfd		0x0	
+F	Length of authentication section is invalid	bfd.auth.len.invalid	FT_NONE	bfd		0x0	Expert_Item
+F	Authentication flag is set in a BFD packet, but no authentication data is present	bfd.auth.no_data	FT_NONE	bfd		0x0	Expert_Item
 F	Echo	bfd_echo.packet	FT_BYTES	bfd_echo		0x0	Originator specific echo packet
 F	OSPF Header	ospf.header	FT_NONE	ospf		0x0	
 F	Version	ospf.version	FT_UINT8	ospf	BASE_DEC	0x0	
@@ -702,7 +702,7 @@ F	Auth Data (none)	ospf.auth.none	FT_BYTES	ospf		0x0
 F	Auth Data (Simple)	ospf.auth.simple	FT_STRING	ospf		0x0	
 F	Auth Crypt Key id	ospf.auth.crypt.key_id	FT_UINT8	ospf	BASE_DEC	0x0	
 F	Auth Crypt Data Length	ospf.auth.crypt.data_length	FT_UINT8	ospf	BASE_DEC	0x0	
-F	Auth Crypt Sequence Number	ospf.auth.crypt.seq_nbr	FT_UINT32	ospf	BASE_DEC	0x0	
+F	Auth Crypt Sequence Number	ospf.auth.crypt.seq_nbr	FT_UINT32	ospf	BASE_HEX	0x0	
 F	Auth Crypt Data	ospf.auth.crypt.data	FT_BYTES	ospf		0x0	
 F	Auth Unknown	ospf.auth.unknown	FT_BYTES	ospf		0x0	
 F	Instance ID	ospf.v3.instance_id	FT_UINT8	ospf	BASE_DEC	0x0	
@@ -829,9 +829,9 @@ F	PrefixLength	ospf.prefix_length	FT_UINT8	ospf	BASE_DEC	0x0
 F	Metric	ospf.ls.metric	FT_UINT32	ospf	BASE_DEC	0x0	
 F	# prefixes	ospf.v3.lsa.num_prefixes	FT_UINT32	ospf	BASE_DEC	0x0	
 F	Address Prefix	ospf.v3.address_prefix.ipv6	FT_IPv6	ospf		0x0	
-F	incorrect, should be 0	ospf.reserved.not_zero	FT_NONE	ospf		0x0	
-F	Invalid length	ospf.lsa.invalid_length	FT_NONE	ospf		0x0	
-F	Unknown LSA Type	ospf.lsa.unknown_type	FT_NONE	ospf		0x0	
+F	incorrect, should be 0	ospf.reserved.not_zero	FT_NONE	ospf		0x0	Expert_Item
+F	Invalid length	ospf.lsa.invalid_length	FT_NONE	ospf		0x0	Expert_Item
+F	Unknown LSA Type	ospf.lsa.unknown_type	FT_NONE	ospf		0x0	Expert_Item
 F	VRRP message version and type	vrrp.typever	FT_UINT8	vrrp	BASE_DEC	0x0	
 F	VRRP protocol version	vrrp.version	FT_UINT8	vrrp	BASE_DEC	0xf0	
 F	VRRP packet type	vrrp.type	FT_UINT8	vrrp	BASE_DEC	0xf	
@@ -848,7 +848,7 @@ F	IP Address	vrrp.ip_addr	FT_IPv4	vrrp		0x0	IP address associated with the virtu
 F	IPv6 Address	vrrp.ipv6_addr	FT_IPv6	vrrp		0x0	IPv6 address associated with the virtual router
 F	Authentication String	vrrp.auth_string	FT_STRING	vrrp		0x0	
 F	MD5 Authentication Data	vrrp.md5_auth_data	FT_BYTES	vrrp		0x0	MD5 digest string is contained.
-F	Bad checksum	vrrp.checksum_bad.expert	FT_NONE	vrrp		0x0	
+F	Bad checksum	vrrp.checksum_bad.expert	FT_NONE	vrrp		0x0	Expert_Item
 F	LACP Version	lacp.version	FT_UINT8	lacp	BASE_HEX	0x0	
 F	TLV Type	lacp.tlv_type	FT_UINT8	lacp	BASE_HEX	0x0	
 F	TLV Length	lacp.tlv_length	FT_UINT8	lacp	BASE_HEX	0x0	
@@ -886,8 +886,8 @@ F	Expired	lacp.partner.state.expired	FT_BOOLEAN	lacp	8	0x80
 F	Reserved	lacp.partner.reserved	FT_BYTES	lacp		0x0	
 F	Collector Max Delay	lacp.collector.max_delay	FT_UINT16	lacp	BASE_DEC	0x0	The max delay of the station sending the LACPDU (in tens of usecs)
 F	Reserved	lacp.coll_reserved	FT_BYTES	lacp		0x0	
-F	TLV is not expected type	lacp.wrong_tlv_type	FT_NONE	lacp		0x0	
-F	TLV is not expected length	lacp.wrong_tlv_length	FT_NONE	lacp		0x0	
+F	TLV is not expected type	lacp.wrong_tlv_type	FT_NONE	lacp		0x0	Expert_Item
+F	TLV is not expected length	lacp.wrong_tlv_length	FT_NONE	lacp		0x0	Expert_Item
 F	TLV Type	lldp.tlv.type	FT_UINT16	lldp	BASE_DEC	0xfe00	
 F	TLV Length	lldp.tlv.len	FT_UINT16	lldp	BASE_DEC	0x1ff	
 F	Capabilities	lldp.tlv.system_cap	FT_UINT16	lldp	BASE_HEX	0x0	
@@ -1001,11 +1001,11 @@ F	Aggregated Port Id	lldp.ieee.802_3.aggregated_port_id	FT_UINT32	lldp	BASE_DEC	
 F	Maximum Frame Size	lldp.ieee.802_3.max_frame_size	FT_UINT16	lldp	BASE_DEC	0x0	
 F	Unknown Subtype	lldp.unknown_subtype	FT_UINT8	lldp	BASE_DEC	0x0	
 F	Unknown Subtype Content	lldp.unknown_subtype.content	FT_BYTES	lldp		0x0	
-F	Invalid length, too short	lldp.incorrect_length	FT_NONE	lldp		0x0	
-F	Invalid length, greater than expected	lldp.excess_length	FT_NONE	lldp		0x0	
-F	Excess TLV in Shutdown PDU	lldp.excess_tlv	FT_NONE	lldp		0x0	
-F	Incorrect type	lldp.bad_type	FT_NONE	lldp		0x0	
-F	TLV has been deprecated	lldp.tlv_deprecated	FT_NONE	lldp		0x0	
+F	Invalid length, too short	lldp.incorrect_length	FT_NONE	lldp		0x0	Expert_Item
+F	Invalid length, greater than expected	lldp.excess_length	FT_NONE	lldp		0x0	Expert_Item
+F	Excess TLV in Shutdown PDU	lldp.excess_tlv	FT_NONE	lldp		0x0	Expert_Item
+F	Incorrect type	lldp.bad_type	FT_NONE	lldp		0x0	Expert_Item
+F	TLV has been deprecated	lldp.tlv_deprecated	FT_NONE	lldp		0x0	Expert_Item
 F	Version Number	marker.version	FT_UINT8	marker	BASE_HEX	0x0	Marker protocol version
 F	TLV Type	marker.tlvType	FT_UINT8	marker	BASE_HEX	0x0	
 F	TLV Length	marker.tlvLen	FT_UINT8	marker	BASE_HEX	0x0	Length of the Actor TLV
@@ -1014,9 +1014,9 @@ F	Requester System	marker.requesterSystem	FT_ETHER	marker		0x0	Requester System 
 F	Requester Transaction ID	marker.requesterTransId	FT_UINT32	marker	BASE_DEC	0x0	
 F	Requester Pad	marker.requesterPad	FT_UINT32	marker	BASE_DEC	0x0	
 F	Reserved	marker.reserved	FT_BYTES	marker		0x0	
-F	TLV is not expected type	marker.wrong_tlv_type	FT_NONE	marker		0x0	
-F	TLV is not expected length	marker.wrong_tlv_length	FT_NONE	marker		0x0	
-F	pad value is not 0	marker.wrong_pad_value	FT_NONE	marker		0x0	
+F	TLV is not expected type	marker.wrong_tlv_type	FT_NONE	marker		0x0	Expert_Item
+F	TLV is not expected length	marker.wrong_tlv_length	FT_NONE	marker		0x0	Expert_Item
+F	pad value is not 0	marker.wrong_pad_value	FT_NONE	marker		0x0	Expert_Item
 F	Slow Protocols subtype	slow.subtype	FT_UINT8	slow	BASE_HEX	0x0	
 F	Protocol Identifier	stp.protocol	FT_UINT16	stp	BASE_HEX	0x0	
 F	Protocol Version Identifier	stp.version	FT_UINT8	stp	BASE_DEC	0x0	
@@ -1042,7 +1042,7 @@ F	Max Age	stp.max_age	FT_DOUBLE	stp		0x0
 F	Hello Time	stp.hello	FT_DOUBLE	stp		0x0	
 F	Forward Delay	stp.forward	FT_DOUBLE	stp		0x0	
 F	Version 1 Length	stp.version_1_length	FT_UINT8	stp	BASE_DEC	0x0	
-F	Unknown BPDU type data	stp.type.unknown	FT_NONE	stp		0x0	
+F	Unknown BPDU type data	stp.type.unknown	FT_NONE	stp		0x0	Expert_Item
 F	Version 3 Length	mstp.version_3_length	FT_UINT16	stp	BASE_DEC	0x0	
 F	MST Config ID format selector	mstp.config_format_selector	FT_UINT8	stp	BASE_DEC	0x0	
 F	MST Config name	mstp.config_name	FT_STRINGZPAD	stp		0x0	
@@ -1133,16 +1133,16 @@ F	PEN	cflow.template_ipfix_field_pen	FT_UINT32	cflow	BASE_DEC	0x0	IPFIX Private 
 F	Expected Sequence Number	cflow.sequence_analysis.expected_sn	FT_UINT32	cflow	BASE_DEC	0x0	
 F	Previous Frame in Sequence	cflow.sequence_analysis.previous_frame	FT_FRAMENUM	cflow		0x0	
 F	Template Frame	cflow.template_frame	FT_FRAMENUM	cflow		0x0	
-F	Flow length invalid	cflow.flowset_length.invalid	FT_NONE	cflow		0x0	
-F	No flow information	cflow.no_flow_information	FT_NONE	cflow		0x0	
-F	No scope fields	cflow.template_ipfix_scope_field_count.none	FT_NONE	cflow		0x0	
-F	More IPFIX scopes than can be handled	cflow.template_ipfix_scope_field_count.too_many	FT_NONE	cflow		0x0	
-F	More options than can be handled	cflow.options.too_many	FT_NONE	cflow		0x0	
-F	More scopes than can be handled	cflow.scopes.too_many	FT_NONE	cflow		0x0	
-F	More entries than can be handled	cflow.entries.too_many	FT_NONE	cflow		0x0	
-F	FlowSets impossible	cflow.flowsets.impossible	FT_NONE	cflow		0x0	
-F	No template found	cflow.no_template_found	FT_NONE	cflow		0x0	
-F	Unexpected flow sequence for domain ID	cflow.unexpected_sequence_number	FT_NONE	cflow		0x0	
+F	Flow length invalid	cflow.flowset_length.invalid	FT_NONE	cflow		0x0	Expert_Item
+F	No flow information	cflow.no_flow_information	FT_NONE	cflow		0x0	Expert_Item
+F	No scope fields	cflow.template_ipfix_scope_field_count.none	FT_NONE	cflow		0x0	Expert_Item
+F	More IPFIX scopes than can be handled	cflow.template_ipfix_scope_field_count.too_many	FT_NONE	cflow		0x0	Expert_Item
+F	More options than can be handled	cflow.options.too_many	FT_NONE	cflow		0x0	Expert_Item
+F	More scopes than can be handled	cflow.scopes.too_many	FT_NONE	cflow		0x0	Expert_Item
+F	More entries than can be handled	cflow.entries.too_many	FT_NONE	cflow		0x0	Expert_Item
+F	FlowSets impossible	cflow.flowsets.impossible	FT_NONE	cflow		0x0	Expert_Item
+F	No template found	cflow.no_template_found	FT_NONE	cflow		0x0	Expert_Item
+F	Unexpected flow sequence for domain ID	cflow.unexpected_sequence_number	FT_NONE	cflow		0x0	Expert_Item
 F	Datagram version	sflow_245.version	FT_UINT32	sflow	BASE_DEC	0x0	sFlow datagram version
 F	Agent address type	sflow_245.agenttype	FT_UINT32	sflow	BASE_DEC	0x0	sFlow agent address type
 F	Agent address	sflow_245.agent	FT_IPv4	sflow		0x0	sFlow Agent IP address
@@ -1299,8 +1299,8 @@ F	Source ID index	sflow.counters_sample.source_id_index	FT_UINT32	sflow	BASE_DEC
 F	Counters records	sflow.counters_sample.counters_records	FT_UINT32	sflow	BASE_DEC	0x0	
 F	IP Protocol	sflow.ip_protocol	FT_UINT32	sflow	BASE_DEC	0x0	
 F	Index	sflow.flow_sample.index	FT_UINT32	sflow	BASE_DEC	0xffffff	
-F	Unknown/invalid address type	sflow.invalid_address_type	FT_NONE	sflow		0x0	
-F	Unknown/invalid record type	sflow.unknown_record_format	FT_NONE	sflow		0x0	
+F	Unknown/invalid address type	sflow.invalid_address_type	FT_NONE	sflow		0x0	Expert_Item
+F	Unknown/invalid record type	sflow.unknown_record_format	FT_NONE	sflow		0x0	Expert_Item
 F	Response In	snmp.response_in	FT_FRAMENUM	snmp		0x0	The response to this SNMP request is in this frame
 F	Response To	snmp.response_to	FT_FRAMENUM	snmp		0x0	This is a response to the SNMP request in this frame
 F	Time	snmp.time	FT_RELATIVE_TIME	snmp		0x0	The time between the Request and the Response
@@ -1346,7 +1346,7 @@ F	agent-addr	snmp.agent_addr	FT_IPv4	snmp		0x0	NetworkAddress
 F	generic-trap	snmp.generic_trap	FT_INT32	snmp	BASE_DEC	0x0	GenericTrap
 F	specific-trap	snmp.specific_trap	FT_INT32	snmp	BASE_DEC	0x0	SpecificTrap
 F	time-stamp	snmp.time_stamp	FT_UINT32	snmp	BASE_DEC	0x0	TimeTicks
-F	Wrong tag for SNMP VarBind error value	snmp.varbind.wrong_tag	FT_NONE	snmp		0x0	
+F	Wrong tag for SNMP VarBind error value	snmp.varbind.wrong_tag	FT_NONE	snmp		0x0	Expert_Item
 F	Facility	syslog.facility	FT_UINT16	syslog	BASE_DEC	0x3f8	Message facility
 F	Level	syslog.level	FT_UINT16	syslog	BASE_DEC	0x7	Message level
 F	Version	syslog.version	FT_STRING	syslog		0x0	Syslog version
@@ -1363,7 +1363,7 @@ F	Element Name	syslog.sd.element.name	FT_STRING	syslog		0x0	Structured Data Elem
 F	Parameter	syslog.sd.param	FT_NONE	syslog		0x0	Structured Data Parameter
 F	Parameter Name	syslog.sd.param.name	FT_STRING	syslog		0x0	Structured Data Parameter Name
 F	Parameter Value	syslog.sd.param.value	FT_STRING	syslog		0x0	Structured Data Parameter Value
-F	Message conforms to neither RFC 5424 nor RFC 3164; trailing data appended	syslog.msg.nonconformant	FT_NONE	syslog		0x0	
+F	Message conforms to neither RFC 5424 nor RFC 3164; trailing data appended	syslog.msg.nonconformant	FT_NONE	syslog		0x0	Expert_Item
 F	Marker	bgp.marker	FT_BYTES	bgp		0x0	Must be set to all ones (16 Bytes)
 F	Length	bgp.length	FT_UINT16	bgp	BASE_DEC	0x0	The total length of the message, including the header in octets
 F	Prefix Length	bgp.prefix_length	FT_UINT8	bgp	BASE_DEC	0x0	
@@ -1456,7 +1456,7 @@ F	Chunk boundary	http.chunk_boundary	FT_BYTES	http		0x0
 F	Chunk size	http.chunk_size	FT_UINT32	http	BASE_DEC	0x0	
 F	Chunk data	http.chunk_data	FT_BYTES	http		0x0	
 F	File Data	http.file_data	FT_BYTES	http		0x0	
-F	Excess data after a body (not a new request/response), previous Content-Length bogus?	http.excess_data	FT_NONE	http		0x0	
+F	Excess data after a body (not a new request/response), previous Content-Length bogus?	http.excess_data	FT_NONE	http		0x0	Expert_Item
 F	Stream	http2.stream	FT_NONE	http2		0x0	
 F	Length	http2.length	FT_UINT24	http2	BASE_DEC	0x0	The length (24 bits) of the frame payload (The 9 octets of the frame header are not included)
 F	Type	http2.type	FT_UINT8	http2	BASE_DEC	0x0	The frame type determines how the remainder of the frame header and payload are interpreted
@@ -1557,10 +1557,10 @@ F	Connection window size (before)	http2.calculated.connection.window_size.before
 F	Connection window size (after)	http2.calculated.connection.window_size.after	FT_INT32	http2	BASE_DEC	0x0	The sender's current window size (in bytes) for this connection (after sending)
 F	Stream window size (before)	http2.calculated.stream.window_size.before	FT_INT32	http2	BASE_DEC	0x0	The sender's current window size (in bytes) for this stream (before sending)
 F	Stream window size (after)	http2.calculated.stream.window_size.after	FT_INT32	http2	BASE_DEC	0x0	The sender's current window size (in bytes) for this stream (after sending)
-F	Decompression stopped.	http2.header_size_exceeded	FT_NONE	http2		0x0	
-F	Decompression stopped after 200 header lines.	http2.header_lines_exceeded	FT_NONE	http2		0x0	
-F	Body decompression failed	http2.body_decompression_failed	FT_NONE	http2		0x0	
-F	Reassembly failed	http2.reassembly_error	FT_NONE	http2		0x0	
+F	Decompression stopped.	http2.header_size_exceeded	FT_NONE	http2		0x0	Expert_Item
+F	Decompression stopped after 200 header lines.	http2.header_lines_exceeded	FT_NONE	http2		0x0	Expert_Item
+F	Body decompression failed	http2.body_decompression_failed	FT_NONE	http2		0x0	Expert_Item
+F	Reassembly failed	http2.reassembly_error	FT_NONE	http2		0x0	Expert_Item
 F	:authority	http2.headers.authority	FT_STRING	http2		0x0	Authority portion of the target URI
 F	:status	http2.headers.status	FT_UINT16	http2	BASE_DEC	0x0	
 F	:path	http2.headers.path	FT_STRING	http2		0x0	
@@ -1620,7 +1620,7 @@ F	Version	tls.record.version	FT_UINT16	tls	BASE_HEX	0x0	Record layer version
 F	Length	tls.record.length	FT_UINT16	tls	BASE_DEC	0x0	Length of TLS record data
 F	Sequence Number	tls.record.sequence_number	FT_UINT64	tls	BASE_DEC	0x0	
 F	Padding Length	tls.record.padding_length	FT_UINT8	tls	BASE_DEC	0x0	Length of padding at end of record
-F	Record fragment length is too small or too large	tls.record.length.invalid	FT_NONE	tls		0x0	
+F	Record fragment length is too small or too large	tls.record.length.invalid	FT_NONE	tls		0x0	Expert_Item
 F	Encrypted Application Data	tls.app_data	FT_BYTES	tls		0x0	Payload is encrypted application data
 F	Application Data Protocol	tls.app_data_proto	FT_STRING	tls		0x0	
 F	Alert Message	tls.alert_message	FT_NONE	tls		0x0	

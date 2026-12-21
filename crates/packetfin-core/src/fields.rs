@@ -1465,7 +1465,7 @@ pub static IP_FLAGS_RB: FieldDef = FieldDef {
     parent: "ip",
     display: Display::Boolean8,
     bitmask: Some(0x80),
-    blurb: "",
+    blurb: "Reserved bit (must be zero; RFC 791)",
     generated: false,
 };
 
@@ -3264,7 +3264,7 @@ pub static TCP_OPTION_LEN_INVALID: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3663,7 +3663,7 @@ pub static TCP_ANALYSIS_RETRANSMISSION: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3675,7 +3675,7 @@ pub static TCP_ANALYSIS_FAST_RETRANSMISSION: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3687,7 +3687,7 @@ pub static TCP_ANALYSIS_SPURIOUS_RETRANSMISSION: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3699,7 +3699,7 @@ pub static TCP_ANALYSIS_OUT_OF_ORDER: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3711,7 +3711,7 @@ pub static TCP_ANALYSIS_REUSED_PORTS: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3723,7 +3723,7 @@ pub static TCP_ANALYSIS_LOST_SEGMENT: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3735,7 +3735,7 @@ pub static TCP_ANALYSIS_ACK_LOST_SEGMENT: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3747,7 +3747,7 @@ pub static TCP_ANALYSIS_WINDOW_UPDATE: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3759,7 +3759,7 @@ pub static TCP_ANALYSIS_WINDOW_FULL: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3771,7 +3771,7 @@ pub static TCP_ANALYSIS_KEEP_ALIVE: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3783,7 +3783,7 @@ pub static TCP_ANALYSIS_KEEP_ALIVE_ACK: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3795,7 +3795,7 @@ pub static TCP_ANALYSIS_ZERO_WINDOW_PROBE: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3807,7 +3807,7 @@ pub static TCP_ANALYSIS_ZERO_WINDOW: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3819,7 +3819,7 @@ pub static TCP_ANALYSIS_ZERO_WINDOW_PROBE_ACK: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3831,7 +3831,7 @@ pub static TCP_OPTIONS_MSS_ABSENT: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3843,7 +3843,7 @@ pub static TCP_OPTIONS_SACK_PERM_ABSENT: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -4067,7 +4067,7 @@ pub static UDP_TIME_DELTA: FieldDef = FieldDef {
     parent: "udp",
     display: Display::RelativeTime,
     bitmask: None,
-    blurb: "Time delta from previous frame in UDP stream",
+    blurb: "Time delta from previous frame in this UDP stream",
     generated: true,
 };
 
@@ -5034,7 +5034,7 @@ pub static DNS_RETRANSMIT_REQUEST: FieldDef = FieldDef {
     parent: "dns",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -5049,7 +5049,7 @@ pub static DNS_RETRANSMIT_RESPONSE: FieldDef = FieldDef {
     parent: "dns",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -5064,7 +5064,7 @@ pub static DNS_RESPONSE_MISSING: FieldDef = FieldDef {
     parent: "dns",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -6101,7 +6101,7 @@ pub static DHCP_MISSING_SUBOPT_VALUE: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6113,7 +6113,7 @@ pub static DHCP_MISSING_SUBOPT_LENGTH: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6125,7 +6125,7 @@ pub static DHCP_BAD_LENGTH: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6137,7 +6137,7 @@ pub static DHCP_OPTION_REFER_LAST_OPTION: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6149,7 +6149,7 @@ pub static DHCP_OPTION_OPTION_OVERLOAD_WRONG_FIELD: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6161,7 +6161,7 @@ pub static DHCP_OPTION_OPTION_OVERLOAD_FILE_END_MISSING: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6173,7 +6173,7 @@ pub static DHCP_OPTION_OPTION_OVERLOAD_SNAME_END_MISSING: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6185,7 +6185,7 @@ pub static DHCP_SECS_LE: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6197,7 +6197,7 @@ pub static DHCP_END_OPTION_MISSING: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6209,7 +6209,7 @@ pub static DHCP_CLIENT_ADDRESS_NOT_GIVEN: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6221,7 +6221,7 @@ pub static DHCP_SERVER_NAME_OVERLOADED_BY_DHCP: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6233,7 +6233,7 @@ pub static DHCP_BOOT_FILENAME_OVERLOADED_BY_DHCP: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6836,7 +6836,7 @@ pub static DHCPV6_OBSOLETED_OPTION: FieldDef = FieldDef {
     parent: "dhcpv6",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6848,7 +6848,7 @@ pub static DHCPV6_MALFORMED_OPTION: FieldDef = FieldDef {
     parent: "dhcpv6",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -8586,7 +8586,7 @@ pub static ERSPAN_VERSION_UNKNOWN: FieldDef = FieldDef {
     parent: "erspan",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -8840,7 +8840,7 @@ pub static GENEVE_VERSION_UNKNOWN: FieldDef = FieldDef {
     parent: "geneve",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -8852,7 +8852,7 @@ pub static GENEVE_OPTION_LENGTH_INVALID: FieldDef = FieldDef {
     parent: "geneve",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -9174,7 +9174,7 @@ pub static GRE_CHECKSUM_INCORRECT: FieldDef = FieldDef {
     parent: "gre",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -10781,7 +10781,7 @@ pub static LLDP_INCORRECT_LENGTH: FieldDef = FieldDef {
     parent: "lldp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -10793,7 +10793,7 @@ pub static LLDP_EXCESS_LENGTH: FieldDef = FieldDef {
     parent: "lldp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -10806,7 +10806,7 @@ pub static LLDP_EXCESS_TLV: FieldDef = FieldDef {
     parent: "lldp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -10818,7 +10818,7 @@ pub static LLDP_BAD_TYPE: FieldDef = FieldDef {
     parent: "lldp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -10830,7 +10830,7 @@ pub static LLDP_TLV_DEPRECATED: FieldDef = FieldDef {
     parent: "lldp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11286,7 +11286,7 @@ pub static LACP_WRONG_TLV_TYPE: FieldDef = FieldDef {
     parent: "lacp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11298,7 +11298,7 @@ pub static LACP_WRONG_TLV_LENGTH: FieldDef = FieldDef {
     parent: "lacp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11407,7 +11407,7 @@ pub static MARKER_WRONG_TLV_TYPE: FieldDef = FieldDef {
     parent: "marker",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11419,7 +11419,7 @@ pub static MARKER_WRONG_TLV_LENGTH: FieldDef = FieldDef {
     parent: "marker",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11431,7 +11431,7 @@ pub static MARKER_WRONG_PAD_VALUE: FieldDef = FieldDef {
     parent: "marker",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11745,7 +11745,7 @@ pub static STP_TYPE_UNKNOWN: FieldDef = FieldDef {
     parent: "stp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -12269,7 +12269,7 @@ pub static BFD_AUTH_LEN_INVALID: FieldDef = FieldDef {
     parent: "bfd",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -12281,7 +12281,7 @@ pub static BFD_AUTH_NO_DATA: FieldDef = FieldDef {
     parent: "bfd",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -12447,7 +12447,7 @@ pub static OSPF_AUTH_CRYPT_SEQ_NBR: FieldDef = FieldDef {
     name: "Auth Crypt Sequence Number",
     field_type: FieldType::Uint32,
     parent: "ospf",
-    display: Display::Decimal,
+    display: Display::Hex,
     bitmask: None,
     blurb: "",
     generated: false,
@@ -13973,7 +13973,7 @@ pub static OSPF_RESERVED_NOT_ZERO: FieldDef = FieldDef {
     parent: "ospf",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -13985,7 +13985,7 @@ pub static OSPF_LSA_INVALID_LENGTH: FieldDef = FieldDef {
     parent: "ospf",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -13997,7 +13997,7 @@ pub static OSPF_LSA_UNKNOWN_TYPE: FieldDef = FieldDef {
     parent: "ospf",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -14201,7 +14201,7 @@ pub static VRRP_CHECKSUM_BAD_EXPERT: FieldDef = FieldDef {
     parent: "vrrp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -15041,7 +15041,7 @@ pub static SYSLOG_MSG_NONCONFORMANT: FieldDef = FieldDef {
     parent: "syslog",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -15940,7 +15940,7 @@ pub static CFLOW_FLOWSET_LENGTH_INVALID: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -15952,7 +15952,7 @@ pub static CFLOW_NO_FLOW_INFORMATION: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -15964,7 +15964,7 @@ pub static CFLOW_IPFIX_SCOPE_NONE: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -15976,7 +15976,7 @@ pub static CFLOW_IPFIX_SCOPE_TOO_MANY: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -15988,7 +15988,7 @@ pub static CFLOW_OPTIONS_TOO_MANY: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16000,7 +16000,7 @@ pub static CFLOW_SCOPES_TOO_MANY: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16012,7 +16012,7 @@ pub static CFLOW_ENTRIES_TOO_MANY: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16024,7 +16024,7 @@ pub static CFLOW_FLOWSETS_IMPOSSIBLE: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16036,7 +16036,7 @@ pub static CFLOW_NO_TEMPLATE_FOUND: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16048,7 +16048,7 @@ pub static CFLOW_UNEXPECTED_SEQUENCE: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16761,7 +16761,7 @@ pub static SNMP_VARBIND_WRONG_TAG: FieldDef = FieldDef {
     parent: "snmp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -18695,7 +18695,7 @@ pub static SFLOW_INVALID_ADDRESS_TYPE: FieldDef = FieldDef {
     parent: "sflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -18707,7 +18707,7 @@ pub static SFLOW_UNKNOWN_RECORD_FORMAT: FieldDef = FieldDef {
     parent: "sflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -19958,7 +19958,7 @@ pub static HTTP_EXCESS_DATA: FieldDef = FieldDef {
     parent: "http",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -21107,7 +21107,7 @@ pub static HTTP2_HEADER_SIZE_EXCEEDED: FieldDef = FieldDef {
     parent: "http2",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -21118,7 +21118,7 @@ pub static HTTP2_HEADER_LINES_EXCEEDED: FieldDef = FieldDef {
     parent: "http2",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -21129,7 +21129,7 @@ pub static HTTP2_BODY_DECOMPRESSION_FAILED: FieldDef = FieldDef {
     parent: "http2",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -21140,7 +21140,7 @@ pub static HTTP2_REASSEMBLY_ERROR: FieldDef = FieldDef {
     parent: "http2",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -21969,7 +21969,7 @@ pub static TLS_RECORD_LENGTH_INVALID: FieldDef = FieldDef {
     parent: "tls",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 

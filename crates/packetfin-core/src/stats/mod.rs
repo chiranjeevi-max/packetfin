@@ -753,7 +753,10 @@ fn follow_retained(states: &[State]) -> usize {
 /// Capture clock shared by every statistic.
 ///
 /// `relative_ns` is the current frame's time since the first timestamped
-/// frame (negative for out-of-order captures). `duration_micros` spans the
+/// frame (negative for out-of-order captures). A frame without a timestamp
+/// (a pcapng Simple Packet Block) keeps the time of the last timestamped
+/// frame before it, the earliest it can have arrived, or zero before any;
+/// it is never moved back to the start of the capture. `duration_micros` spans the
 /// earliest and latest frame read, independent of both any statistic filter
 /// and the first frame's position, so a capture that starts with a late frame
 /// still reports its full span.
@@ -768,7 +771,6 @@ struct Clock {
 impl Clock {
     fn observe(&mut self, frame: &Frame) {
         let Some(timestamp) = frame.timestamp else {
-            self.relative_ns = 0;
             return;
         };
         let first = *self.first.get_or_insert(timestamp);
@@ -913,6 +915,29 @@ mod tests {
         late_first.observe(&stamped(2_500));
         late_first.observe(&stamped(500));
         assert_eq!(late_first.duration_micros(), 2_000_000);
+    }
+
+    #[test]
+    fn a_frame_without_a_timestamp_keeps_the_previous_frame_time() {
+        let mut untimed = ethernet_udp_frame(1);
+        untimed.timestamp = None;
+        let mut clock = Clock::default();
+        clock.observe(&untimed);
+        assert_eq!(clock.relative_ns, 0, "before any timestamp");
+        let mut stamped = ethernet_udp_frame(2);
+        stamped.timestamp = Some(Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        });
+        clock.observe(&stamped);
+        stamped.timestamp = Some(Timestamp {
+            seconds: 1_700_000_002,
+            nanos: 500_000_000,
+        });
+        clock.observe(&stamped);
+        clock.observe(&untimed);
+        assert_eq!(clock.relative_ns, 2_500_000_000);
+        assert_eq!(clock.duration_micros(), 2_500_000);
     }
 
     fn ethernet_udp_frame(number: u64) -> Frame {

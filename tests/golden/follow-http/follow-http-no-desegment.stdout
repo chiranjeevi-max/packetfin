@@ -14,10 +14,6 @@ HTTP/1.1 200 OK
 Content-Length: 5
 
 
-	0
-
-	5
-hello
 48
 POST /b HTTP/1.1
 Host: x

@@ -13,6 +13,13 @@ User Datagram Protocol, Src Port: 546, Dst Port: 547
 DHCPv6
     Message type: Solicit (1)
     Transaction ID: 0x123456
+    DNS recursive name server
+        Option: DNS recursive name server (23)
+        Length: 4
+            [Expert Info (Error/Malformed): Bogus length]
+                [Bogus length]
+                [Severity level: Error]
+                [Group: Malformed]
 
 Frame 3: Packet, 52 bytes on wire (416 bits), 52 bytes captured (416 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02

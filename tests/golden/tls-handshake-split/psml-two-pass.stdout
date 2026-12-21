@@ -3,6 +3,7 @@
 <structure>
 <section>No.</section>
 <section>Time</section>
+<section>Delta</section>
 <section>Source</section>
 <section>Destination</section>
 <section>Protocol</section>
@@ -13,6 +14,7 @@
 <packet>
 <section>1</section>
 <section>0.000000</section>
+<section></section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TCP</section>
@@ -22,6 +24,7 @@
 
 <packet>
 <section>2</section>
+<section>0.000001</section>
 <section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
@@ -33,6 +36,7 @@
 <packet>
 <section>3</section>
 <section>0.000002</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TCP</section>
@@ -43,6 +47,7 @@
 <packet>
 <section>4</section>
 <section>0.000003</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1.2</section>
@@ -53,6 +58,7 @@
 <packet>
 <section>5</section>
 <section>0.000004</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1.2</section>
@@ -63,6 +69,7 @@
 <packet>
 <section>6</section>
 <section>0.000005</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1.3</section>
@@ -73,6 +80,7 @@
 <packet>
 <section>7</section>
 <section>0.000006</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1.3</section>
@@ -83,6 +91,7 @@
 <packet>
 <section>8</section>
 <section>0.000007</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1.2</section>
@@ -93,6 +102,7 @@
 <packet>
 <section>9</section>
 <section>0.000008</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1</section>
@@ -103,6 +113,7 @@
 <packet>
 <section>10</section>
 <section>0.000009</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1.2</section>
@@ -113,6 +124,7 @@
 <packet>
 <section>11</section>
 <section>0.000010</section>
+<section>0.000001</section>
 <section>192.0.2.2</section>
 <section>192.0.2.1</section>
 <section>TLSv1.3</section>
@@ -123,6 +135,7 @@
 <packet>
 <section>12</section>
 <section>0.000011</section>
+<section>0.000001</section>
 <section>192.0.2.2</section>
 <section>192.0.2.1</section>
 <section>TLSv1.3</section>
@@ -133,6 +146,7 @@
 <packet>
 <section>13</section>
 <section>0.000012</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1.3</section>
@@ -143,6 +157,7 @@
 <packet>
 <section>14</section>
 <section>0.000013</section>
+<section>0.000001</section>
 <section>192.0.2.2</section>
 <section>192.0.2.1</section>
 <section>TLSv1.3</section>
@@ -153,6 +168,7 @@
 <packet>
 <section>15</section>
 <section>0.000014</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1.3</section>
@@ -163,6 +179,7 @@
 <packet>
 <section>16</section>
 <section>0.000015</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1.3</section>
@@ -173,6 +190,7 @@
 <packet>
 <section>17</section>
 <section>0.000016</section>
+<section>0.000001</section>
 <section>192.0.2.2</section>
 <section>192.0.2.1</section>
 <section>TLSv1.3</section>
@@ -183,6 +201,7 @@
 <packet>
 <section>18</section>
 <section>0.000017</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>192.0.2.2</section>
 <section>TLSv1.3</section>
@@ -193,6 +212,7 @@
 <packet>
 <section>19</section>
 <section>0.000018</section>
+<section>0.000001</section>
 <section>192.0.2.2</section>
 <section>192.0.2.1</section>
 <section>TLSv1.3</section>

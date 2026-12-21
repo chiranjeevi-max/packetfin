@@ -10,3 +10,7 @@ aggregator=,|/s|<character>   Set the aggregator to use;
      "," = comma, "/s" = space (def: ,: comma)
 quote=d|s|n   Print either d: double-quotes, s: single quotes or 
      n: no quotes around field values (def: n: none)
+escape_formulas=y|n   Prefix values that a spreadsheet would evaluate as a
+     formula ('=', '+', '-', '@') with an apostrophe (def: N: no)
+split=<proto>   Split output into one row per message instance of <proto>
+     (e.g., split=diameter)

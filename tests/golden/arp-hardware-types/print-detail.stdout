@@ -1,4 +1,4 @@
-    1   0.000000 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 38 Who has 198.51.100.2? Tell 192.0.2.1
+    1   0.000000  02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 38 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 1: Packet, 38 bytes on wire (304 bits), 38 bytes captured (304 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123456000 UTC
@@ -16,7 +16,7 @@ Frame 1: Packet, 38 bytes on wire (304 bits), 38 bytes captured (304 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-    2   0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 42 Who has 198.51.100.2? Tell 192.0.2.1
+    2   0.000001 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 42 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 2: Packet, 42 bytes on wire (336 bits), 42 bytes captured (336 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123457000 UTC
@@ -36,7 +36,7 @@ Frame 2: Packet, 42 bytes on wire (336 bits), 42 bytes captured (336 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-    3   0.000002 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 46 Who has 198.51.100.2? Tell 192.0.2.1
+    3   0.000002 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 46 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 3: Packet, 46 bytes on wire (368 bits), 46 bytes captured (368 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123458000 UTC
@@ -56,7 +56,7 @@ Frame 3: Packet, 46 bytes on wire (368 bits), 46 bytes captured (368 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-    4   0.000003 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 38 Who has 198.51.100.2? Tell 192.0.2.1
+    4   0.000003 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 38 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 4: Packet, 38 bytes on wire (304 bits), 38 bytes captured (304 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123459000 UTC
@@ -76,7 +76,7 @@ Frame 4: Packet, 38 bytes on wire (304 bits), 38 bytes captured (304 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-    5   0.000004 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 42 Who has 198.51.100.2? Tell 192.0.2.1
+    5   0.000004 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 42 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 5: Packet, 42 bytes on wire (336 bits), 42 bytes captured (336 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123460000 UTC
@@ -96,7 +96,7 @@ Frame 5: Packet, 42 bytes on wire (336 bits), 42 bytes captured (336 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-    6   0.000005 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 46 Who has 198.51.100.2? Tell 192.0.2.1
+    6   0.000005 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 46 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 6: Packet, 46 bytes on wire (368 bits), 46 bytes captured (368 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123461000 UTC
@@ -116,7 +116,7 @@ Frame 6: Packet, 46 bytes on wire (368 bits), 46 bytes captured (368 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-    7   0.000006 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 38 Who has 198.51.100.2? Tell 192.0.2.1
+    7   0.000006 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 38 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 7: Packet, 38 bytes on wire (304 bits), 38 bytes captured (304 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123462000 UTC
@@ -136,7 +136,7 @@ Frame 7: Packet, 38 bytes on wire (304 bits), 38 bytes captured (304 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-    8   0.000007 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 42 Who has 198.51.100.2? Tell 192.0.2.1
+    8   0.000007 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 42 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 8: Packet, 42 bytes on wire (336 bits), 42 bytes captured (336 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123463000 UTC
@@ -156,7 +156,7 @@ Frame 8: Packet, 42 bytes on wire (336 bits), 42 bytes captured (336 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-    9   0.000008 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 46 Who has 198.51.100.2? Tell 192.0.2.1
+    9   0.000008 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 46 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 9: Packet, 46 bytes on wire (368 bits), 46 bytes captured (368 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123464000 UTC
@@ -176,7 +176,7 @@ Frame 9: Packet, 46 bytes on wire (368 bits), 46 bytes captured (368 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-   10   0.000009 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 38 Who has 198.51.100.2? Tell 192.0.2.1
+   10   0.000009 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 38 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 10: Packet, 38 bytes on wire (304 bits), 38 bytes captured (304 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123465000 UTC
@@ -196,7 +196,7 @@ Frame 10: Packet, 38 bytes on wire (304 bits), 38 bytes captured (304 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-   11   0.000010 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 42 Who has 198.51.100.2? Tell 192.0.2.1
+   11   0.000010 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 42 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 11: Packet, 42 bytes on wire (336 bits), 42 bytes captured (336 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123466000 UTC
@@ -216,7 +216,7 @@ Frame 11: Packet, 42 bytes on wire (336 bits), 42 bytes captured (336 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-   12   0.000011 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 46 Who has 198.51.100.2? Tell 192.0.2.1
+   12   0.000011 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 46 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 12: Packet, 46 bytes on wire (368 bits), 46 bytes captured (368 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123467000 UTC
@@ -236,7 +236,7 @@ Frame 12: Packet, 46 bytes on wire (368 bits), 46 bytes captured (368 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-   13   0.000012 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 38 Who has 198.51.100.2? Tell 192.0.2.1
+   13   0.000012 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 38 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 13: Packet, 38 bytes on wire (304 bits), 38 bytes captured (304 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123468000 UTC
@@ -256,7 +256,7 @@ Frame 13: Packet, 38 bytes on wire (304 bits), 38 bytes captured (304 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-   14   0.000013 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 42 Who has 198.51.100.2? Tell 192.0.2.1
+   14   0.000013 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 42 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 14: Packet, 42 bytes on wire (336 bits), 42 bytes captured (336 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123469000 UTC
@@ -276,7 +276,7 @@ Frame 14: Packet, 42 bytes on wire (336 bits), 42 bytes captured (336 bits)
 Ethernet II, Src: 02:00:00:00:00:01, Dst: 02:00:00:00:00:02
 Address Resolution Protocol (request)
 
-   15   0.000014 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 46 Who has 198.51.100.2? Tell 192.0.2.1
+   15   0.000014 0.000001 02:00:00:00:00:01 → 02:00:00:00:00:02 ARP 46 Who has 198.51.100.2? Tell 192.0.2.1
 Frame 15: Packet, 46 bytes on wire (368 bits), 46 bytes captured (368 bits)
     Encapsulation type: Ethernet (1)
     Arrival Time: Nov 14, 2023 22:13:20.123470000 UTC

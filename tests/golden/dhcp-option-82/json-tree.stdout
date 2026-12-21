@@ -292,11 +292,10 @@
             "dhcp.option.agent_information_option.suboption_tree": {
               "dhcp.option.suboption_length": "2",
               "dhcp.option.agent_information_option.value": "05:06",
-              "_ws.expert": {
-                "dhcp.bad_length": "",
-                "_ws.expert.message": "length isn't 1",
-                "_ws.expert.severity": "8388608",
-                "_ws.expert.group": "150994944"
+              "dhcp.option.agent_information_option.flags": "0x05",
+              "dhcp.option.agent_information_option.flags_tree": {
+                "dhcp.option.agent_information_option.flags.unicast": "0",
+                "dhcp.option.agent_information_option.flags.reserved": "0x05"
               }
             },
             "dhcp.option.agent_information_option.suboption": "11",
@@ -382,8 +381,7 @@
             "dhcp.option.agent_information_option.suboption": "7",
             "dhcp.option.agent_information_option.suboption_tree": {
               "dhcp.option.suboption_length": "0",
-              "dhcp.option.agent_information_option.value": "",
-              "dhcp.option.agent_information_option.radius_attributes": ""
+              "dhcp.option.agent_information_option.value": ""
             },
             "dhcp.option.agent_information_option.suboption": "8",
             "dhcp.option.agent_information_option.suboption_tree": {

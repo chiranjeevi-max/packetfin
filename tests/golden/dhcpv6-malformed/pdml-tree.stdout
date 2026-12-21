@@ -52,6 +52,19 @@
   <proto name="dhcpv6" showname="DHCPv6" size="10" pos="42">
     <field name="dhcpv6.msgtype" showname="Message type: Solicit (1)" size="1" pos="42" show="1" value="01"/>
     <field name="dhcpv6.xid" showname="Transaction ID: 0x123456" size="3" pos="43" show="0x123456" value="123456"/>
+    <field name="dhcpv6.option" showname="DNS recursive name server" size="6" pos="46" show="" value="">
+      <field name="dhcpv6.option.type" showname="Option: DNS recursive name server (23)" size="2" pos="46" show="23" value="0017"/>
+      <field name="dhcpv6.option.type_str" showname="DNS recursive name server" hide="yes" size="6" pos="46" show="DNS recursive name server" value="001700042001"/>
+      <field name="dhcpv6.option.length" showname="Length: 4" size="2" pos="48" show="4" value="0004">
+        <field name="_ws.expert" showname="Expert Info (Error/Malformed): Bogus length" size="0" pos="48">
+          <field name="dhcpv6.bogus_length" showname="Bogus length" size="0" pos="0" show="" value=""/>
+          <field name="_ws.expert.message" showname="Message: Bogus length" hide="yes" size="0" pos="0" show="Bogus length"/>
+          <field name="_ws.expert.severity" showname="Severity level: Error" size="0" pos="0" show="8388608"/>
+          <field name="_ws.expert.group" showname="Group: Malformed" size="0" pos="0" show="117440512"/>
+        </field>
+        <proto name="_ws.malformed" showname="Malformed Packet" hide="yes" size="0" pos="48"/>
+      </field>
+    </field>
   </proto>
 </packet>
 
@@ -78,8 +91,9 @@
   <proto name="dhcpv6" showname="DHCPv6" size="10" pos="42">
     <field name="dhcpv6.msgtype" showname="Message type: Solicit (1)" size="1" pos="42" show="1" value="01"/>
     <field name="dhcpv6.xid" showname="Transaction ID: 0x123456" size="3" pos="43" show="0x123456" value="123456"/>
-    <field name="dhcpv6.option.type_str" showname="Preference" size="6" pos="46" show="Preference" value="000700020102">
+    <field name="dhcpv6.option" showname="Preference" size="6" pos="46" show="" value="">
       <field name="dhcpv6.option.type" showname="Option: Preference (7)" size="2" pos="46" show="7" value="0007"/>
+      <field name="dhcpv6.option.type_str" showname="Preference" hide="yes" size="6" pos="46" show="Preference" value="000700020102"/>
       <field name="dhcpv6.option.length" showname="Length: 2" size="2" pos="48" show="2" value="0002"/>
       <field name="_ws.expert" showname="Expert Info (Error/Malformed): PREFERENCE: malformed option" size="0" pos="46">
         <field name="dhcpv6.malformed_option" showname="PREFERENCE: malformed option" size="0" pos="0" show="" value=""/>
@@ -144,8 +158,9 @@
   <proto name="dhcpv6" showname="DHCPv6" size="24" pos="42">
     <field name="dhcpv6.msgtype" showname="Message type: Solicit (1)" size="1" pos="42" show="1" value="01"/>
     <field name="dhcpv6.xid" showname="Transaction ID: 0x123456" size="3" pos="43" show="0x123456" value="123456"/>
-    <field name="dhcpv6.option.type_str" showname="Client Identifier" size="20" pos="46" show="Client Identifier" value="0001001000041111111111111111111111111111">
+    <field name="dhcpv6.option" showname="Client Identifier" size="20" pos="46" show="" value="">
       <field name="dhcpv6.option.type" showname="Option: Client Identifier (1)" size="2" pos="46" show="1" value="0001"/>
+      <field name="dhcpv6.option.type_str" showname="Client Identifier" hide="yes" size="20" pos="46" show="Client Identifier" value="0001001000041111111111111111111111111111"/>
       <field name="dhcpv6.option.length" showname="Length: 16" size="2" pos="48" show="16" value="0010"/>
       <field name="dhcpv6.duid.bytes" showname="DUID: 00041111111111111111111111111111" size="16" pos="50" show="00:04:11:11:11:11:11:11:11:11:11:11:11:11:11:11" value="00041111111111111111111111111111"/>
       <field name="dhcpv6.duid.type" showname="DUID Type: Universally Unique IDentifier (UUID) (4)" size="2" pos="50" show="4" value="0004"/>
@@ -183,8 +198,9 @@
   <proto name="dhcpv6" showname="DHCPv6" size="8" pos="42">
     <field name="dhcpv6.msgtype" showname="Message type: Solicit (1)" size="1" pos="42" show="1" value="01"/>
     <field name="dhcpv6.xid" showname="Transaction ID: 0x123456" size="3" pos="43" show="0x123456" value="123456"/>
-    <field name="dhcpv6.option.type_str" showname="Interface-Id" size="4" pos="46" show="Interface-Id" value="00120000">
+    <field name="dhcpv6.option" showname="Interface-Id" size="4" pos="46" show="" value="">
       <field name="dhcpv6.option.type" showname="Option: Interface-Id (18)" size="2" pos="46" show="18" value="0012"/>
+      <field name="dhcpv6.option.type_str" showname="Interface-Id" hide="yes" size="4" pos="46" show="Interface-Id" value="00120000"/>
       <field name="dhcpv6.option.length" showname="Length: 0" size="2" pos="48" show="0" value="0000"/>
       <field name="_ws.expert" showname="Expert Info (Error/Malformed): INTERFACE_ID: malformed option" size="0" pos="46">
         <field name="dhcpv6.malformed_option" showname="INTERFACE_ID: malformed option" size="0" pos="0" show="" value=""/>
@@ -220,8 +236,9 @@
   <proto name="dhcpv6" showname="DHCPv6" size="8" pos="42">
     <field name="dhcpv6.msgtype" showname="Message type: Solicit (1)" size="1" pos="42" show="1" value="01"/>
     <field name="dhcpv6.xid" showname="Transaction ID: 0x123456" size="3" pos="43" show="0x123456" value="123456"/>
-    <field name="dhcpv6.option.type_str" showname="Relay Message" size="4" pos="46" show="Relay Message" value="00090000">
+    <field name="dhcpv6.option" showname="Relay Message" size="4" pos="46" show="" value="">
       <field name="dhcpv6.option.type" showname="Option: Relay Message (9)" size="2" pos="46" show="9" value="0009"/>
+      <field name="dhcpv6.option.type_str" showname="Relay Message" hide="yes" size="4" pos="46" show="Relay Message" value="00090000"/>
       <field name="dhcpv6.option.length" showname="Length: 0" size="2" pos="48" show="0" value="0000"/>
       <field name="_ws.expert" showname="Expert Info (Error/Malformed): RELAY-MSG: malformed option" size="0" pos="46">
         <field name="dhcpv6.malformed_option" showname="RELAY-MSG: malformed option" size="0" pos="0" show="" value=""/>
@@ -257,8 +274,9 @@
   <proto name="dhcpv6" showname="DHCPv6" size="11" pos="42">
     <field name="dhcpv6.msgtype" showname="Message type: Solicit (1)" size="1" pos="42" show="1" value="01"/>
     <field name="dhcpv6.xid" showname="Transaction ID: 0x123456" size="3" pos="43" show="0x123456" value="123456"/>
-    <field name="dhcpv6.option.type_str" showname="Option Request" size="7" pos="46" show="Option Request" value="00060003001700">
+    <field name="dhcpv6.option" showname="Option Request" size="7" pos="46" show="" value="">
       <field name="dhcpv6.option.type" showname="Option: Option Request (6)" size="2" pos="46" show="6" value="0006"/>
+      <field name="dhcpv6.option.type_str" showname="Option Request" hide="yes" size="7" pos="46" show="Option Request" value="00060003001700"/>
       <field name="dhcpv6.option.length" showname="Length: 3" size="2" pos="48" show="3" value="0003"/>
       <field name="dhcpv6.requested_option_code" showname="Requested Option code: DNS recursive name server (23)" size="2" pos="50" show="23" value="0017"/>
     </field>
@@ -291,8 +309,9 @@
   <proto name="dhcpv6" showname="DHCPv6" size="9" pos="42">
     <field name="dhcpv6.msgtype" showname="Message type: Solicit (1)" size="1" pos="42" show="1" value="01"/>
     <field name="dhcpv6.xid" showname="Transaction ID: 0x123456" size="3" pos="43" show="0x123456" value="123456"/>
-    <field name="dhcpv6.option.type_str" showname="Status code" size="5" pos="46" show="Status code" value="000d000100">
+    <field name="dhcpv6.option" showname="Status code" size="5" pos="46" show="" value="">
       <field name="dhcpv6.option.type" showname="Option: Status code (13)" size="2" pos="46" show="13" value="000d"/>
+      <field name="dhcpv6.option.type_str" showname="Status code" hide="yes" size="5" pos="46" show="Status code" value="000d000100"/>
       <field name="dhcpv6.option.length" showname="Length: 1" size="2" pos="48" show="1" value="0001"/>
     </field>
   </proto>
@@ -324,8 +343,9 @@
   <proto name="dhcpv6" showname="DHCPv6" size="10" pos="42">
     <field name="dhcpv6.msgtype" showname="Message type: Solicit (1)" size="1" pos="42" show="1" value="01"/>
     <field name="dhcpv6.xid" showname="Transaction ID: 0x123456" size="3" pos="43" show="0x123456" value="123456"/>
-    <field name="dhcpv6.option.type_str" showname="Status code" size="6" pos="46" show="Status code" value="000d00020000">
+    <field name="dhcpv6.option" showname="Status code" size="6" pos="46" show="" value="">
       <field name="dhcpv6.option.type" showname="Option: Status code (13)" size="2" pos="46" show="13" value="000d"/>
+      <field name="dhcpv6.option.type_str" showname="Status code" hide="yes" size="6" pos="46" show="Status code" value="000d00020000"/>
       <field name="dhcpv6.option.length" showname="Length: 2" size="2" pos="48" show="2" value="0002"/>
       <field name="dhcpv6.status_code" showname="Status Code: Success (0)" size="2" pos="50" show="0" value="0000"/>
     </field>

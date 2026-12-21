@@ -20,7 +20,7 @@ Link Layer Discovery Protocol
         0001 000. .... .... = TLV Type: Management Address (8)
         .... ...0 0000 1110 = TLV Length: 14
         Address String Length: 5
-        Address Subtype: IPv4 (1)
+        Address Subtype: IP (IP version 4) (1)
         Management Address: 192.0.2.1
         Interface Subtype: ifIndex (2)
         Interface Number: 7

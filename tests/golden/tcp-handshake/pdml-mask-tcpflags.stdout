@@ -99,10 +99,12 @@
     <field name="tcp.seq" showname="Sequence Number: 1000" size="4" pos="38" show="1000" value="000003e8"/>
     <field name="tcp.seq_raw" showname="Sequence Number (raw): 1000" hide="yes" size="4" pos="38" show="1000" value="000003e8"/>
     <field name="tcp.nxtseq" showname="Next Sequence Number: 1001" size="0" pos="34" show="1001"/>
+    <field name="tcp.fingerprint" showname="TCP Fingerprint: 2_64_65535_37067d6a" size="40" pos="34" show="2_64_65535_37067d6a" value="9c4001bb000003e800000000a002ffff757f0000020405b4040201030307080a1122334400000000"/>
+    <field name="tcp.fingerprint.raw" showname="TCP Fingerprint Raw Options: 2,4,1,3:7,8" size="20" pos="54" show="2,4,1,3:7,8" value="020405b4040201030307080a1122334400000000"/>
     <field name="tcp.ack" showname="Acknowledgment Number: 0" size="4" pos="42" show="0" value="00000000"/>
     <field name="tcp.ack_raw" showname="Acknowledgment number (raw): 0" size="4" pos="42" show="0" value="00000000"/>
     <field name="tcp.hdr_len" showname="1010 .... = Header Length: 40 bytes (10)" size="1" pos="46" show="40" value="a0"/>
-    <field name="tcp.flags" showname="Flags: 0x002 (SYN)" size="2" pos="46" show="0x0002" value="2" unmaskedvalue="a002">
+    <field name="tcp.flags" showname=".... 0000 0000 0010 = Flags: 0x002 (SYN)" size="2" pos="46" show="0x0002" value="2" unmaskedvalue="a002">
       <field name="tcp.flags.res" showname="000. .... .... = Reserved: Not set" size="1" pos="46" show="False" value="0" unmaskedvalue="a0"/>
       <field name="tcp.flags.ae" showname="...0 .... .... = Accurate ECN: Not set" size="1" pos="46" show="False" value="0" unmaskedvalue="a0"/>
       <field name="tcp.flags.cwr" showname=".... 0... .... = Congestion Window Reduced: Not set" size="1" pos="47" show="False" value="0" unmaskedvalue="02"/>
@@ -265,7 +267,7 @@
     <field name="tcp.ack" showname="Acknowledgment Number: 1001" size="4" pos="42" show="1001" value="000003e9"/>
     <field name="tcp.ack_raw" showname="Acknowledgment number (raw): 1001" hide="yes" size="4" pos="42" show="1001" value="000003e9"/>
     <field name="tcp.hdr_len" showname="1010 .... = Header Length: 40 bytes (10)" size="1" pos="46" show="40" value="a0"/>
-    <field name="tcp.flags" showname="Flags: 0x012 (SYN, ACK)" size="2" pos="46" show="0x0012" value="12" unmaskedvalue="a012">
+    <field name="tcp.flags" showname=".... 0000 0001 0010 = Flags: 0x012 (SYN, ACK)" size="2" pos="46" show="0x0012" value="12" unmaskedvalue="a012">
       <field name="tcp.flags.res" showname="000. .... .... = Reserved: Not set" size="1" pos="46" show="False" value="0" unmaskedvalue="a0"/>
       <field name="tcp.flags.ae" showname="...0 .... .... = Accurate ECN: Not set" size="1" pos="46" show="False" value="0" unmaskedvalue="a0"/>
       <field name="tcp.flags.cwr" showname=".... 0... .... = Congestion Window Reduced: Not set" size="1" pos="47" show="False" value="0" unmaskedvalue="12"/>

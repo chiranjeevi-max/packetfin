@@ -645,12 +645,12 @@ fn session_reset_restarts_numbers_but_not_frame_deltas() {
     assert_eq!(
         String::from_utf8_lossy(&two.stdout),
         concat!(
-            "    1               192.0.2.1 \u{2192} 198.51.100.2 DNS 70 Standard query 0x1001 A pairs.test\n",
-            "    2   0.000000 198.51.100.2 \u{2192} 192.0.2.1    DNS 86 Standard query response 0x1001 A pairs.test A 203.0.113.10\n",
-            "    1   1.000000    192.0.2.1 \u{2192} 198.51.100.2 DNS 71 Standard query 0x1002 A second.test\n",
-            "    2   0.010000 198.51.100.2 \u{2192} 192.0.2.1    DNS 87 Standard query response 0x1002 A second.test A 203.0.113.11\n",
-            "    1   0.990000    192.0.2.1 \u{2192} 198.51.100.2 DNS 70 Standard query 0x1003 A third.test\n",
-            "    2   0.010000 198.51.100.2 \u{2192} 192.0.2.1    DNS 86 Standard query response 0x1003 A third.test A 203.0.113.12\n",
+            "    1                192.0.2.1 \u{2192} 198.51.100.2 DNS 70 Standard query 0x1001 A pairs.test\n",
+            "    2   0.000000 0.000000 198.51.100.2 \u{2192} 192.0.2.1    DNS 86 Standard query response 0x1001 A pairs.test A 203.0.113.10\n",
+            "    1   1.000000 1.000000    192.0.2.1 \u{2192} 198.51.100.2 DNS 71 Standard query 0x1002 A second.test\n",
+            "    2   0.010000 0.010000 198.51.100.2 \u{2192} 192.0.2.1    DNS 87 Standard query response 0x1002 A second.test A 203.0.113.11\n",
+            "    1   0.990000 0.990000    192.0.2.1 \u{2192} 198.51.100.2 DNS 70 Standard query 0x1003 A third.test\n",
+            "    2   0.010000 0.010000 198.51.100.2 \u{2192} 192.0.2.1    DNS 86 Standard query response 0x1003 A third.test A 203.0.113.12\n",
         )
     );
     let one = run(&["-n", "-M", "1", "-t", "d", "-r", &capture]);

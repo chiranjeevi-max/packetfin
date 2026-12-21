@@ -1,10 +1,15 @@
 //! Default text output: one summary line per packet.
 //!
-//! The default columns are number, time, source,
-//! destination, protocol, length and info. Addresses and protocol names are
-//! read from the decoded tree so field output and summary output share one
-//! decode. Time formats mirror `-t`; `-u hms` changes relative and delta
-//! seconds to hours, minutes and seconds.
+//! The default columns are number, time, delta, source, destination,
+//! protocol, length and info. Addresses and protocol names are read from the
+//! decoded tree so field output and summary output share one decode. Time
+//! formats mirror `-t`; `-u hms` changes relative and delta seconds to hours,
+//! minutes and seconds.
+//!
+//! The delta column is the time since the previous displayed frame, whatever
+//! `-t` selects for the time column. It takes the time column's precision and
+//! `-u` style, is never padded, and is empty for the first displayed frame and
+//! whenever this frame or the previous displayed one has no time stamp.
 //!
 //! UTC times without a date (`-t u`) have at most seven fractional digits,
 //! and only the seven-digit form ends in `Z`.
@@ -49,7 +54,7 @@ pub enum TimeFormat {
     UtcWithDayOfYear,
 }
 
-/// How the seven summary columns are laid out.
+/// How the summary columns are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SummaryStyle {
     /// Single spaces between columns, as `-T text` and the default summary.
@@ -79,12 +84,14 @@ impl Default for TimeOptions {
     }
 }
 
-/// The seven summary columns for one displayed frame.
+/// The summary columns for one displayed frame.
 pub struct Columns {
     /// `No.` column: the frame number.
     pub number: u64,
     /// `Time` column, already rendered with the selected `-t`/`-u` format.
     pub time: String,
+    /// `Delta` column: seconds since the previous displayed frame.
+    pub delta: String,
     /// `Source` column.
     pub source: String,
     /// `Destination` column.
@@ -183,9 +190,10 @@ impl SummaryWriter {
             SummaryStyle::Text => {
                 let _ = writeln!(
                     self.line,
-                    "{:>5} {:>10} {:>12} \u{2192} {:<12} {} {} {}",
+                    "{:>5} {:>10} {} {:>12} \u{2192} {:<12} {} {} {}",
                     columns.number,
                     columns.time,
+                    columns.delta,
                     source,
                     destination,
                     columns.protocol,
@@ -196,9 +204,10 @@ impl SummaryWriter {
             SummaryStyle::Tabs => {
                 let _ = writeln!(
                     self.line,
-                    "{:>5}\t{:>10}\t{:>12}\t\u{2192}\t{:<12}\t{}\t{}\t{}",
+                    "{:>5}\t{:>10}\t{}\t{:>12}\t\u{2192}\t{:<12}\t{}\t{}\t{}",
                     columns.number,
                     columns.time,
+                    columns.delta,
                     source,
                     destination,
                     columns.protocol,
@@ -247,7 +256,7 @@ impl SummaryWriter {
         }
     }
 
-    /// Render the seven summary columns for a displayed frame.
+    /// Render the summary columns for a displayed frame.
     ///
     /// This is the summary line's data without its fixed-width layout, so
     /// XML summary output can reuse the exact same time, address, protocol
@@ -255,6 +264,12 @@ impl SummaryWriter {
     pub fn columns(&mut self, frame: &Frame, packet: &Packet) -> Columns {
         let times = self.clock.advance(frame.timestamp, true);
         let time = self.render_time(frame, times);
+        let delta = times.map_or_else(String::new, |times| {
+            self.render_difference(
+                difference(times.at, times.previous_displayed),
+                self.precision(frame),
+            )
+        });
         let chain = outer_chain(packet);
         let (source, destination) = addresses(packet, &chain);
         let (protocol, info) = protocol_and_info(
@@ -268,6 +283,7 @@ impl SummaryWriter {
         Columns {
             number: frame.number,
             time,
+            delta,
             source,
             destination,
             protocol,
@@ -281,8 +297,7 @@ impl SummaryWriter {
             return String::new();
         };
         let timestamp = times.at;
-        let precision =
-            u32::from(self.options.precision.unwrap_or(frame.timestamp_precision)).min(9);
+        let precision = self.precision(frame);
         match self.options.format {
             TimeFormat::Relative => {
                 self.render_difference(difference(timestamp, Some(times.first)), precision)
@@ -312,6 +327,11 @@ impl SummaryWriter {
                 self.options.format == TimeFormat::UtcWithDayOfYear,
             ),
         }
+    }
+
+    /// Fractional digits for this frame's time and delta columns.
+    fn precision(&self, frame: &Frame) -> u32 {
+        u32::from(self.options.precision.unwrap_or(frame.timestamp_precision)).min(9)
     }
 
     fn render_difference(&self, difference: Option<SignedTime>, precision: u32) -> String {

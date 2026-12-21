@@ -121,6 +121,7 @@ impl<'a> EkWriter<'a> {
                 ("timestamp".to_string(), Ek::string(timestamp.to_string())),
                 ("no_".to_string(), Ek::string(columns.number.to_string())),
                 ("time".to_string(), Ek::string(columns.time)),
+                ("delta".to_string(), Ek::string(columns.delta)),
                 ("source".to_string(), Ek::string(columns.source)),
                 ("destination".to_string(), Ek::string(columns.destination)),
                 ("protocol".to_string(), Ek::string(columns.protocol)),

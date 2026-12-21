@@ -1,6 +1,6 @@
 //! `-T psml` output: one XML element per summary column.
 //!
-//! The seven default summary columns are written as `<section>` elements:
+//! The default summary columns are written as `<section>` elements:
 //! a fixed `<structure>` block names them, then each displayed packet is a
 //! `<packet>` with one section per column. The time column follows `-t` and
 //! `-u`, and a display filter or `-c` selects packets exactly as the text
@@ -60,6 +60,7 @@ impl PsmlWriter {
         for name in [
             "No.",
             "Time",
+            "Delta",
             "Source",
             "Destination",
             "Protocol",
@@ -115,10 +116,11 @@ impl PsmlWriter {
     }
 }
 
-fn columns_sections(columns: &Columns) -> [String; 7] {
+fn columns_sections(columns: &Columns) -> [String; 8] {
     [
         columns.number.to_string(),
         columns.time.clone(),
+        columns.delta.clone(),
         columns.source.clone(),
         columns.destination.clone(),
         columns.protocol.clone(),

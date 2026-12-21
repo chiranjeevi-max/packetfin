@@ -1229,7 +1229,7 @@ impl<'a> PdmlWriter<'a> {
             showname_with_hex = true;
         } else {
             if let Some(masked) = &masked
-                && !matches!(field.def.abbrev, "ip.dsfield" | "tcp.flags")
+                && field.def.abbrev != "ip.dsfield"
             {
                 showname.push_str(&masked.pattern);
                 showname.push_str(" = ");

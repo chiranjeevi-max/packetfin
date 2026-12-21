@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# tools/gen-names — regenerate the committed OUI and service-name tables.
+# tools/gen-names — regenerate the committed OUI, service-name and IP
+# protocol-number tables.
 #
-# Downloads the IEEE MA-L and IANA service-name registries, then runs the
-# gen-names binary in packetfin-testkit. The generated Rust files and
-# data/registry/PROVENANCE.md record the source URLs, retrieval date, source
-# SHA-256 and license. Pass local paths with --oui and --services to work
-# offline.
+# Downloads the IEEE MA-L, IANA service-name and IANA protocol-number
+# registries, then runs the gen-names binary in packetfin-testkit. The
+# generated Rust files and data/registry/PROVENANCE.md record the source
+# URLs, retrieval date, source SHA-256 and license. Pass local paths with
+# --oui, --services and --protocols to work offline.
 #
 # The retrieval date defaults to the date already recorded in
 # data/registry/PROVENANCE.md, so a check or regeneration does not silently
@@ -23,9 +24,11 @@ cd "$repo_root"
 
 oui_url="https://standards-oui.ieee.org/oui/oui.csv"
 services_url="https://www.iana.org/assignments/service-names-port-numbers/service-names-port-numbers.csv"
+protocols_url="https://www.iana.org/assignments/protocol-numbers/protocol-numbers-1.csv"
 cache="$repo_root/target/registry"
 oui="$cache/oui.csv"
 services="$cache/service-names-port-numbers.csv"
+protocols="$cache/protocol-numbers-1.csv"
 date=""
 offline=0
 check=0
@@ -34,10 +37,11 @@ while (($#)); do
     case "$1" in
         --oui) oui="$2"; offline=1; shift 2 ;;
         --services) services="$2"; offline=1; shift 2 ;;
+        --protocols) protocols="$2"; offline=1; shift 2 ;;
         --date) date="$2"; shift 2 ;;
         --check) check=1; shift ;;
         -h|--help)
-            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -62,6 +66,8 @@ if ((offline == 0)); then
     curl -fsSL --retry 3 --max-time 300 -o "$oui" "$oui_url"
     printf 'gen-names: downloading %s\n' "$services_url" >&2
     curl -fsSL --retry 3 --max-time 300 -o "$services" "$services_url"
+    printf 'gen-names: downloading %s\n' "$protocols_url" >&2
+    curl -fsSL --retry 3 --max-time 300 -o "$protocols" "$protocols_url"
 fi
 
 if ((check == 1)); then
@@ -76,15 +82,17 @@ fi
 cargo run --quiet -p packetfin-testkit --bin gen-names -- \
     --oui "$oui" \
     --services "$services" \
+    --protocols "$protocols" \
     --oui-url "$oui_url" \
     --services-url "$services_url" \
+    --protocols-url "$protocols_url" \
     --date "$date" \
     --out "$out_dir" \
     --provenance "$provenance"
 
 if ((check == 1)); then
     status=0
-    for file in oui_data.rs services_data.rs; do
+    for file in oui_data.rs services_data.rs protocols_data.rs; do
         if ! cmp -s "$out_dir/$file" "crates/packetfin-core/src/names/$file"; then
             printf 'gen-names: %s is not up to date\n' "$file" >&2
             status=1

@@ -14,6 +14,19 @@ output under the same relative path as the golden, register it, and run
 agrees, so when a later golden matches the reviewed output, remove the entry
 and its file together.
 
+## Service names
+
+The [IANA service-name and port-number
+registry](https://www.iana.org/assignments/service-names-port-numbers/) lists
+each assignment as a separate row per transport, primary name first; an alias
+follows the primary with a note that it duplicates it. A port is named by the
+first named row for its transport, so an alias never replaces the primary
+name, and TCP and UDP keep their own assignments.
+
+| Case | Expected result |
+| --- | --- |
+| `names-services/summary-names-services` | Frame 1 is UDP from 1234 to 80. Port 80 is registered as `http`, with `www` and `www-http` as aliases, so the destination is `http(80)`; 1234 is `search-agent`. |
+
 ## ICMPv6 code names
 
 [RFC 4443](https://www.rfc-editor.org/rfc/rfc4443) names the codes of

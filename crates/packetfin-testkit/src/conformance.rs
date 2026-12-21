@@ -26,6 +26,9 @@ macro_rules! expectations {
 }
 
 const CASES: &[Expectation] = expectations! {
+    "IANA service-name registry, primary name per transport" => [
+        "names-services/summary-names-services.stdout",
+    ],
     "RFC 4443 sections 3.1, 3.3 and 3.4 code names" => [
         "icmpv6-error/summary.stdout",
         "icmpv6-truncated/summary.stdout",

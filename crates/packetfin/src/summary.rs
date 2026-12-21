@@ -1068,7 +1068,7 @@ fn protocol_and_info(
                             if next == 59 && top.children.is_empty() {
                                 info.push_str("IPv6 no next header");
                             } else if !is_registered_ip_protocol(next) {
-                                info = format!("Unknown IP Protocol: Unknown ({next})");
+                                info = format!("Unknown IP Protocol: {}", ip_protocol_label(next));
                             }
                         } else if next == 59 && top.children.is_empty() {
                             info.push_str("IPv6 no next header");
@@ -1740,14 +1740,14 @@ fn ipv4_info(node: &Node, forced_data: bool) -> String {
         );
     }
     if !is_registered_transport(protocol) && total > header {
-        return format!("Unknown ({protocol})");
+        return ip_protocol_label(protocol);
     }
     if !forced_data
         && is_registered_transport(protocol)
         && node.children.is_empty()
         && total > header
     {
-        return format!("{} ({protocol})", ip_protocol_name(protocol));
+        return ip_protocol_label(protocol);
     }
     String::new()
 }
@@ -1756,17 +1756,18 @@ fn is_registered_transport(protocol: u64) -> bool {
     matches!(protocol, 1 | 4 | 6 | 17 | 41 | 47 | 58)
 }
 
+/// The IANA protocol-number registry name (RFC 5237), or "Unknown" for a
+/// number the registry leaves unnamed.
 fn ip_protocol_name(protocol: u64) -> &'static str {
-    match protocol {
-        1 => "ICMP",
-        4 => "IPIP",
-        6 => "TCP",
-        17 => "UDP",
-        41 => "IPv6",
-        47 => "Generic Routing Encapsulation",
-        58 => "ICMPv6",
-        _ => "Unknown",
-    }
+    u8::try_from(protocol)
+        .ok()
+        .and_then(packetfin_core::names::ip_protocol_name)
+        .unwrap_or("Unknown")
+}
+
+/// A protocol number with its registry name, as in "Unassigned (250)".
+fn ip_protocol_label(protocol: u64) -> String {
+    format!("{} ({protocol})", ip_protocol_name(protocol))
 }
 
 fn ipv6_info(node: &Node, forced_data: bool) -> String {
@@ -1791,15 +1792,12 @@ fn ipv6_info(node: &Node, forced_data: bool) -> String {
         if !is_registered_ip_protocol(next)
             && field_u64(node, "ipv6.plen").is_some_and(|len| len > 0)
         {
-            return format!("Unknown IP Protocol: Unknown ({next})");
+            return format!("Unknown IP Protocol: {}", ip_protocol_label(next));
         }
     }
     let next_header = field_u64(node, "ipv6.nxt").unwrap_or(0);
     if !forced_data && is_registered_transport(next_header) && node.children.is_empty() {
-        return format!(
-            "Unknown IP Protocol: {} ({next_header})",
-            ip_protocol_name(next_header)
-        );
+        return format!("Unknown IP Protocol: {}", ip_protocol_label(next_header));
     }
     String::new()
 }

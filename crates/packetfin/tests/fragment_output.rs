@@ -212,13 +212,14 @@ fn defragment_preferences_disable_reassembly() {
 
 #[test]
 fn completed_unknown_protocols_do_not_keep_a_fragment_summary() {
+    // 250 is in the IANA protocol-number registry's unassigned range.
     let summary = run(&["-n"], "fragment-unknown.pcap");
     assert!(
-        summary.contains("IPv4 54 Unknown (250)"),
+        summary.contains("IPv4 54 Unassigned (250)"),
         "IPv4 unknown completion kept the fragment label: {summary}"
     );
     assert!(
-        summary.contains("Unknown IP Protocol: Unknown (250)"),
+        summary.contains("Unknown IP Protocol: Unassigned (250)"),
         "IPv6 unknown completion kept the fragment label: {summary}"
     );
     let completions: Vec<&str> = summary

@@ -23218,6 +23218,23 @@ pub fn field_by_abbrev(abbrev: &str) -> Option<&'static FieldDef> {
     registry().field(abbrev)
 }
 
+/// Whether a field holds an IP protocol number: IPv4 Protocol (RFC 791
+/// section 3.1), IPv6 Next Header in the fixed and extension headers
+/// (RFC 8200 sections 3 and 4) and the protocol of a flow record.
+fn carries_ip_protocol_number(abbrev: &str) -> bool {
+    matches!(
+        abbrev,
+        "ip.proto"
+            | "ipv6.nxt"
+            | "ipv6.hopopts.nxt"
+            | "ipv6.dstopts.nxt"
+            | "ipv6.routing.nxt"
+            | "ipv6.fraghdr.nxt"
+            | "cflow.protocol"
+            | "sflow.ip_protocol"
+    )
+}
+
 /// The display name for an enumerated field value.
 ///
 /// Names are the ones `-V` prints and `-G values` reports. The ARP hardware,
@@ -23225,7 +23242,15 @@ pub fn field_by_abbrev(abbrev: &str) -> Option<&'static FieldDef> {
 /// (ARP) Parameters" registry; the remaining entries match the golden output
 /// for the committed fixtures. Unknown values return `None` and callers render
 /// them numerically.
+///
+/// IPv4 Protocol, IPv6 Next Header and the flow-record protocol fields take
+/// their names from the IANA protocol-number registry (RFC 5237).
 pub fn value_name(abbrev: &str, value: u64) -> Option<&'static str> {
+    if carries_ip_protocol_number(abbrev) {
+        return u8::try_from(value)
+            .ok()
+            .and_then(crate::names::ip_protocol_name);
+    }
     Some(match abbrev {
         "icmp.checksum.status"
         | "icmpv6.checksum.status"
@@ -23529,35 +23554,6 @@ pub fn value_name(abbrev: &str, value: u64) -> Option<&'static str> {
         "null.family" => match value {
             2 => "IP",
             24 | 28 | 30 => "IPv6",
-            _ => return None,
-        },
-        "ip.proto" => match value {
-            1 => "ICMP",
-            4 => "IPIP",
-            6 => "TCP",
-            17 => "UDP",
-            41 => "IPv6",
-            47 => "Generic Routing Encapsulation",
-            58 => "ICMPv6",
-            89 => "OSPF IGP",
-            112 => "VRRP",
-            _ => return None,
-        },
-        "ipv6.nxt" | "ipv6.hopopts.nxt" | "ipv6.dstopts.nxt" | "ipv6.routing.nxt"
-        | "ipv6.fraghdr.nxt" => match value {
-            0 => "IPv6 Hop-by-Hop Option",
-            4 => "IPIP",
-            6 => "TCP",
-            17 => "UDP",
-            41 => "IPv6",
-            43 => "Routing Header for IPv6",
-            44 => "Fragment Header for IPv6",
-            47 => "Generic Routing Encapsulation",
-            58 => "ICMPv6",
-            89 => "OSPF IGP",
-            112 => "VRRP",
-            59 => "No Next Header for IPv6",
-            60 => "Destination Options for IPv6",
             _ => return None,
         },
         "icmp.type" => match value {
@@ -23952,14 +23948,6 @@ pub fn value_name(abbrev: &str, value: u64) -> Option<&'static str> {
             0 => "No sampling mode configured",
             1 => "Packet Interval sampling mode configured",
             2 => "Random sampling mode configured",
-            _ => return None,
-        },
-        "cflow.protocol" => match value {
-            0 => "IPv6 Hop-by-Hop Option",
-            1 => "ICMP",
-            6 => "TCP",
-            17 => "UDP",
-            58 => "ICMPv6",
             _ => return None,
         },
         "sflow_245.agenttype" => match value {

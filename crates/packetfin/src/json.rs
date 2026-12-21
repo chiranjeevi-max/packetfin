@@ -1684,7 +1684,7 @@ fn field_raw(
     } {
         Some(bytes) => Json::Hex(bytes),
         None if length == 0 => Json::String(String::new()),
-        None => Json::String("field length invalid!".to_string()),
+        None => Json::String(crate::raw::FIELD_LENGTH_INVALID.to_string()),
     };
     raw_array_with_source(value, start, length, bitmask, ftype, source)
 }
@@ -1800,7 +1800,7 @@ fn protocol_raw(
     let value = match shared_bytes_at(captured, sources, node.range.source, start, length) {
         Some(bytes) => Json::Hex(bytes),
         None if length == 0 => Json::String(String::new()),
-        None => Json::String("field length invalid!".to_string()),
+        None => Json::String(crate::raw::FIELD_LENGTH_INVALID.to_string()),
     };
     raw_array_with_source(
         value,

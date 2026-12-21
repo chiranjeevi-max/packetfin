@@ -1117,7 +1117,7 @@ fn raw_field_value(
     {
         return Some(RawValue::Text(masked.value));
     }
-    if field.range.source == 0
+    let bytes = if field.range.source == 0
         && let Some(bytes) = node_source
     {
         let end = field
@@ -1125,15 +1125,14 @@ fn raw_field_value(
             .offset
             .saturating_add(field.range.length)
             .min(bytes.len());
-        return Some(RawValue::Bytes(Bytes::from(
-            bytes.get(field.range.offset..end).unwrap_or(&[]).to_vec(),
-        )));
+        bytes.get(field.range.offset..end).unwrap_or(&[])
+    } else {
+        crate::raw::raw_bytes(frame, sources, field.range)
+    };
+    if bytes.len() < field.range.length {
+        return Some(RawValue::Text(crate::raw::FIELD_LENGTH_INVALID.to_string()));
     }
-    Some(RawValue::Bytes(Bytes::from(crate::raw::raw_bytes(
-        frame,
-        sources,
-        field.range,
-    ))))
+    Some(RawValue::Bytes(Bytes::from(bytes.to_vec())))
 }
 
 fn quote_sibling(child: &Node, scope: Scope) -> bool {

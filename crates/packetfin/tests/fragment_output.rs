@@ -74,7 +74,7 @@ fn reassembled_transport_pdml_uses_the_reassembled_bytes() {
         assert!(
             payload.is_some_and(|line| line.contains("size=\"92\"")
                 && line.contains("pos=\"8\"")
-                && !line.contains("field length invalid!")),
+                && !line.contains("field length invalid.")),
             "udp.payload must cover the reassembled payload: {payload:?}"
         );
         assert!(

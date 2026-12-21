@@ -1650,7 +1650,7 @@ impl<'a> PdmlWriter<'a> {
             .len()
                 < field.range.length
         {
-            AttrValue::Text("field length invalid!".to_string())
+            AttrValue::Text(crate::raw::FIELD_LENGTH_INVALID.to_string())
         } else if size == 0 && field.def.field_type != packetfin_core::FieldType::None {
             AttrValue::None
         } else {

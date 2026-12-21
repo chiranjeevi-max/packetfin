@@ -12,8 +12,7 @@ pub(crate) struct FrameTimes {
     pub(crate) at: Timestamp,
     /// The first timestamped frame in the file.
     pub(crate) first: Timestamp,
-    /// The previous decoded frame, absent after a frame without a timestamp
-    /// and for the first frame after a restart.
+    /// The previous decoded frame, absent after a frame without a timestamp.
     pub(crate) previous_captured: Option<Timestamp>,
     /// The previous displayed frame; set only for a displayed frame.
     pub(crate) previous_displayed: Option<Timestamp>,
@@ -22,18 +21,18 @@ pub(crate) struct FrameTimes {
 /// Tracks the reference frames of one output.
 ///
 /// Relative time counts from the first timestamped frame in the file, even
-/// when a read filter skips it. Delta time counts from the previous frame the
-/// output pass decoded, displayed or hidden; a frame the read filter skipped
-/// is not one of them. A frame without a timestamp breaks the chains it is
-/// part of, so the next frame has no delta rather than one spanning the gap:
-/// a hidden one breaks only the captured chain.
+/// when a read filter skips it. Delta time counts from the real previous
+/// frame the output pass decoded, displayed or hidden; a frame the read
+/// filter skipped is not one of them. A `-M` session reset restarts frame
+/// numbers, not the timeline, so it leaves both chains alone. A frame
+/// without a timestamp breaks the chains it is part of, so the next frame
+/// has no delta rather than one spanning the gap: a hidden one breaks only
+/// the captured chain.
 #[derive(Debug, Default)]
 pub(crate) struct FrameClock {
     first: Option<Timestamp>,
     previous_captured: Option<Timestamp>,
     previous_displayed: Option<Timestamp>,
-    /// The next frame starts a restarted captured-frame chain.
-    restarted: bool,
 }
 
 impl FrameClock {
@@ -44,26 +43,14 @@ impl FrameClock {
         }
     }
 
-    /// Restart the captured-frame chain, as `-M` does.
-    ///
-    /// The next frame has no captured-frame delta, and the frame after it
-    /// measures from the first frame of the file.
-    pub(crate) fn restart_captured(&mut self) {
-        self.previous_captured = self.first;
-        self.restarted = true;
-    }
-
     /// Advance past a decoded frame and return its reference frames.
     pub(crate) fn advance(
         &mut self,
         timestamp: Option<Timestamp>,
         displayed: bool,
     ) -> Option<FrameTimes> {
-        let restarted = std::mem::take(&mut self.restarted);
         let Some(at) = timestamp else {
-            if !restarted {
-                self.previous_captured = None;
-            }
+            self.previous_captured = None;
             if displayed {
                 self.previous_displayed = None;
             }
@@ -72,11 +59,7 @@ impl FrameClock {
         Some(FrameTimes {
             at,
             first: *self.first.get_or_insert(at),
-            previous_captured: if restarted {
-                None
-            } else {
-                self.previous_captured.replace(at)
-            },
+            previous_captured: self.previous_captured.replace(at),
             previous_displayed: if displayed {
                 self.previous_displayed.replace(at)
             } else {
@@ -129,16 +112,13 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_skips_one_delta_then_measures_from_the_first_frame() {
+    fn frames_the_read_filter_skipped_are_no_delta_base() {
         let mut clock = FrameClock::default();
         let _ = clock.advance(at(1), true);
-        let _ = clock.advance(at(2), true);
-        clock.restart_captured();
-        let restarted = clock.advance(at(4), true);
-        assert_eq!(restarted.and_then(|times| times.previous_captured), None);
-        assert_eq!(restarted.and_then(|times| times.previous_displayed), at(2));
-        let next = clock.advance(at(7), true);
+        clock.skip(at(2));
+        let next = clock.advance(at(4), true);
         assert_eq!(next.and_then(|times| times.previous_captured), at(1));
+        assert_eq!(next.and_then(|times| times.previous_displayed), at(1));
     }
 
     #[test]

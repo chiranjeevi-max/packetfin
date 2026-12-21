@@ -26,6 +26,11 @@ macro_rules! expectations {
 }
 
 const CASES: &[Expectation] = expectations! {
+    "frame delta from the previous frame's timestamp" => [
+        "dns-pairs/dns-link-fields-m1.stdout",
+        "dns-pairs/summary-sparse-r.stdout",
+        "http-links/summary-sparse-r.stdout",
+    ],
     "IANA service-name registry, primary name per transport" => [
         "names-services/summary-names-services.stdout",
     ],

@@ -122,16 +122,11 @@ impl SummaryWriter {
 
     /// Restart the state `-M` resets.
     ///
-    /// The first file frame becomes the delta reference again and the first
-    /// `-t d` delta of the new session is blank; the following delta is
-    /// therefore measured from the first file frame. `-t dd` deltas continue
-    /// from the previous displayed frame. Frame numbers restart with the
-    /// session, so an echo request from the old numbering cannot answer for
-    /// a frame in the new one.
+    /// An echo request from the old numbering cannot answer for a frame in
+    /// the new one. Frame times are untouched: a reset restarts numbering,
+    /// not the capture's timeline, so every delta still measures from the
+    /// real previous frame (see [`FrameClock`]).
     pub fn reset_session(&mut self) {
-        if self.options.format == TimeFormat::Delta {
-            self.clock.restart_captured();
-        }
         self.echo_requests = EchoBook::default();
     }
 

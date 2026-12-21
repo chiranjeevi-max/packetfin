@@ -14,6 +14,26 @@ output under the same relative path as the golden, register it, and run
 agrees, so when a later golden matches the reviewed output, remove the entry
 and its file together.
 
+## Frame times
+
+A frame's delta is the time since an earlier frame's timestamp: the previous
+frame the output decoded for the captured delta (`frame.time_delta`, the
+`-t d` column), and the previous displayed frame for the displayed delta
+(`frame.time_delta_displayed`, the Delta column). Renumbering never changes
+which frame came before. `-M` restarts frame numbers and a two-pass read
+filter (`-2 -R`) numbers only the frames it keeps; in both cases the frame
+shown as 1 is not the first frame of the file, so a rule that looks the base
+up by number measures from the wrong frame.
+
+`dns-pairs` holds three query and response pairs at 0, 0, 1.00, 1.01, 2.00
+and 2.01 s.
+
+| Case | Expected result |
+| --- | --- |
+| `dns-pairs/dns-link-fields-m1` | `-M 1` makes every frame frame 1. The deltas are the real gaps: none, 0, 1.000000, 0.010000, 0.990000, 0.010000. |
+| `dns-pairs/summary-sparse-r` | The filter keeps the second pair. Its response is printed as frame 2, 0.010000 after the query printed as frame 1. |
+| `http-links/summary-sparse-r` | The filter keeps the responses in frames 2, 5, 7, 8, 13 and 16, at 1, 4, 6, 7, 12 and 15 µs. Each delta is the gap to the response before it: none, 3, 2, 1, 5 and 3 µs. |
+
 ## Service names
 
 The [IANA service-name and port-number

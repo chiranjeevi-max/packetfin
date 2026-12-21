@@ -162,7 +162,7 @@ fn field_args(path: Option<&Path>) -> Vec<OsString> {
 }
 
 fn stored_frame_fields(name: &str) -> golden::Golden {
-    match golden::load(name, "frame-fields") {
+    match golden::load_expected(name, "frame-fields") {
         Ok(golden) => golden,
         Err(message) => {
             eprintln!("{message}");

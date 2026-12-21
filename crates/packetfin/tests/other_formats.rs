@@ -83,7 +83,7 @@ fn golden_postscript_text_records_match() {
     for (fixture, case) in golden::owned_cases(Suite::Ps) {
         let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
         let run = run(&args);
-        let expected = match golden::load(fixture.name, case.id) {
+        let expected = match golden::load_expected(fixture.name, case.id) {
             Ok(expected) => expected,
             Err(message) => {
                 eprintln!("{message}");
@@ -167,7 +167,7 @@ fn ek_tree_cases_match_parsed_documents_and_layer_sets() {
     for (fixture, case) in golden::owned_cases(Suite::EkTree) {
         let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
         let run = run(&args);
-        let expected = match golden::load(fixture.name, case.id) {
+        let expected = match golden::load_expected(fixture.name, case.id) {
             Ok(expected) => expected,
             Err(message) => {
                 eprintln!("{message}");
@@ -211,6 +211,25 @@ fn ek_tree_cases_match_parsed_documents_and_layer_sets() {
                 fixture.name, case.id
             );
         }
+        // A reviewed entry under `tests/conformance/` must differ from its
+        // golden in at least one parsed document.
+        if golden::is_reviewed(fixture.name, case.id) {
+            let golden = match golden::load(fixture.name, case.id) {
+                Ok(golden) => golden,
+                Err(message) => {
+                    eprintln!("{message}");
+                    std::process::exit(1);
+                }
+            };
+            let golden = String::from_utf8_lossy(&golden.stdout);
+            let golden: Vec<Json> = golden.lines().map(Json::parse).collect();
+            let reviewed: Vec<Json> = stored_lines.iter().map(|line| Json::parse(line)).collect();
+            assert_ne!(
+                golden, reviewed,
+                "{}/{}: the golden agrees on every document, so the reviewed entry is redundant",
+                fixture.name, case.id
+            );
+        }
         compared += 1;
     }
     assert!(compared > 0, "no EK full-tree case was compared");
@@ -228,7 +247,7 @@ fn single_ek_document(suite: Suite) -> (String, String) {
     let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
     let run = run(&args);
     assert_eq!(status_code(run.status), Some(0), "{}", case.id);
-    let expected = match golden::load(fixture.name, case.id) {
+    let expected = match golden::load_expected(fixture.name, case.id) {
         Ok(expected) => expected,
         Err(message) => {
             eprintln!("{message}");
@@ -298,7 +317,7 @@ fn ek_comment_and_data_layers_match_golden_output() {
         let (fixture_name, case_id) = (fixture.name, case.id);
         let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
         let run = run(&args);
-        let expected = match golden::load(fixture_name, case_id) {
+        let expected = match golden::load_expected(fixture_name, case_id) {
             Ok(expected) => expected,
             Err(message) => {
                 eprintln!("{message}");
@@ -360,7 +379,7 @@ fn ek_raw_protocol_extents_match_golden_output() {
         let (fixture_name, case_id) = (fixture.name, case.id);
         let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
         let run = run(&args);
-        let expected = match golden::load(fixture_name, case_id) {
+        let expected = match golden::load_expected(fixture_name, case_id) {
             Ok(expected) => expected,
             Err(message) => {
                 eprintln!("{message}");

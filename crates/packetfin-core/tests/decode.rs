@@ -142,7 +142,7 @@ fn ospf_ipv6_frame(packet: &[u8]) -> Vec<u8> {
 #[test]
 fn registry_indexes_frame_and_ethernet_fields() {
     let registry = fields::registry();
-    assert_eq!(registry.fields().len(), 1692);
+    assert_eq!(registry.fields().len(), 1694);
     assert_eq!(fields::protocols().len(), 46);
     assert_eq!(
         fields::protocols()
@@ -2065,8 +2065,9 @@ fn dhcpv6_ia_options_nest_inside_the_parent_option() {
         .fields
         .iter()
         .find(|field| {
-            field.def.abbrev == "dhcpv6.option.type_str"
-                && matches!(&field.value, Value::String(name) if name == "Identity Association for Non-temporary Address")
+            field.def.abbrev == "dhcpv6.option"
+                && field.showname.as_deref()
+                    == Some("Identity Association for Non-temporary Address")
         })
         .unwrap_or_else(|| unreachable!());
     assert!(ia_na.is_container());
@@ -2074,8 +2075,7 @@ fn dhcpv6_ia_options_nest_inside_the_parent_option() {
         .children
         .iter()
         .find(|field| {
-            field.def.abbrev == "dhcpv6.option.type_str"
-                && matches!(&field.value, Value::String(name) if name == "IA Address")
+            field.def.abbrev == "dhcpv6.option" && field.showname.as_deref() == Some("IA Address")
         })
         .unwrap_or_else(|| unreachable!());
     assert!(nested.is_container());
@@ -2101,8 +2101,8 @@ fn dhcpv6_relay_message_nests_the_inner_protocol() {
         .fields
         .iter()
         .find(|field| {
-            field.def.abbrev == "dhcpv6.option.type_str"
-                && matches!(&field.value, Value::String(name) if name == "Relay Message")
+            field.def.abbrev == "dhcpv6.option"
+                && field.showname.as_deref() == Some("Relay Message")
         })
         .unwrap_or_else(|| unreachable!());
     assert_eq!(relay_option.nodes.len(), 1);
@@ -2629,7 +2629,7 @@ fn dhcpv6_status_message_keeps_the_length_delimited_value() {
     let option = dhcpv6
         .fields
         .iter()
-        .find(|field| field.def.abbrev == "dhcpv6.option.type_str")
+        .find(|field| field.def.abbrev == "dhcpv6.option")
         .unwrap_or_else(|| unreachable!());
     let status = suboption_field(option, "dhcpv6.status_msg").unwrap_or_else(|| unreachable!());
     // RFC 8415 section 21.13 delimits the message by the option length, so a
@@ -2651,7 +2651,7 @@ fn dhcpv6_status_message_decodes_utf8() {
     let option = dhcpv6
         .fields
         .iter()
-        .find(|field| field.def.abbrev == "dhcpv6.option.type_str")
+        .find(|field| field.def.abbrev == "dhcpv6.option")
         .unwrap_or_else(|| unreachable!());
     let status = suboption_field(option, "dhcpv6.status_msg").unwrap_or_else(|| unreachable!());
     assert!(matches!(&status.value, Value::String(text) if text == "caf\u{e9}"));
@@ -2666,11 +2666,68 @@ fn dhcpv6_status_message_keeps_a_single_nul_value() {
     let option = dhcpv6
         .fields
         .iter()
-        .find(|field| field.def.abbrev == "dhcpv6.option.type_str")
+        .find(|field| field.def.abbrev == "dhcpv6.option")
         .unwrap_or_else(|| unreachable!());
     let status = suboption_field(option, "dhcpv6.status_msg").unwrap_or_else(|| unreachable!());
     assert!(matches!(&status.value, Value::String(text) if text == "\u{0}"));
     assert!(status.experts.is_empty());
+}
+
+#[test]
+fn dhcpv6_option_running_past_the_message_keeps_its_header() {
+    // RFC 8415 section 21.1: option-len counts option-data octets. Four are
+    // declared and two are present, so the type and length still decode and
+    // the length is reported as bogus.
+    let mut message = vec![1, 0x12, 0x34, 0x56];
+    message.extend_from_slice(&[0x00, 0x17, 0x00, 0x04, 0x20, 0x01]);
+    let packet = decode_frame(&captured_frame(1, services_udp_frame(546, 547, &message)));
+    let dhcpv6 = child_node(&packet.tree.frame, "dhcpv6").unwrap_or_else(|| unreachable!());
+    let option = dhcpv6
+        .fields
+        .iter()
+        .find(|field| field.def.abbrev == "dhcpv6.option")
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(option.range.length, 6);
+    assert!(matches!(
+        suboption_field(option, "dhcpv6.option.type").map(|field| &field.value),
+        Some(Value::Uint16(23))
+    ));
+    let length = suboption_field(option, "dhcpv6.option.length").unwrap_or_else(|| unreachable!());
+    assert!(matches!(length.value, Value::Uint16(4)));
+    assert_eq!(
+        length.expert_field.map(|def| def.abbrev),
+        Some("dhcpv6.bogus_length")
+    );
+    assert!(
+        length
+            .experts
+            .iter()
+            .any(|expert| expert.message == "Bogus length")
+    );
+}
+
+#[test]
+fn dhcpv6_duid_llt_time_counts_from_2000_past_2106() {
+    // RFC 8415 section 11.2 counts seconds since 2000-01-01 UTC, modulo
+    // 2^32: 0xe9000000 is 2123-11-16 02:42:08 UTC, which a 32-bit sum with
+    // the 1970 offset would wrap to 1987.
+    let duid = [
+        0x00, 0x01, 0x00, 0x01, 0xe9, 0x00, 0x00, 0x00, 2, 0, 0, 0, 0, 1,
+    ];
+    let mut message = vec![1, 0x12, 0x34, 0x56];
+    message.extend_from_slice(&dhcpv6_option(1, &duid));
+    let packet = decode_frame(&captured_frame(1, services_udp_frame(546, 547, &message)));
+    let dhcpv6 = child_node(&packet.tree.frame, "dhcpv6").unwrap_or_else(|| unreachable!());
+    let option = dhcpv6
+        .fields
+        .iter()
+        .find(|field| field.def.abbrev == "dhcpv6.option")
+        .unwrap_or_else(|| unreachable!());
+    let time = suboption_field(option, "dhcpv6.duidllt.time").unwrap_or_else(|| unreachable!());
+    assert!(matches!(
+        &time.value,
+        Value::AbsoluteTime(timestamp) if timestamp.seconds == 4_855_776_128
+    ));
 }
 
 #[test]
@@ -2687,7 +2744,7 @@ fn dhcpv6_truncated_status_code_stays_malformed() {
     let option = dhcpv6
         .fields
         .iter()
-        .find(|field| field.def.abbrev == "dhcpv6.option.type_str")
+        .find(|field| field.def.abbrev == "dhcpv6.option")
         .unwrap_or_else(|| unreachable!());
     assert!(
         option

@@ -441,6 +441,7 @@ F	Hopcount	dhcpv6.hopcount	FT_UINT8	dhcpv6	BASE_DEC	0x0
 F	Transaction ID	dhcpv6.xid	FT_UINT24	dhcpv6	BASE_HEX	0x0	
 F	Link address	dhcpv6.linkaddr	FT_IPv6	dhcpv6		0x0	
 F	Peer address	dhcpv6.peeraddr	FT_IPv6	dhcpv6		0x0	
+F	Option	dhcpv6.option	FT_NONE	dhcpv6		0x0	
 F	Option	dhcpv6.option.type	FT_UINT16	dhcpv6	BASE_DEC	0x0	
 F	Length	dhcpv6.option.length	FT_UINT16	dhcpv6	BASE_DEC	0x0	
 F	Option	dhcpv6.option.type_str	FT_STRING	dhcpv6		0x0	
@@ -477,6 +478,7 @@ F	Preferred lifetime	dhcpv6.iaprefix.pref_lifetime	FT_UINT32	dhcpv6	BASE_DEC	0x0
 F	Valid lifetime	dhcpv6.iaprefix.valid_lifetime	FT_UINT32	dhcpv6	BASE_DEC	0x0	
 F	Prefix length	dhcpv6.iaprefix.pref_len	FT_UINT8	dhcpv6	BASE_DEC	0x0	
 F	Prefix address	dhcpv6.iaprefix.pref_addr	FT_IPv6	dhcpv6		0x0	
+F	Bogus length	dhcpv6.bogus_length	FT_NONE	dhcpv6		0x0	Expert_Item
 F	Malformed option	dhcpv6.malformed_option	FT_NONE	dhcpv6		0x0	Expert_Item
 F	Obsoleted option	dhcpv6.obsoleted_option	FT_NONE	dhcpv6		0x0	Expert_Item
 F	Flags	ntp.flags	FT_UINT8	ntp	BASE_HEX	0x0	Flags (Leap/Version/Mode)

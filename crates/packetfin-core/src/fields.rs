@@ -6427,6 +6427,18 @@ pub static DHCPV6_PEERADDR: FieldDef = FieldDef {
     generated: false,
 };
 
+/// `dhcpv6.option`: one option, holding its type, length and contents.
+pub static DHCPV6_OPTION: FieldDef = FieldDef {
+    abbrev: "dhcpv6.option",
+    name: "Option",
+    field_type: FieldType::None,
+    parent: "dhcpv6",
+    display: Display::None,
+    bitmask: None,
+    blurb: "",
+    generated: false,
+};
+
 /// `dhcpv6.option.type`.
 pub static DHCPV6_OPTION_TYPE: FieldDef = FieldDef {
     abbrev: "dhcpv6.option.type",
@@ -6871,6 +6883,18 @@ pub static DHCPV6_OBSOLETED_OPTION: FieldDef = FieldDef {
     generated: false,
 };
 
+/// `dhcpv6.bogus_length`: an option length that runs past the message.
+pub static DHCPV6_BOGUS_LENGTH: FieldDef = FieldDef {
+    abbrev: "dhcpv6.bogus_length",
+    name: "Bogus length",
+    field_type: FieldType::None,
+    parent: "dhcpv6",
+    display: Display::None,
+    bitmask: None,
+    blurb: "Expert_Item",
+    generated: false,
+};
+
 /// `dhcpv6.malformed_option`.
 pub static DHCPV6_MALFORMED_OPTION: FieldDef = FieldDef {
     abbrev: "dhcpv6.malformed_option",
@@ -6889,6 +6913,7 @@ static DHCPV6_FIELDS: &[&FieldDef] = &[
     &DHCPV6_XID,
     &DHCPV6_LINKADDR,
     &DHCPV6_PEERADDR,
+    &DHCPV6_OPTION,
     &DHCPV6_OPTION_TYPE,
     &DHCPV6_OPTION_LENGTH,
     &DHCPV6_OPTION_TYPE_STR,
@@ -6925,6 +6950,7 @@ static DHCPV6_FIELDS: &[&FieldDef] = &[
     &DHCPV6_IAPREFIX_VALID_LIFETIME,
     &DHCPV6_IAPREFIX_PREF_LEN,
     &DHCPV6_IAPREFIX_PREF_ADDR,
+    &DHCPV6_BOGUS_LENGTH,
     &DHCPV6_MALFORMED_OPTION,
     &DHCPV6_OBSOLETED_OPTION,
 ];

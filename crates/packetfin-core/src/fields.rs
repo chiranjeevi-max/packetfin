@@ -24175,6 +24175,10 @@ pub fn true_false_name(abbrev: &str) -> Option<(&'static str, &'static str)> {
         "ospf.v2.options.mc" | "ospf.v2.options.e" => ("Capable", "Not capable"),
         "ospf.v3.as.external.flags.e" => ("Type 2", "Type 1"),
         "ospf.v3.as.external.flags.f" => ("Present", "Absent"),
+        "cflow.tcpflags.urg" | "cflow.tcpflags.ack" | "cflow.tcpflags.psh"
+        | "cflow.tcpflags.rst" | "cflow.tcpflags.syn" | "cflow.tcpflags.fin" => {
+            ("Used", "Not used")
+        }
         "stp.flags.tcack"
         | "stp.flags.agreement"
         | "stp.flags.forwarding"

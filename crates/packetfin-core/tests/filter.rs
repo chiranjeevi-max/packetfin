@@ -1402,7 +1402,10 @@ fn byte_slice_truthiness_is_presence_not_nonzero() {
 
 #[test]
 fn extension_headers_and_snap_llc_report_header_lengths() {
+    // Header lengths stop at the last captured byte; this frame holds them
+    // all.
     let mut frame = node("frame");
+    frame.range.length = 128;
     let mut ipv6 = node("ipv6");
     let mut hopopts = node("ipv6.hopopts");
     add(&mut hopopts, "ipv6.hopopts.len", Value::Uint8(0));
@@ -1455,6 +1458,7 @@ fn extension_headers_and_snap_llc_report_header_lengths() {
     }
 
     let mut frame = node("frame");
+    frame.range.length = 64;
     let mut llc = node("llc");
     add(&mut llc, "llc.dsap", Value::Uint8(0x42));
     add(&mut llc, "llc.ssap", Value::Uint8(0x42));
@@ -1462,6 +1466,20 @@ fn extension_headers_and_snap_llc_report_header_lengths() {
     frame.add_child(llc);
     let tree = Tree::new(frame);
     assert!(matches("len(llc) == 3", &tree));
+}
+
+#[test]
+fn a_truncated_header_is_only_as_long_as_the_captured_bytes() {
+    // A 19-byte frame tail cannot hold the 20-byte IPv4 header it declares.
+    let mut frame = node("frame");
+    frame.range.length = 33;
+    let mut ip = node("ip");
+    ip.range = Range::new(14, 19);
+    add(&mut ip, "ip.hdr_len", Value::Uint8(20));
+    frame.add_child(ip);
+    let tree = Tree::new(frame);
+    assert!(matches("len(ip) == 19", &tree));
+    assert!(!matches("len(ip) == 20", &tree));
 }
 
 #[test]

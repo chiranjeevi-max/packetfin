@@ -4964,6 +4964,21 @@ const FRAGMENT_TRANSPORTS_CASE_SPECS: &[CaseSpec] = &[
     },
 ];
 
+/// The HTTP request spans both segments, so its protocol extent is the
+/// whole reassembled request, not the fragmented datagram.
+const FRAGMENT_HTTP_SEGMENT_CASE_SPECS: &[CaseSpec] = &[
+    CaseSpec {
+        id: "pdml-http",
+        suite: Suite::PdmlLines(&["http"]),
+        args: &["-n", "-T", "pdml", "-r", "{fixture}"],
+    },
+    CaseSpec {
+        id: "ek-x-extents",
+        suite: Suite::EkExtents(&[("http_raw", 81)]),
+        args: &["-n", "-x", "-T", "ek", "-Y", "http", "-r", "{fixture}"],
+    },
+];
+
 const FRAGMENT_TUNNEL_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "summary",
@@ -11815,6 +11830,12 @@ static FIXTURES: &[Fixture] = &[
         extension: "pcap",
         builder: build_fragment_transports,
         case_specs: &[FRAGMENT_TRANSPORTS_CASE_SPECS],
+    },
+    Fixture {
+        name: "fragment-http-segment",
+        extension: "pcap",
+        builder: build_fragment_http_segment,
+        case_specs: &[FRAGMENT_HTTP_SEGMENT_CASE_SPECS],
     },
     Fixture {
         name: "fragment-tunnel",
@@ -20300,6 +20321,46 @@ fn build_fragment_transports() -> Result<Vec<u8>, String> {
         ethernet_frame(
             0x0800,
             &ipv4_fragment(0x7102, 10, false, fragment_tail(&dns)?, None)?,
+        ),
+    ];
+    link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
+}
+
+/// An HTTP request in two TCP segments, the second sent as two IPv4
+/// fragments (RFC 791 section 3.2): the reassembled request (RFC 9293
+/// section 3.10) is longer than the datagram that completes it.
+fn build_fragment_http_segment() -> Result<Vec<u8>, String> {
+    let head: &[u8] = b"GET /fragmented HTTP/1.1\r\nHost: example.com\r\nUser-Agent: fixture\r\n";
+    let tail: &[u8] = b"Accept: */*\r\n\r\n";
+    let segment = |sequence: u32, payload: &[u8]| {
+        tcp_segment(
+            4,
+            &SOURCE_ADDRESS,
+            &DESTINATION_ADDRESS,
+            TcpFields {
+                source_port: 40000,
+                destination_port: 80,
+                sequence,
+                acknowledgement: 1,
+                flags: 0x18,
+                payload,
+                ..Default::default()
+            },
+        )
+    };
+    let head_length =
+        u32::try_from(head.len()).map_err(|_| "request head does not fit".to_string())?;
+    let second = segment(1_u32.saturating_add(head_length), tail);
+    let frames = vec![
+        ethernet_frame(0x0800, &ipv4_transport(6, &segment(1, head), None)?),
+        // The first fragment carries 24 octets, three 8-octet units.
+        ethernet_frame(
+            0x0800,
+            &ipv4_fragment_protocol(6, 0x7201, 0, true, fragment_slice(&second, 0, 24)?, None)?,
+        ),
+        ethernet_frame(
+            0x0800,
+            &ipv4_fragment_protocol(6, 0x7201, 3, false, fragment_from(&second, 24)?, None)?,
         ),
     ];
     link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
@@ -38329,6 +38390,13 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
         id: "psml-two-pass",
         suite: Suite::Psml,
         args: &["-n", "-2", "-T", "psml", "-r", "{fixture}"],
+    },
+    // Records reassembled from several segments are longer than the frame
+    // that completes them; each `tls` protocol spans its whole record.
+    CaseSpec {
+        id: "pdml-tls-records",
+        suite: Suite::PdmlLines(&["tls"]),
+        args: &["-n", "-T", "pdml", "-r", "{fixture}"],
     },
 ];
 

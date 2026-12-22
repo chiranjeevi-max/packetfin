@@ -604,7 +604,7 @@ impl<'a> PdmlWriter<'a> {
         let _ = writeln!(
             self.text,
             "<proto name=\"{key}\" showname=\"{header}\" size=\"{}\" pos=\"{}\">",
-            protocol_size(node),
+            protocol_size(node, frame, sources),
             node.range.offset
         );
         let flag = self.flag(state, key);
@@ -688,7 +688,9 @@ impl<'a> PdmlWriter<'a> {
                     "Stream index: 0",
                     false,
                     0,
-                    node.range.offset.saturating_add(protocol_size(node)),
+                    node.range
+                        .offset
+                        .saturating_add(protocol_size(node, frame, sources)),
                     "0",
                     None,
                     None,
@@ -1978,9 +1980,17 @@ impl<'a> PdmlWriter<'a> {
     }
 }
 
-/// The `size` for a protocol: its own header or message, not the
-/// remaining capture bytes Packetfin's tree nodes span.
-fn protocol_size(node: &Node) -> usize {
+/// The PDML size of a protocol: its header extent for the link, network
+/// and transport layers, ending at the last captured byte, so a truncated
+/// header reports only the bytes present.
+fn protocol_size(node: &Node, frame: &Frame, sources: &[Bytes]) -> usize {
+    let range_source_len = crate::raw::source_len(&frame.captured, sources, node.range.source);
+    declared_size(node).min(node.captured_from_offset(range_source_len))
+}
+
+/// The size a protocol's own header or message declares, not the remaining
+/// capture bytes Packetfin's tree nodes span.
+fn declared_size(node: &Node) -> usize {
     match node.protocol.filter_name {
         "eth" => 14,
         "llc" => {
@@ -2020,7 +2030,7 @@ fn protocol_size(node: &Node) -> usize {
                 .children
                 .iter()
                 .filter(|child| detail::is_extension(child.protocol.filter_name))
-                .map(protocol_size)
+                .map(declared_size)
                 .sum();
             40 + extensions
         }

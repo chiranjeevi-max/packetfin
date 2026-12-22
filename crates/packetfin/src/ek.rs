@@ -1140,10 +1140,7 @@ fn quote_sibling(child: &Node, scope: Scope) -> bool {
 }
 
 fn protocol_extent(node: &Node, scope: Scope, captured_len: usize) -> usize {
-    let captured_len = node
-        .source
-        .as_ref()
-        .map_or(captured_len, |source| source.len());
+    let captured_len = node.data_len(captured_len);
     let start = node.range.offset;
     let mut end = if detail::is_extension(node.protocol.filter_name) {
         extension_extent(node, scope, captured_len)
@@ -1160,10 +1157,7 @@ fn protocol_extent(node: &Node, scope: Scope, captured_len: usize) -> usize {
 }
 
 fn nested_extent(node: &Node, scope: Scope, captured_len: usize) -> usize {
-    let captured_len = node
-        .source
-        .as_ref()
-        .map_or(captured_len, |source| source.len());
+    let captured_len = node.data_len(captured_len);
     if detail::is_extension(node.protocol.filter_name) {
         extension_extent(node, scope, captured_len)
     } else {
@@ -1175,10 +1169,7 @@ fn nested_extent(node: &Node, scope: Scope, captured_len: usize) -> usize {
 }
 
 fn extension_extent(node: &Node, scope: Scope, captured_len: usize) -> usize {
-    let captured_len = node
-        .source
-        .as_ref()
-        .map_or(captured_len, |source| source.len());
+    let captured_len = node.data_len(captured_len);
     let start = node.range.offset;
     let mut end = json::fields_end(node);
     if let Some(declared) = json::extension_declared_length(node) {

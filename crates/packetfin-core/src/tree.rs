@@ -1273,6 +1273,31 @@ impl Node {
         }
     }
 
+    /// The length of the data this node's ranges index, given the length
+    /// of the buffer its range names as `range_source_len`.
+    ///
+    /// A nonzero range source names a reassembled PDU or decrypted
+    /// plaintext, and the ranges index it even when the segment that
+    /// completed it was itself an IP reassembly. A source-zero range
+    /// indexes the IP reassembly buffer the node was decoded from, or else
+    /// the frame.
+    pub fn data_len(&self, range_source_len: usize) -> usize {
+        match &self.source {
+            Some(source) if self.range.source == 0 => source.len(),
+            _ => range_source_len,
+        }
+    }
+
+    /// The bytes captured from this node's offset to the end of its data,
+    /// with `range_source_len` as for [`Node::data_len`].
+    ///
+    /// A protocol extent derived from a header's length fields stops here,
+    /// so a truncated header covers only the bytes present.
+    pub fn captured_from_offset(&self, range_source_len: usize) -> usize {
+        self.data_len(range_source_len)
+            .saturating_sub(self.range.offset)
+    }
+
     /// Mark this node and its descendants as a quoted datagram.
     pub fn mark_quoted(&mut self) {
         self.quoted = true;

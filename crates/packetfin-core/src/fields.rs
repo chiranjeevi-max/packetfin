@@ -15,7 +15,7 @@ use crate::tree::Node;
 mod bits;
 
 pub use bits::bit_pattern;
-pub(crate) use bits::{add_flag_bit, add_flag_bit_at};
+pub(crate) use bits::{add_flag_bit, add_flag_bit_at, add_masked_hex};
 
 /// The type of a field's value.
 ///
@@ -24116,6 +24116,7 @@ pub fn true_false_name(abbrev: &str) -> Option<(&'static str, &'static str)> {
             ("Yes", "No")
         }
         "lacp.actor.state.activity" | "lacp.partner.state.activity" => ("Active", "Passive"),
+        "dhcp.flags.bc" => ("Broadcast", "Unicast"),
         "lacp.actor.state.timeout" | "lacp.partner.state.timeout" => {
             ("Short Timeout", "Long Timeout")
         }

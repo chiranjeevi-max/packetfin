@@ -2311,6 +2311,35 @@ fn suboption_field<'a>(suboption: &'a Field, abbrev: &str) -> Option<&'a Field> 
 }
 
 #[test]
+fn dhcp_flag_patterns_show_the_bits_on_the_wire() {
+    // RFC 2131 section 2: the high bit of the flags field is BROADCAST and
+    // the rest must be zero; the patterns show the bits as sent.
+    let mut payload = bootp_test_payload(&[], &[], &[255]);
+    if let Some(flags) = payload.get_mut(10..12) {
+        flags.copy_from_slice(&0x0005_u16.to_be_bytes());
+    }
+    let packet = decode_frame(&captured_frame(1, services_udp_frame(68, 67, &payload)));
+    let dhcp = child_node(&packet.tree.frame, "dhcp").unwrap_or_else(|| unreachable!());
+    let flags = dhcp
+        .fields
+        .iter()
+        .find(|field| field.def.abbrev == "dhcp.flags")
+        .unwrap_or_else(|| unreachable!());
+    let shown: Vec<_> = flags
+        .children
+        .iter()
+        .filter_map(|field| field.showname.as_deref())
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "0... .... .... .... = Broadcast flag: Unicast",
+            ".000 0000 0000 0101 = Reserved flags: 0x0005"
+        ]
+    );
+}
+
+#[test]
 fn dhcp_agent_typed_suboptions_match_the_registry_layout() {
     let mut agent = Vec::new();
     agent.extend_from_slice(&[3, 2, 0x01, 0x02]);

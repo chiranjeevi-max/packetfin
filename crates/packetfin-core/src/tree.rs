@@ -253,6 +253,22 @@ pub struct FormattedValue<'a> {
 }
 
 impl Value {
+    /// An unsigned integer of `field_type`, or `None` when the type is not
+    /// an unsigned integer or `value` does not fit it.
+    pub fn unsigned(field_type: FieldType, value: u64) -> Option<Self> {
+        match field_type {
+            FieldType::Uint8 => u8::try_from(value).ok().map(Self::Uint8),
+            FieldType::Uint16 => u16::try_from(value).ok().map(Self::Uint16),
+            FieldType::Uint24 => u32::try_from(value)
+                .ok()
+                .filter(|value| *value <= 0x00ff_ffff)
+                .map(Self::Uint24),
+            FieldType::Uint32 => u32::try_from(value).ok().map(Self::Uint32),
+            FieldType::Uint64 => Some(Self::Uint64(value)),
+            _ => None,
+        }
+    }
+
     /// Build a bytes value from any byte storage, sharing without a copy
     /// when the caller already owns a [`Bytes`].
     pub fn bytes(data: impl Into<Bytes>) -> Self {

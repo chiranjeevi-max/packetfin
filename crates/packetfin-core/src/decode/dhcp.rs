@@ -19,7 +19,7 @@ use crate::decode::bytes::{
     ascii_lossy, hex_lower, is_ethernet_link_layer, link_layer_mac, link_layer_text, read_u16_be,
     read_u32_be,
 };
-use crate::fields;
+use crate::fields::{self, FieldDef, add_flag_bit, add_masked_hex};
 use crate::tree::{
     Bytes, ExpertInfo, Field, FieldParent, Group, Node, Range, RawField, RawSource, Severity, Value,
 };
@@ -473,20 +473,29 @@ fn add_flags(node: &mut Node, base: usize, flags: u16) {
     };
     let container = node.add_container(&fields::DHCP_FLAGS, range, Some(showname));
     container.value = Value::Uint16(flags);
-    let bc = container.add_field(&fields::DHCP_FLAGS_BC, range, Value::Boolean(broadcast));
-    bc.showname = Some(format!(
-        "1... .... .... .... = Broadcast flag: {}",
-        if broadcast { "Broadcast" } else { "Unicast" }
-    ));
-    let reserved = container.add_field(
+    add_flag_word(
+        container,
+        &fields::DHCP_FLAGS_BC,
         &fields::DHCP_FLAGS_RESERVED,
         range,
-        Value::Uint16(flags & 0x7fff),
+        u64::from(flags),
     );
-    reserved.showname = Some(format!(
-        ".000 0000 0000 0000 = Reserved flags: 0x{:04x}",
-        flags & 0x7fff
-    ));
+}
+
+/// Add the children of a flags word whose high bit is a flag and whose
+/// other bits are reserved: the BOOTP flags ([RFC 2131 section
+/// 2](https://www.rfc-editor.org/rfc/rfc2131#section-2)) and the relay agent
+/// Flags suboption ([RFC 5010 section
+/// 3](https://www.rfc-editor.org/rfc/rfc5010#section-3)).
+fn add_flag_word(
+    container: &mut Field,
+    flag: &'static FieldDef,
+    reserved: &'static FieldDef,
+    range: Range,
+    word: u64,
+) {
+    add_flag_bit(container, flag, range, word);
+    add_masked_hex(container, reserved, range, word);
 }
 
 fn add_hardware_address(node: &mut Node, data: &[u8], base: usize, hardware_length: usize) {

@@ -77,6 +77,39 @@ pub(crate) fn add_flag_bit<'a>(
     )
 }
 
+/// Add the unsigned field `definition` reads from `word` under its
+/// registered mask: the masked bits shifted down to bit zero, shown as its
+/// bit pattern, name and hex value with one digit for each four bits the
+/// mask spans, so a two-bit field reads `11.. .... = Reserved: 0x3`.
+///
+/// Adds nothing when `definition` is not an unsigned integer field.
+pub(crate) fn add_masked_hex<'a>(
+    parent: &'a mut impl FieldParent,
+    definition: &'static FieldDef,
+    range: Range,
+    word: u64,
+) -> Option<&'a mut Field> {
+    let mask = definition.bitmask.unwrap_or(0);
+    let shift = mask.trailing_zeros();
+    let value = (word & mask).checked_shr(shift).unwrap_or(0);
+    let spanned = mask.checked_shr(shift).unwrap_or(0);
+    let digits = usize::try_from(u64::BITS - spanned.leading_zeros())
+        .unwrap_or(0)
+        .div_ceil(4)
+        .max(1);
+    let field = parent.add_field(
+        definition,
+        range,
+        Value::unsigned(definition.field_type, value)?,
+    );
+    field.showname = Some(format!(
+        "{} = {}: 0x{value:0digits$x}",
+        definition.bit_pattern(word),
+        definition.name
+    ));
+    Some(field)
+}
+
 /// [`add_flag_bit`] for a flag at `mask` in a `width`-bit word, where a
 /// layout puts it somewhere other than its registered position. A mask that
 /// differs from the registered one is recorded on the field, so the

@@ -1462,6 +1462,10 @@ fn decode_agent_information(
                     Value::String(c_string(value)),
                 );
             }
+            // RFC 4014 section 3: the suboption holds a list of RADIUS
+            // attributes, so an empty one lists none rather than missing a
+            // value.
+            7 if value.is_empty() => {}
             7 => add_suboption_bytes(
                 field,
                 &fields::DHCP_OPTION_AGENT_INFORMATION_OPTION_RADIUS_ATTRIBUTES,
@@ -1480,13 +1484,30 @@ fn decode_agent_information(
                 }
             }
             10 => {
-                if value.len() == 1 {
-                    field.add_field(
+                // RFC 5010 section 3: one Flags octet whose high bit is the
+                // Unicast flag. Any other length is reported; the first
+                // octet is still shown when there is one.
+                if let Some(&flags) = value.first() {
+                    let range = Range::new(value_range.offset, 1);
+                    let unicast = flags & 0x80 != 0;
+                    let container = field.add_container(
                         &fields::DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS,
-                        value_range,
-                        Value::Uint8(value.first().copied().unwrap_or(0)),
+                        range,
+                        Some(format!(
+                            "Flags: 0x{flags:02x}, Unicast flag: {}",
+                            if unicast { "Unicast" } else { "Broadcast" }
+                        )),
                     );
-                } else {
+                    container.value = Value::Uint8(flags);
+                    add_flag_word(
+                        container,
+                        &fields::DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS_UNICAST,
+                        &fields::DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS_RESERVED,
+                        range,
+                        u64::from(flags),
+                    );
+                }
+                if value.len() != 1 {
                     bad_length(field, suboption_offset, "length isn't 1");
                 }
             }

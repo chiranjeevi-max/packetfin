@@ -6046,6 +6046,30 @@ pub static DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS: FieldDef = FieldDef {
     generated: false,
 };
 
+/// `dhcp.option.agent_information_option.flags.unicast`: RFC 5010 section 3.
+pub static DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS_UNICAST: FieldDef = FieldDef {
+    abbrev: "dhcp.option.agent_information_option.flags.unicast",
+    name: "Unicast flag",
+    field_type: FieldType::Boolean,
+    parent: "dhcp",
+    display: Display::Boolean8,
+    bitmask: Some(0x80),
+    blurb: "Option 82:10 Unicast flag",
+    generated: false,
+};
+
+/// `dhcp.option.agent_information_option.flags.reserved`: RFC 5010 section 3.
+pub static DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS_RESERVED: FieldDef = FieldDef {
+    abbrev: "dhcp.option.agent_information_option.flags.reserved",
+    name: "Reserved flags",
+    field_type: FieldType::Uint8,
+    parent: "dhcp",
+    display: Display::Hex,
+    bitmask: Some(0x7f),
+    blurb: "Option 82:10 Reserved flags",
+    generated: false,
+};
+
 /// `dhcp.option.agent_information_option.server_id_override`.
 pub static DHCP_OPTION_AGENT_INFORMATION_OPTION_SERVER_ID_OVERRIDE: FieldDef = FieldDef {
     abbrev: "dhcp.option.agent_information_option.server_id_override",
@@ -6314,6 +6338,8 @@ static DHCP_FIELDS: &[&FieldDef] = &[
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_VI_ENTERPRISE,
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_VI_DATA_LENGTH,
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS,
+    &DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS_UNICAST,
+    &DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS_RESERVED,
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_SERVER_ID_OVERRIDE,
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_RELAY_AGENT_ID,
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_ANI_ATT,
@@ -24117,6 +24143,7 @@ pub fn true_false_name(abbrev: &str) -> Option<(&'static str, &'static str)> {
         }
         "lacp.actor.state.activity" | "lacp.partner.state.activity" => ("Active", "Passive"),
         "dhcp.flags.bc" => ("Broadcast", "Unicast"),
+        "dhcp.option.agent_information_option.flags.unicast" => ("Unicast", "Broadcast"),
         "lacp.actor.state.timeout" | "lacp.partner.state.timeout" => {
             ("Short Timeout", "Long Timeout")
         }

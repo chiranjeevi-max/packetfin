@@ -62,3 +62,17 @@ its Info is the type alone. A `[Malformed Packet]` marker still follows.
 | --- | --- |
 | `icmpv6-error/summary` | Frame 1 is type 1 code 3, `Destination Unreachable (Address unreachable)`; frame 3 type 3 code 0, `Time Exceeded (Hop limit exceeded in transit)`; frame 4 type 4 code 0, `Parameter Problem (Erroneous header field encountered)`; frame 5 type 1 code 0, `Destination Unreachable (No route to destination)`. Frame 2, Packet Too Big, is unchanged. |
 | `icmpv6-truncated/summary` | Frames 24 to 28 are type 1 code 3 and read `Destination Unreachable (Address unreachable)`, the first three followed by the malformed marker; frame 30 is type 4 code 0, `Parameter Problem (Erroneous header field encountered)[Malformed Packet]`. |
+
+## Relay agent Flags suboption
+
+The Flags suboption of the relay agent information option is one octet
+([RFC 5010 section 3](https://www.rfc-editor.org/rfc/rfc5010#section-3)):
+its high bit is the Unicast flag and the other seven are reserved. A
+suboption of another length is reported with `length isn't 1`, and its first
+octet is still decoded as the Flags octet, since that is the octet the
+sender meant as flags.
+
+| Case | Expected result |
+| --- | --- |
+| `dhcp-option-82/detail-tree`, `json-tree`, `pdml-tree`, `ek-tree` | Frame 5's suboption 10 has length 2 and value `05 06`. Its Flags show `0... .... = Unicast flag: Broadcast` and `.000 0101 = Reserved flags: 0x05`, followed by the error `length isn't 1`, between the `length isn't 4` errors of suboptions 5 and 11. The EK entry is the golden with that one expert added. |
+| `dhcp-option-82/dhcp-fields` | Frame 5's `dhcp.bad_length` column has four occurrences, one for each of suboptions 4, 5, 10 and 11. |

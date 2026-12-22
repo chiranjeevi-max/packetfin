@@ -142,7 +142,7 @@ fn ospf_ipv6_frame(packet: &[u8]) -> Vec<u8> {
 #[test]
 fn registry_indexes_frame_and_ethernet_fields() {
     let registry = fields::registry();
-    assert_eq!(registry.fields().len(), 1690);
+    assert_eq!(registry.fields().len(), 1692);
     assert_eq!(fields::protocols().len(), 46);
     assert_eq!(
         fields::protocols()
@@ -2337,6 +2337,49 @@ fn dhcp_flag_patterns_show_the_bits_on_the_wire() {
             ".000 0000 0000 0101 = Reserved flags: 0x0005"
         ]
     );
+
+    // RFC 5010 section 3: one Flags octet, its high bit the Unicast flag.
+    let suboptions = agent_suboptions(&[10, 1, 0x85]);
+    let agent_flags = suboption_field(
+        suboptions.first().unwrap_or_else(|| unreachable!()),
+        "dhcp.option.agent_information_option.flags",
+    )
+    .unwrap_or_else(|| unreachable!());
+    let shown: Vec<_> = agent_flags
+        .children
+        .iter()
+        .filter_map(|field| field.showname.as_deref())
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "1... .... = Unicast flag: Unicast",
+            ".000 0101 = Reserved flags: 0x05"
+        ]
+    );
+}
+
+#[test]
+fn dhcp_agent_empty_radius_suboption_lists_no_attributes() {
+    // RFC 4014 section 3: suboption 7 carries a list of RADIUS attributes,
+    // so a zero length is an empty list, not a missing value. Fixed-content
+    // suboptions such as 8 still report the missing value.
+    let suboptions = agent_suboptions(&[7, 0, 8, 0]);
+    assert_eq!(suboptions.len(), 2);
+    let radius = suboptions.first().unwrap_or_else(|| unreachable!());
+    assert!(
+        suboption_field(
+            radius,
+            "dhcp.option.agent_information_option.radius_attributes"
+        )
+        .is_none()
+    );
+    let authentication = suboption_field(
+        suboptions.get(1).unwrap_or_else(|| unreachable!()),
+        "dhcp.option.agent_information_option.authentication",
+    )
+    .unwrap_or_else(|| unreachable!());
+    assert!(matches!(authentication.value, Value::Missing));
 }
 
 #[test]

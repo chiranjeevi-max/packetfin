@@ -418,6 +418,8 @@ F	Vendor-Specific Information	dhcp.option.agent_information_option.vi	FT_BYTES	d
 F	Enterprise	dhcp.option.agent_information_option.vi.enterprise	FT_UINT32	dhcp	BASE_CUSTOM	0x0	Option 82:9 VI Enterprise
 F	Data Length	dhcp.option.agent_information_option.vi.data_length	FT_UINT8	dhcp	BASE_DEC	0x0	Option 82:9 VI Data Length
 F	Flags	dhcp.option.agent_information_option.flags	FT_UINT8	dhcp	BASE_HEX	0x0	Option 82:10 Flags
+F	Unicast flag	dhcp.option.agent_information_option.flags.unicast	FT_BOOLEAN	dhcp	8	0x80	Option 82:10 Unicast flag
+F	Reserved flags	dhcp.option.agent_information_option.flags.reserved	FT_UINT8	dhcp	BASE_HEX	0x7f	Option 82:10 Reserved flags
 F	Server ID Override	dhcp.option.agent_information_option.server_id_override	FT_IPv4	dhcp		0x0	Option 82:11 Server ID Override
 F	Relay Agent Identifier	dhcp.option.agent_information_option.relay_agent_id	FT_BYTES	dhcp		0x0	Option 82:12 Relay Agent Identifier
 F	Access Technology Type	dhcp.option.agent_information_option.ani_att	FT_UINT8	dhcp	BASE_DEC	0x0	Option 82:13 Access Technology Type

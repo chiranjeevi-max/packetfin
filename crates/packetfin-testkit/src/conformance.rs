@@ -38,6 +38,13 @@ const CASES: &[Expectation] = expectations! {
         "icmpv6-error/summary.stdout",
         "icmpv6-truncated/summary.stdout",
     ],
+    "RFC 5010 section 3 one-octet Flags suboption" => [
+        "dhcp-option-82/detail-tree.stdout",
+        "dhcp-option-82/dhcp-fields.stdout",
+        "dhcp-option-82/ek-tree.stdout",
+        "dhcp-option-82/json-tree.stdout",
+        "dhcp-option-82/pdml-tree.stdout",
+    ],
 };
 
 /// The reviewed expectation for one case's stdout, by `fixture/case.stdout`.

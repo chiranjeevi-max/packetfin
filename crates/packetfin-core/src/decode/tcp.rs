@@ -1626,18 +1626,13 @@ fn decode_stream_pdus(
                 ..
             }) => {
                 let saved_source = context.tls_record_source;
-                let record_source = if matches!(pdu.ulp, Ulp::Tls | Ulp::Http2) {
-                    // The PDU bytes are the reassembly buffer, not the frame
-                    // at offset zero; record fields must read this source.
-                    let source = context.reserve_reassembled_source();
-                    context.set_data_source(source, pdu.data.clone());
-                    if pdu.ulp == Ulp::Tls {
-                        context.tls_record_source = Some(source);
-                    }
-                    Some(source)
-                } else {
-                    None
-                };
+                // The PDU bytes are the reassembly buffer, not the frame at
+                // offset zero; every field decoded from them reads this source.
+                let source = context.reserve_reassembled_source();
+                context.set_data_source(source, pdu.data.clone());
+                if pdu.ulp == Ulp::Tls {
+                    context.tls_record_source = Some(source);
+                }
                 let framed = StreamPdu::reassembled(&pdu.data, *fin, *http_message);
                 let before = node.children.len();
                 run_decoder(
@@ -1649,9 +1644,7 @@ fn decode_stream_pdus(
                     |context, node| decode_ulp(context, node, pdu.ulp, framed, 0),
                 );
                 context.tls_record_source = saved_source;
-                if let Some(source) = record_source
-                    && let Some(children) = node.children.get_mut(before..)
-                {
+                if let Some(children) = node.children.get_mut(before..) {
                     // Ranges decoded from the reassembly buffer must read
                     // that buffer, not the frame at the same offset.
                     for child in children {

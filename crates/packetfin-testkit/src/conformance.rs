@@ -40,11 +40,13 @@ const CASES: &[Expectation] = expectations! {
     ],
     "RFC 1035 section 5.1 presentation of a label" => [
         "dns-label-text/dns-fields.stdout",
+        "dns-label-text/dns-tree.stdout",
         "dns-label-text/summary.stdout",
         "xml-escape/pdml-escape.stdout",
     ],
     "RFC 1035 section 4.1.4 name length of a decoded name only" => [
         "dns-malformed/dns-fields.stdout",
+        "dns-malformed/dns-tree.stdout",
     ],
     "RFC 5010 section 3 one-octet Flags suboption" => [
         "dhcp-option-82/detail-tree.stdout",

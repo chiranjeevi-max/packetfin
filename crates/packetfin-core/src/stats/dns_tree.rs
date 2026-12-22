@@ -188,10 +188,9 @@ impl State {
         );
         if !response && let Some(value) = facts.fact_fields(fact, "dns.qry.name.len").next() {
             // Qname Len counts the first question only: a message with
-            // two questions contributes one value, not two. A root-only name
-            // has a zero field and is stored as one, which keeps the malformed
-            // fixture's minimum at 1.
-            let length = value_u16(value).unwrap_or(0).max(1);
+            // two questions contributes one value, not two. The root name
+            // is zero octets long.
+            let length = value_u16(value).unwrap_or(0);
             self.tree.add_int(self.qname_len, i64::from(length), time);
         }
         if fact.node.protocol_exception
@@ -272,14 +271,17 @@ impl State {
             }
         } else {
             self.note_request(fact, facts, budget, notices);
-            let labels = field_u16(facts, fact, "dns.count.labels").unwrap_or(0);
-            let index = match labels {
-                1 => 0,
-                2 => 1,
-                3 => 2,
-                _ => 3,
+            // A name's level is its label count. The root name has no
+            // labels and a name that could not be read has no count, so
+            // neither has a level.
+            let level = match field_u16(facts, fact, "dns.count.labels") {
+                Some(1) => 0,
+                Some(2) => 1,
+                Some(3) => 2,
+                Some(4..) => 3,
+                Some(0) | None => return,
             };
-            if let Some(node) = self.levels.get(index).copied() {
+            if let Some(node) = self.levels.get(level).copied() {
                 self.tree.tick(node, time);
             }
         }

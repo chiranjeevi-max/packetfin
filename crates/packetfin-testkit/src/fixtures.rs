@@ -12069,13 +12069,17 @@ static FIXTURES: &[Fixture] = &[
         name: "dns-label-text",
         extension: "pcap",
         builder: build_dns_label_text,
-        case_specs: &[DNS_LABEL_TEXT_CASE_SPECS],
+        case_specs: &[DNS_LABEL_TEXT_CASE_SPECS, DNS_NAME_LEVEL_CASE_SPECS],
     },
     Fixture {
         name: "dns-malformed",
         extension: "pcap",
         builder: build_dns_malformed,
-        case_specs: &[DNS_CASE_SPECS, DNS_MALFORMED_MASK_CASE_SPECS],
+        case_specs: &[
+            DNS_CASE_SPECS,
+            DNS_MALFORMED_MASK_CASE_SPECS,
+            DNS_NAME_LEVEL_CASE_SPECS,
+        ],
     },
     Fixture {
         name: "dns-mdns-llmnr",
@@ -14310,6 +14314,14 @@ const DNS_QUERY_RESPONSE_MASK_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
         "dns.flags.rcode",
     ]),
     args: &["-n", "-T", "pdml", "-c", "1", "-r", "{fixture}"],
+}];
+
+/// The query name length and level statistics, which read a question's
+/// name length and label count.
+const DNS_NAME_LEVEL_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
+    id: "dns-tree",
+    suite: Suite::Stats,
+    args: &["-n", "-q", "-z", "dns,tree", "-r", "{fixture}"],
 }];
 
 /// Name text and name counts for labels that hold a dot or a backslash.

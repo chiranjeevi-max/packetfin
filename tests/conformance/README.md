@@ -86,6 +86,11 @@ name over the 255-octet limit of section 3.1), the name field shows a
 placeholder in angle brackets. The placeholder is not a name, so the name
 length and label count fields are absent.
 
+The `dns,tree` statistics count a query's name length under Qname Len and
+its label count as its level: one to three labels are the first to third
+level, more are the fourth. The root name is zero octets long and has no
+level; a placeholder has neither a length nor a level.
+
 In `-T fields` output each backslash is doubled again, so `a\.b` prints as
 `a\\.b`.
 
@@ -93,7 +98,9 @@ In `-T fields` output each backslash is doubled again, so `a\.b` prints as
 | --- | --- |
 | `dns-label-text/summary` | Frames 1 and 6 query the labels `a.b` and `c`: `a\.b.c`. Frame 2 queries the one label `a\.b` (four octets: `a`, backslash, dot, `b`): `a\\\.b`. Frame 6 is frame 1 with Ethernet padding. Frame 7, a root query, is unchanged. |
 | `dns-label-text/dns-fields` | Frame 1: `a\.b.c`, 5 octets, 2 labels. Frame 2: `a\\\.b`, 4 octets, 1 label. Frame 3 is an SOA answer whose RNAME labels are `john.doe`, `example` and `com`: RNAME `john\.doe.example.com`, mailbox `john.doe@example.com`. Frame 5's name is a label followed by a pointer to its own offset: the loop placeholder, with no length or label count. Frame 6 repeats frame 1. Frame 7, `<Root>` with 0 octets and 0 labels, is unchanged. |
+| `dns-label-text/dns-tree` | Queries in frames 1, 2, 5, 6 and 7. Qname Len holds 5, 4, 5 and 0 (frames 1, 2, 6, 7; frame 5 has no length): count 4, average 3.50, maximum 5. Frames 1 and 6 are second level, frame 2 first level; frames 5 and 7 have no level. |
 | `dns-malformed/dns-fields` | Frame 6's name is a pointer to its own offset, and frame 7's name is four 63-octet labels and the root, 257 octets. Both show their placeholder with no length or label count. |
+| `dns-malformed/dns-tree` | Twelve queries have a readable name, each one label long: Qname Len counts 12 values (average 2.33, maximum 5) and the first level 12. Frames 6 and 7 add neither. |
 | `xml-escape/pdml-escape` | The query name is one 9-octet label: `a`, backslash, `b`, 0x01, `c`, 0x1b, `d`, 0x7f, `e`. The backslash is quoted, giving `a\\b\001c\033d\177e` in the `dns.qry.name` and `dns.resp.name` lines the case compares. The stored output is the golden with only those two lines changed. |
 
 ## Relay agent Flags suboption

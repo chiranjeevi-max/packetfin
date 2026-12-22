@@ -60,7 +60,7 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
     );
     field.showname = Some(format!(
         "{} = VRRP protocol version: {version}",
-        vrrp_bit_pattern(8, 0xf0, u64::from(type_version))
+        fields::VRRP_VERSION.bit_pattern(u64::from(type_version))
     ));
     let field = typever.add_field(
         &fields::VRRP_TYPE,
@@ -69,7 +69,7 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
     );
     field.showname = Some(format!(
         "{} = VRRP packet type: {} ({message_type})",
-        vrrp_bit_pattern(8, 0x0f, u64::from(type_version)),
+        fields::VRRP_TYPE.bit_pattern(u64::from(type_version)),
         fields::value_name("vrrp.type", u64::from(message_type)).unwrap_or("Unknown")
     ));
     let Some(virtual_router_id) = data.get(1).copied() else {
@@ -123,7 +123,7 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
             );
             field.showname = Some(format!(
                 "{} = Reserved: {}",
-                vrrp_bit_pattern(8, 0xf0, u64::from(reserved)),
+                fields::VRRP_RESERVED_MBZ.bit_pattern(u64::from(reserved)),
                 reserved >> 4
             ));
             let field = node.add_field(
@@ -133,7 +133,7 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
             );
             field.showname = Some(format!(
                 "{} = Adver Int: {}",
-                vrrp_bit_pattern(16, 0x0fff, u64::from(interval)),
+                fields::VRRP_SHORT_ADVER_INT.bit_pattern(u64::from(interval)),
                 interval & 0x0fff
             ));
         }
@@ -284,22 +284,6 @@ fn calculated_checksum(context: &DecodeContext<'_>, data: &[u8], version: u8) ->
 }
 
 /// Version 2 authentication data: a simple password or raw bytes.
-fn vrrp_bit_pattern(width: usize, mask: u64, raw: u64) -> String {
-    let mut pattern = String::with_capacity(width + width / 4 + 2);
-    for bit in (0..width).rev() {
-        let bit_mask = 1_u64 << bit;
-        if mask & bit_mask == 0 {
-            pattern.push('.');
-        } else {
-            pattern.push(if raw & bit_mask != 0 { '1' } else { '0' });
-        }
-        if bit % 4 == 0 && bit != 0 {
-            pattern.push(' ');
-        }
-    }
-    pattern
-}
-
 fn decode_authentication(node: &mut Node, data: &[u8], offset: usize, base: usize, auth_type: u8) {
     let Some(authentication) = data.get(offset..offset.saturating_add(8)) else {
         return;

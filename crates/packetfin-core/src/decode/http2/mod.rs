@@ -20,6 +20,7 @@ mod links;
 pub(crate) use links::apply_replay_links;
 
 use crate::decode::DecodeContext;
+use crate::fields::add_flag_bit;
 use crate::fields::{self, FieldDef};
 use crate::state::{
     BlockFragment, BlockOrigin, BlockStart, BodyFailure, BodyFragmentView, DataOutcome, Http2Data,
@@ -714,65 +715,47 @@ fn add_flag_fields(stream: &mut Field, kind: u8, bits: u8, base: usize) {
         label.push_str(name);
     }
     flags.showname = Some(label);
-    let (unused, booleans): (&'static FieldDef, &[(&'static FieldDef, u8)]) = match kind {
+    let (unused, booleans): (&'static FieldDef, &[&'static FieldDef]) = match kind {
         DATA => (
             &fields::HTTP2_FLAGS_UNUSED_DATA,
-            &[
-                (&fields::HTTP2_FLAGS_PADDED, FLAG_PADDED),
-                (&fields::HTTP2_FLAGS_END_STREAM, FLAG_END_STREAM),
-            ],
+            &[&fields::HTTP2_FLAGS_PADDED, &fields::HTTP2_FLAGS_END_STREAM],
         ),
         HEADERS => (
             &fields::HTTP2_FLAGS_UNUSED_HEADERS,
             &[
-                (&fields::HTTP2_FLAGS_PRIORITY, FLAG_PRIORITY),
-                (&fields::HTTP2_FLAGS_PADDED, FLAG_PADDED),
-                (&fields::HTTP2_FLAGS_EH, FLAG_END_HEADERS),
-                (&fields::HTTP2_FLAGS_END_STREAM, FLAG_END_STREAM),
+                &fields::HTTP2_FLAGS_PRIORITY,
+                &fields::HTTP2_FLAGS_PADDED,
+                &fields::HTTP2_FLAGS_EH,
+                &fields::HTTP2_FLAGS_END_STREAM,
             ],
         ),
         SETTINGS => (
             &fields::HTTP2_FLAGS_UNUSED_SETTINGS,
-            &[(&fields::HTTP2_FLAGS_ACK_SETTINGS, FLAG_ACK)],
+            &[&fields::HTTP2_FLAGS_ACK_SETTINGS],
         ),
         PUSH_PROMISE => (
             &fields::HTTP2_FLAGS_UNUSED_PUSH_PROMISE,
-            &[
-                (&fields::HTTP2_FLAGS_PADDED, FLAG_PADDED),
-                (&fields::HTTP2_FLAGS_EH, FLAG_END_HEADERS),
-            ],
+            &[&fields::HTTP2_FLAGS_PADDED, &fields::HTTP2_FLAGS_EH],
         ),
         PING => (
             &fields::HTTP2_FLAGS_UNUSED_PING,
-            &[(&fields::HTTP2_FLAGS_ACK_PING, FLAG_ACK)],
+            &[&fields::HTTP2_FLAGS_ACK_PING],
         ),
         CONTINUATION => (
             &fields::HTTP2_FLAGS_UNUSED_CONTINUATION,
-            &[
-                (&fields::HTTP2_FLAGS_PADDED, FLAG_PADDED),
-                (&fields::HTTP2_FLAGS_EH, FLAG_END_HEADERS),
-            ],
+            &[&fields::HTTP2_FLAGS_PADDED, &fields::HTTP2_FLAGS_EH],
         ),
         _ => (&fields::HTTP2_FLAGS_UNUSED, &[]),
     };
-    let mask = unused.bitmask.unwrap_or(0xff);
-    let masked = u64::from(bits) & mask;
+    let masked = u64::from(bits) & unused.bitmask.unwrap_or(0);
     let unused_value = u8::try_from(masked).unwrap_or(0);
     let unused_field = flags.add_field(unused, flags_range, Value::Uint8(unused_value));
     unused_field.showname = Some(format!(
         "{} = Unused: 0x{unused_value:02x}",
-        bit_pattern(u64::from(bits), mask, 8)
+        unused.bit_pattern(u64::from(bits))
     ));
-    for (def, flag) in booleans {
-        let flag = *flag;
-        let set = bits & flag != 0;
-        let boolean = flags.add_field(def, flags_range, Value::Boolean(set));
-        boolean.showname = Some(format!(
-            "{} = {}: {}",
-            bit_pattern(u64::from(bits), u64::from(flag), 8),
-            def.name,
-            if set { "True" } else { "False" }
-        ));
+    for def in booleans {
+        add_flag_bit(flags, def, flags_range, u64::from(bits));
     }
 }
 
@@ -787,7 +770,7 @@ fn add_stream_identifier(stream: &mut Field, frame: &Frame<'_>, base: usize) {
     );
     reserved.showname = Some(format!(
         "{} = Reserved: 0x{}",
-        bit_pattern(u64::from(word), 0x8000_0000, 32),
+        fields::HTTP2_R.bit_pattern(u64::from(word)),
         u32::from(frame.reserved)
     ));
     let identifier = stream.add_field(
@@ -797,29 +780,9 @@ fn add_stream_identifier(stream: &mut Field, frame: &Frame<'_>, base: usize) {
     );
     identifier.showname = Some(format!(
         "{} = Stream Identifier: {}",
-        bit_pattern(u64::from(word), 0x7fff_ffff, 32),
+        fields::HTTP2_STREAMID.bit_pattern(u64::from(word)),
         frame.stream_id
     ));
-}
-
-/// Render the bit pattern a masked field's detail line starts with.
-///
-/// Bits outside the mask print as `.`, so a reserved bit and the stream
-/// identifier that share one 32-bit word each show their own positions.
-fn bit_pattern(value: u64, mask: u64, bits: usize) -> String {
-    let mut pattern = String::with_capacity(bits + bits / 4 + 1);
-    for bit in (0..bits).rev() {
-        let bit_mask = 1_u64 << bit;
-        if mask & bit_mask == 0 {
-            pattern.push('.');
-        } else {
-            pattern.push(if value & bit_mask != 0 { '1' } else { '0' });
-        }
-        if bit % 4 == 0 && bit != 0 {
-            pattern.push(' ');
-        }
-    }
-    pattern
 }
 
 /// The flag names a frame's summary lists, in bit order.
@@ -989,7 +952,7 @@ fn decode_push_promise(
         );
         reserved.showname = Some(format!(
             "{} = Reserved: 0x{}",
-            bit_pattern(u64::from(word), 0x8000_0000, 32),
+            fields::HTTP2_PUSH_PROMISE_R.bit_pattern(u64::from(word)),
             word >> 31
         ));
         let promised = stream.add_field(
@@ -999,7 +962,7 @@ fn decode_push_promise(
         );
         promised.showname = Some(format!(
             "{} = Promised-Stream-ID: {}",
-            bit_pattern(u64::from(word), 0x7fff_ffff, 32),
+            fields::HTTP2_PUSH_PROMISE_PROMISED_STREAM_ID.bit_pattern(u64::from(word)),
             word & 0x7fff_ffff
         ));
         offset = offset.saturating_add(4);
@@ -1414,7 +1377,7 @@ fn add_priority(stream: &mut Field, payload: Option<&[u8]>, base: usize) {
     );
     exclusive.showname = Some(format!(
         "{} = Exclusive: {}",
-        bit_pattern(u64::from(word), 0x8000_0000, 32),
+        fields::HTTP2_EXCLUSIVE.bit_pattern(u64::from(word)),
         if word & 0x8000_0000 != 0 {
             "True"
         } else {
@@ -1428,7 +1391,7 @@ fn add_priority(stream: &mut Field, payload: Option<&[u8]>, base: usize) {
     );
     dependency.showname = Some(format!(
         "{} = Stream Dependency: {}",
-        bit_pattern(u64::from(word), 0x7fff_ffff, 32),
+        fields::HTTP2_STREAM_DEPENDENCY.bit_pattern(u64::from(word)),
         word & 0x7fff_ffff
     ));
     if let Some(&weight) = payload.get(4) {
@@ -1646,7 +1609,7 @@ fn decode_goaway(stream: &mut Field, frame: &Frame<'_>, base: usize) {
         let reserved = stream.add_field(&fields::HTTP2_GOAWAY_R, range, Value::Uint32(word >> 31));
         reserved.showname = Some(format!(
             "{} = Reserved: 0x{}",
-            bit_pattern(u64::from(word), 0x8000_0000, 32),
+            fields::HTTP2_GOAWAY_R.bit_pattern(u64::from(word)),
             word >> 31
         ));
         let last = stream.add_field(
@@ -1656,7 +1619,7 @@ fn decode_goaway(stream: &mut Field, frame: &Frame<'_>, base: usize) {
         );
         last.showname = Some(format!(
             "{} = Last-Stream-ID: {}",
-            bit_pattern(u64::from(word), 0x7fff_ffff, 32),
+            fields::HTTP2_GOAWAY_LAST_STREAM_ID.bit_pattern(u64::from(word)),
             word & 0x7fff_ffff
         ));
     }
@@ -1720,7 +1683,7 @@ fn decode_window_update(
     );
     reserved.showname = Some(format!(
         "{} = Reserved: 0x{}",
-        bit_pattern(u64::from(word), 0x8000_0000, 32),
+        fields::HTTP2_WINDOW_UPDATE_R.bit_pattern(u64::from(word)),
         word >> 31
     ));
     let increment = word & 0x7fff_ffff;
@@ -1731,7 +1694,7 @@ fn decode_window_update(
     );
     increment_field.showname = Some(format!(
         "{} = Window Size Increment: {}",
-        bit_pattern(u64::from(word), 0x7fff_ffff, 32),
+        fields::HTTP2_WINDOW_UPDATE_WINDOW_SIZE_INCREMENT.bit_pattern(u64::from(word)),
         increment
     ));
     if increment == 0 && !context.quoted {

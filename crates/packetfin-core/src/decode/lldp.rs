@@ -16,6 +16,7 @@
 use crate::decode::DecodeContext;
 use crate::decode::bytes::{array, read_u16_be, read_u32_be};
 use crate::fields;
+use crate::fields::add_flag_bit;
 use crate::tree::{
     Bytes, ExpertInfo, Field, FieldParent, Group, Node, Range, RawField, RawSource, Severity, Value,
 };
@@ -46,173 +47,74 @@ const OUI_IEEE_802_3: u32 = 0x00_12_0f;
 const ADDRESS_IPV4: u8 = 1;
 const ADDRESS_IPV6: u8 = 2;
 
-const CAPABILITY_BITS: [(&fields::FieldDef, u16); 11] = [
-    (&fields::LLDP_TLV_SYSTEM_CAP_OTHER, 0x0001),
-    (&fields::LLDP_TLV_SYSTEM_CAP_REPEATER, 0x0002),
-    (&fields::LLDP_TLV_SYSTEM_CAP_BRIDGE, 0x0004),
-    (&fields::LLDP_TLV_SYSTEM_CAP_WLAN_ACCESS_PT, 0x0008),
-    (&fields::LLDP_TLV_SYSTEM_CAP_ROUTER, 0x0010),
-    (&fields::LLDP_TLV_SYSTEM_CAP_TELEPHONE, 0x0020),
-    (&fields::LLDP_TLV_SYSTEM_CAP_DOCSIS_CABLE_DEVICE, 0x0040),
-    (&fields::LLDP_TLV_SYSTEM_CAP_STATION_ONLY, 0x0080),
-    (&fields::LLDP_TLV_SYSTEM_CAP_CVLAN, 0x0100),
-    (&fields::LLDP_TLV_SYSTEM_CAP_SVLAN, 0x0200),
-    (&fields::LLDP_TLV_SYSTEM_CAP_TPMR, 0x0400),
+const CAPABILITY_BITS: [&fields::FieldDef; 11] = [
+    &fields::LLDP_TLV_SYSTEM_CAP_OTHER,
+    &fields::LLDP_TLV_SYSTEM_CAP_REPEATER,
+    &fields::LLDP_TLV_SYSTEM_CAP_BRIDGE,
+    &fields::LLDP_TLV_SYSTEM_CAP_WLAN_ACCESS_PT,
+    &fields::LLDP_TLV_SYSTEM_CAP_ROUTER,
+    &fields::LLDP_TLV_SYSTEM_CAP_TELEPHONE,
+    &fields::LLDP_TLV_SYSTEM_CAP_DOCSIS_CABLE_DEVICE,
+    &fields::LLDP_TLV_SYSTEM_CAP_STATION_ONLY,
+    &fields::LLDP_TLV_SYSTEM_CAP_CVLAN,
+    &fields::LLDP_TLV_SYSTEM_CAP_SVLAN,
+    &fields::LLDP_TLV_SYSTEM_CAP_TPMR,
 ];
 
-const ENABLED_CAPABILITY_BITS: [(&fields::FieldDef, u16); 11] = [
-    (&fields::LLDP_TLV_ENABLE_SYSTEM_CAP_OTHER, 0x0001),
-    (&fields::LLDP_TLV_ENABLE_SYSTEM_CAP_REPEATER, 0x0002),
-    (&fields::LLDP_TLV_ENABLE_SYSTEM_CAP_BRIDGE, 0x0004),
-    (&fields::LLDP_TLV_ENABLE_SYSTEM_CAP_WLAN_ACCESS_PT, 0x0008),
-    (&fields::LLDP_TLV_ENABLE_SYSTEM_CAP_ROUTER, 0x0010),
-    (&fields::LLDP_TLV_ENABLE_SYSTEM_CAP_TELEPHONE, 0x0020),
-    (
-        &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_DOCSIS_CABLE_DEVICE,
-        0x0040,
-    ),
-    (&fields::LLDP_TLV_ENABLE_SYSTEM_CAP_STATION_ONLY, 0x0080),
-    (&fields::LLDP_TLV_ENABLE_SYSTEM_CAP_CVLAN, 0x0100),
-    (&fields::LLDP_TLV_ENABLE_SYSTEM_CAP_SVLAN, 0x0200),
-    (&fields::LLDP_TLV_ENABLE_SYSTEM_CAP_TPMR, 0x0400),
+const ENABLED_CAPABILITY_BITS: [&fields::FieldDef; 11] = [
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_OTHER,
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_REPEATER,
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_BRIDGE,
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_WLAN_ACCESS_PT,
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_ROUTER,
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_TELEPHONE,
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_DOCSIS_CABLE_DEVICE,
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_STATION_ONLY,
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_CVLAN,
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_SVLAN,
+    &fields::LLDP_TLV_ENABLE_SYSTEM_CAP_TPMR,
 ];
 
 /// One IEEE 802.3 clause 30 PMD auto-negotiation capability bit, in the bit
 /// order a 16-bit network-order word exposes.
-const PMD_CAPABILITY_BITS: [(&fields::FieldDef, u16); 16] = [
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_1000BASE_TFD,
-        0x0001,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_1000BASE_T,
-        0x0002,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_1000BASE_XFD,
-        0x0004,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_1000BASE_X,
-        0x0008,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_FDX_BPAUSE,
-        0x0010,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_FDX_SPAUSE,
-        0x0020,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_FDX_APAUSE,
-        0x0040,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_FDX_PAUSE,
-        0x0080,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_100BASE_T2FD,
-        0x0100,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_100BASE_T2,
-        0x0200,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_100BASE_TXFD,
-        0x0400,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_100BASE_TX,
-        0x0800,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_100BASE_T4,
-        0x1000,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_10BASE_TFD,
-        0x2000,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_10BASE_T,
-        0x4000,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_OTHER,
-        0x8000,
-    ),
+const PMD_CAPABILITY_BITS: [&fields::FieldDef; 16] = [
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_1000BASE_TFD,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_1000BASE_T,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_1000BASE_XFD,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_1000BASE_X,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_FDX_BPAUSE,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_FDX_SPAUSE,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_FDX_APAUSE,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_FDX_PAUSE,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_100BASE_T2FD,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_100BASE_T2,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_100BASE_TXFD,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_100BASE_TX,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_100BASE_T4,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_10BASE_TFD,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_10BASE_T,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_OTHER,
 ];
 
 /// The same sixteen capabilities read with the octet pair swapped, which is
 /// what a receiver that treats the field as little-endian reports.
-const PMD_CAPABILITY_BITS_INVERSE: [(&fields::FieldDef, u16); 16] = [
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_1000BASE_TFD,
-        0x8000,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_1000BASE_T,
-        0x4000,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_1000BASE_XFD,
-        0x2000,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_1000BASE_X,
-        0x1000,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_FDX_BPAUSE,
-        0x0800,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_FDX_SPAUSE,
-        0x0400,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_FDX_APAUSE,
-        0x0200,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_FDX_PAUSE,
-        0x0100,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_100BASE_T2FD,
-        0x0080,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_100BASE_T2,
-        0x0040,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_100BASE_TXFD,
-        0x0020,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_100BASE_TX,
-        0x0010,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_100BASE_T4,
-        0x0008,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_10BASE_TFD,
-        0x0004,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_10BASE_T,
-        0x0002,
-    ),
-    (
-        &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_OTHER,
-        0x0001,
-    ),
+const PMD_CAPABILITY_BITS_INVERSE: [&fields::FieldDef; 16] = [
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_1000BASE_TFD,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_1000BASE_T,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_1000BASE_XFD,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_1000BASE_X,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_FDX_BPAUSE,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_FDX_SPAUSE,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_FDX_APAUSE,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_FDX_PAUSE,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_100BASE_T2FD,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_100BASE_T2,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_100BASE_TXFD,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_100BASE_TX,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_100BASE_T4,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_10BASE_TFD,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_10BASE_T,
+    &fields::LLDP_IEEE_802_3_PMD_AUTO_NEG_ADVERTISED_CAPS_INV_OTHER,
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -503,7 +405,7 @@ fn add_tlv_header(tlv: &mut Field, header: Range, word: u16, tlv_type: u16) {
     let field = tlv.add_field(&fields::LLDP_TLV_TYPE, header, Value::Uint16(tlv_type));
     field.showname = Some(format!(
         "{} = TLV Type: {} ({tlv_type})",
-        tlv_bit_pattern(16, 0xfe00, u64::from(word)),
+        fields::LLDP_TLV_TYPE.bit_pattern(u64::from(word)),
         fields::value_name("lldp.tlv.type", u64::from(tlv_type)).unwrap_or("Unknown")
     ));
     let field = tlv.add_field(
@@ -513,48 +415,8 @@ fn add_tlv_header(tlv: &mut Field, header: Range, word: u16, tlv_type: u16) {
     );
     field.showname = Some(format!(
         "{} = TLV Length: {}",
-        tlv_bit_pattern(16, 0x01ff, u64::from(word)),
+        fields::LLDP_TLV_LEN.bit_pattern(u64::from(word)),
         word & LENGTH_MASK
-    ));
-}
-
-fn tlv_bit_pattern(width: usize, mask: u64, raw: u64) -> String {
-    let mut pattern = String::with_capacity(width + width / 4 + 2);
-    for bit in (0..width).rev() {
-        let bit_mask = 1_u64 << bit;
-        if mask & bit_mask == 0 {
-            pattern.push('.');
-        } else {
-            pattern.push(if raw & bit_mask != 0 { '1' } else { '0' });
-        }
-        if bit % 4 == 0 && bit != 0 {
-            pattern.push(' ');
-        }
-    }
-    pattern
-}
-
-/// Add one boolean child of a wider field.
-///
-/// The showname carries the bit diagram for `width` bits and the field's own
-/// true/false words (for example `Capable`/`Not capable`), which is the form
-/// the detail view prints for capability bits.
-fn add_bit_child(
-    parent: &mut Field,
-    definition: &'static fields::FieldDef,
-    range: Range,
-    mask: u16,
-    raw: u16,
-    width: usize,
-) {
-    let set = raw & mask != 0;
-    let child = parent.add_field(definition, range, Value::Boolean(set));
-    let (yes, no) = fields::true_false_name(definition.abbrev).unwrap_or(("True", "False"));
-    child.showname = Some(format!(
-        "{} = {}: {}",
-        tlv_bit_pattern(width, u64::from(mask), u64::from(raw)),
-        definition.name,
-        if set { yes } else { no }
     ));
 }
 
@@ -769,8 +631,8 @@ fn decode_capabilities(
     let range = Range::new(base, 2);
     let system_cap = tlv.add_container(&fields::LLDP_TLV_SYSTEM_CAP, range, None);
     system_cap.value = Value::Uint16(capabilities);
-    for (field, mask) in CAPABILITY_BITS {
-        add_bit_child(system_cap, field, range, mask, capabilities, 16);
+    for field in CAPABILITY_BITS {
+        add_flag_bit(system_cap, field, range, u64::from(capabilities));
     }
     if content.len() < 4 {
         context.mark_malformed(node, "LLDP enabled capabilities TLV is too short");
@@ -782,8 +644,8 @@ fn decode_capabilities(
     let enabled_range = Range::new(base.saturating_add(2), 2);
     let enabled_cap = tlv.add_container(&fields::LLDP_TLV_ENABLE_SYSTEM_CAP, enabled_range, None);
     enabled_cap.value = Value::Uint16(enabled);
-    for (field, mask) in ENABLED_CAPABILITY_BITS {
-        add_bit_child(enabled_cap, field, enabled_range, mask, enabled, 16);
+    for field in ENABLED_CAPABILITY_BITS {
+        add_flag_bit(enabled_cap, field, enabled_range, u64::from(enabled));
     }
     tlv.showname = Some("Capabilities".to_string());
     true
@@ -1172,21 +1034,17 @@ fn decode_ieee_802_3(
                     None,
                 );
                 status.value = Value::Uint8(autonegotiation);
-                add_bit_child(
+                add_flag_bit(
                     status,
                     &fields::LLDP_IEEE_802_3_MAC_PHY_AUTO_NEG_STATUS_SUPPORTED,
                     range,
-                    0x01,
-                    u16::from(autonegotiation),
-                    8,
+                    u64::from(autonegotiation),
                 );
-                add_bit_child(
+                add_flag_bit(
                     status,
                     &fields::LLDP_IEEE_802_3_MAC_PHY_AUTO_NEG_STATUS_ENABLED,
                     range,
-                    0x02,
-                    u16::from(autonegotiation),
-                    8,
+                    u64::from(autonegotiation),
                 );
             }
             if let Some(capabilities) = read_u16_be(body, 1) {
@@ -1197,13 +1055,13 @@ fn decode_ieee_802_3(
                     None,
                 );
                 caps.value = Value::Uint16(capabilities);
-                for (field, mask) in PMD_CAPABILITY_BITS {
-                    add_bit_child(caps, field, range, mask, capabilities, 16);
+                for field in PMD_CAPABILITY_BITS {
+                    add_flag_bit(caps, field, range, u64::from(capabilities));
                 }
                 let inverse =
                     tlv.add_unnamed(range, "Same in inverse (wrong) bitorder".to_string());
-                for (field, mask) in PMD_CAPABILITY_BITS_INVERSE {
-                    add_bit_child(inverse, field, range, mask, capabilities, 16);
+                for field in PMD_CAPABILITY_BITS_INVERSE {
+                    add_flag_bit(inverse, field, range, u64::from(capabilities));
                 }
             }
             if let Some(mau) = read_u16_be(body, 3) {
@@ -1230,21 +1088,17 @@ fn decode_ieee_802_3(
                 let aggregation =
                     tlv.add_container(&fields::LLDP_IEEE_802_3_AGGREGATION_STATUS, range, None);
                 aggregation.value = Value::Uint8(status);
-                add_bit_child(
+                add_flag_bit(
                     aggregation,
                     &fields::LLDP_IEEE_802_3_AGGREGATION_STATUS_CAP,
                     range,
-                    0x01,
-                    u16::from(status),
-                    8,
+                    u64::from(status),
                 );
-                add_bit_child(
+                add_flag_bit(
                     aggregation,
                     &fields::LLDP_IEEE_802_3_AGGREGATION_STATUS_ENABLED,
                     range,
-                    0x02,
-                    u16::from(status),
-                    8,
+                    u64::from(status),
                 );
             }
             if let Some(port) = read_u32_be(body, 1) {

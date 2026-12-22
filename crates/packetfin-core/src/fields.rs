@@ -12,6 +12,11 @@ use std::sync::LazyLock;
 use crate::decode::{self, DecodeContext};
 use crate::tree::Node;
 
+mod bits;
+
+pub(crate) use bits::add_flag_bit;
+pub use bits::bit_pattern;
+
 /// The type of a field's value.
 ///
 /// The names follow the field types the `-G fields` report prints, so a

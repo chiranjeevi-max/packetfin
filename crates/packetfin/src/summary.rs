@@ -1019,17 +1019,7 @@ fn protocol_and_info(
                     .or_else(|| field_u64(top, "sll.etype"))
                     .map(|value| format!("0x{value:04x}"))
                     .unwrap_or_default();
-                if field_u64(top, "sll.ifindex").is_some() {
-                    info = sll2_info(top);
-                } else {
-                    info = sll_info(top);
-                }
-            }
-            "sll2" => {
-                protocol = field_u64(top, "sll2.etype")
-                    .map(|value| format!("0x{value:04x}"))
-                    .unwrap_or_default();
-                info = sll2_info(top);
+                info = sll_info(top);
             }
             "ip" => {
                 protocol.push_str("IPv4");
@@ -1581,26 +1571,15 @@ fn slow_info(node: &Node) -> String {
         .unwrap_or_default()
 }
 
+/// A cooked-capture header (v1 or v2) whose protocol has no decoder shows
+/// its packet type: the registered name, or the number when it has none.
 fn sll_info(node: &Node) -> String {
-    match field_u64(node, "sll.pkttype") {
-        Some(0) => "Host".to_string(),
-        Some(1) => "Broadcast".to_string(),
-        Some(2) => "Multicast".to_string(),
-        Some(3) => "Otherhost".to_string(),
-        Some(4) => "Outgoing".to_string(),
-        _ => String::new(),
-    }
-}
-
-fn sll2_info(node: &Node) -> String {
-    // The unknown protocol value is read from the two bytes at
-    // offset 10 (packet type and address length in this header revision).
-    match (field_u64(node, "sll.pkttype"), field_u64(node, "sll.halen")) {
-        (Some(packet_type), Some(address_length)) => {
-            format!("Unknown ({})", (packet_type << 8) | address_length)
-        }
-        _ => String::new(),
-    }
+    field_u64(node, "sll.pkttype")
+        .map(|packet_type| {
+            packetfin_core::fields::value_name("sll.pkttype", packet_type)
+                .map_or_else(|| format!("Unknown ({packet_type})"), str::to_string)
+        })
+        .unwrap_or_default()
 }
 
 /// The enclosing tunnel's information-column caption for a short inner

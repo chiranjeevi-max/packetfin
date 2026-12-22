@@ -20,7 +20,7 @@
 use crate::decode::bytes::{read_ipv4, read_ipv6, read_u16_be, read_u24_be, read_u32_be};
 use crate::decode::checksum::{self, InternetChecksum};
 use crate::decode::{DecodeContext, NetworkContext};
-use crate::fields;
+use crate::fields::{self, add_flag_bit};
 use crate::tree::{ExpertInfo, Field, FieldParent, Group, Node, Range, Severity, Value};
 
 const V2_HEADER_LENGTH: usize = 24;
@@ -588,27 +588,13 @@ fn add_dbd_flags(parent: &mut impl FieldParent, flags: u8, base: usize) {
         u64::from(flags),
         &visible,
     ));
-    for (definition, bit, pattern, set, clear) in [
-        (&fields::OSPF_DBD_R, 0x08, ".... 0...", "Set", "Not set"),
-        (&fields::OSPF_DBD_I, 0x04, ".... .0..", "Set", "Not set"),
-        (&fields::OSPF_DBD_M, 0x02, ".... ..0.", "Set", "Not set"),
-        (&fields::OSPF_DBD_MS, 0x01, ".... ...0", "Yes", "No"),
+    for definition in [
+        &fields::OSPF_DBD_R,
+        &fields::OSPF_DBD_I,
+        &fields::OSPF_DBD_M,
+        &fields::OSPF_DBD_MS,
     ] {
-        let set_bit = flags & bit != 0;
-        let pattern = if set_bit {
-            pattern.replace('0', "1")
-        } else {
-            pattern.to_string()
-        };
-        add_flag_child(
-            &mut container,
-            definition,
-            range,
-            set_bit,
-            &pattern,
-            set,
-            clear,
-        );
+        add_flag_bit(&mut container, definition, range, u64::from(flags));
     }
 }
 
@@ -925,7 +911,7 @@ fn lsa_minimum_length(version: u8, ls_type: u32) -> usize {
 fn lsa_age_showname(age: u16) -> String {
     format!(
         "{} = LS Age (seconds): {}",
-        bit_pattern(16, 0x7fff, u64::from(age)),
+        fields::OSPF_LSA_AGE.bit_pattern(u64::from(age)),
         age & 0x7fff
     )
 }
@@ -947,7 +933,7 @@ fn add_lsa_header_v2(parent: &mut impl FieldParent, header: &[u8], base: usize) 
     );
     field.showname = Some(format!(
         "{} = Do Not Age Flag: {}",
-        bit_pattern(16, 0x8000, u64::from(age)),
+        fields::OSPF_LSA_DONOTAGE.bit_pattern(u64::from(age)),
         u16::from(age & 0x8000 != 0)
     ));
     add_v2_options(parent, options, base + 2);
@@ -1015,7 +1001,7 @@ fn add_lsa_header_v3(parent: &mut impl FieldParent, header: &[u8], base: usize) 
     );
     field.showname = Some(format!(
         "{} = Do Not Age: {}",
-        bit_pattern(16, 0x8000, u64::from(age)),
+        fields::OSPF_V3_LSA_DO_NOT_AGE.bit_pattern(u64::from(age)),
         if do_not_age { "True" } else { "False" }
     ));
     add_v3_lsa_type(parent, ls_type as u16, base + 2, true);
@@ -1071,22 +1057,6 @@ fn add_v2_lsa_type_boolean(parent: &mut impl FieldParent, ls_type: u32, base: us
     }
 }
 
-fn bit_pattern(width: usize, mask: u64, raw: u64) -> String {
-    let mut pattern = String::with_capacity(width + width / 4 + 2);
-    for bit in (0..width).rev() {
-        let bit_mask = 1_u64 << bit;
-        if mask & bit_mask == 0 {
-            pattern.push('.');
-        } else {
-            pattern.push(if raw & bit_mask != 0 { '1' } else { '0' });
-        }
-        if bit % 4 == 0 && bit != 0 {
-            pattern.push(' ');
-        }
-    }
-    pattern
-}
-
 fn add_v3_lsa_type(parent: &mut impl FieldParent, ls_type: u16, base: usize, with_boolean: bool) {
     let ls_type_u32 = u32::from(ls_type);
     let range = Range::new(base, 2);
@@ -1101,7 +1071,7 @@ fn add_v3_lsa_type(parent: &mut impl FieldParent, ls_type: u16, base: usize, wit
     );
     field.showname = Some(format!(
         "{} = LSA Handling: {}",
-        bit_pattern(16, 0x8000, raw),
+        fields::OSPF_V3_LSA_U.bit_pattern(raw),
         if ls_type & 0x8000 != 0 {
             "Treat the LSA as if it had link-local flooding scope"
         } else {
@@ -1117,7 +1087,7 @@ fn add_v3_lsa_type(parent: &mut impl FieldParent, ls_type: u16, base: usize, wit
     );
     field.showname = Some(format!(
         "{} = Flooding Scope: {} (0x{scope:x})",
-        bit_pattern(16, 0x6000, raw),
+        fields::OSPF_V3_LSA_S12.bit_pattern(raw),
         scope_name
     ));
     let function = u64::from(ls_type & 0x1fff);
@@ -1129,7 +1099,7 @@ fn add_v3_lsa_type(parent: &mut impl FieldParent, ls_type: u16, base: usize, wit
     );
     field.showname = Some(format!(
         "{} = Function Code: {} ({function})",
-        bit_pattern(16, 0x1fff, raw),
+        fields::OSPF_V3_LSA_FC.bit_pattern(raw),
         function_name
     ));
     if with_boolean
@@ -1148,24 +1118,6 @@ fn add_v3_lsa_type(parent: &mut impl FieldParent, ls_type: u16, base: usize, wit
             .add_field(definition, range, Value::Boolean(ls_type_u32 & 0x1fff != 0))
             .hide();
     }
-}
-
-/// Add one boolean option/flag child with a bit-pattern showname.
-fn add_flag_child(
-    parent: &mut impl FieldParent,
-    definition: &'static fields::FieldDef,
-    range: Range,
-    set: bool,
-    pattern: &str,
-    set_text: &str,
-    clear_text: &str,
-) {
-    let field = parent.add_field(definition, range, Value::Boolean(set));
-    field.showname = Some(format!(
-        "{pattern} = {}: {}",
-        definition.name,
-        if set { set_text } else { clear_text }
-    ));
 }
 
 fn options_showname(prefix: &str, width: usize, value: u64, names: &[(u64, &str)]) -> String {
@@ -1198,73 +1150,17 @@ fn add_v2_options(parent: &mut impl FieldParent, options: u8, base: usize) {
     let mut container = parent.add_container(&fields::OSPF_V2_OPTIONS, range, None);
     container.value = Value::Uint8(options);
     container.showname = Some(options_showname("Options", 2, u64::from(options), &visible));
-    for (definition, bit, pattern, set, clear) in [
-        (
-            &fields::OSPF_V2_OPTIONS_DN,
-            0x80,
-            "0... ....",
-            "Set",
-            "Not set",
-        ),
-        (
-            &fields::OSPF_V2_OPTIONS_O,
-            0x40,
-            ".0.. ....",
-            "Set",
-            "Not set",
-        ),
-        (
-            &fields::OSPF_V2_OPTIONS_DC,
-            0x20,
-            "..0. ....",
-            "Supported",
-            "Not supported",
-        ),
-        (
-            &fields::OSPF_V2_OPTIONS_L,
-            0x10,
-            "...0 ....",
-            "Present",
-            "Not Present",
-        ),
-        (
-            &fields::OSPF_V2_OPTIONS_N,
-            0x08,
-            ".... 0...",
-            "Supported",
-            "Not supported",
-        ),
-        (
-            &fields::OSPF_V2_OPTIONS_MC,
-            0x04,
-            ".... .0..",
-            "Capable",
-            "Not capable",
-        ),
-        (
-            &fields::OSPF_V2_OPTIONS_E,
-            0x02,
-            ".... ..0.",
-            "Capable",
-            "Not capable",
-        ),
-        (&fields::OSPF_V2_OPTIONS_MT, 0x01, ".... ...0", "Yes", "No"),
+    for definition in [
+        &fields::OSPF_V2_OPTIONS_DN,
+        &fields::OSPF_V2_OPTIONS_O,
+        &fields::OSPF_V2_OPTIONS_DC,
+        &fields::OSPF_V2_OPTIONS_L,
+        &fields::OSPF_V2_OPTIONS_N,
+        &fields::OSPF_V2_OPTIONS_MC,
+        &fields::OSPF_V2_OPTIONS_E,
+        &fields::OSPF_V2_OPTIONS_MT,
     ] {
-        let set_bit = options & bit != 0;
-        let pattern = if set_bit {
-            pattern.replace('0', "1")
-        } else {
-            pattern.to_string()
-        };
-        add_flag_child(
-            &mut container,
-            definition,
-            range,
-            set_bit,
-            &pattern,
-            set,
-            clear,
-        );
+        add_flag_bit(&mut container, definition, range, u64::from(options));
     }
 }
 
@@ -1313,68 +1209,18 @@ fn add_v3_options(parent: &mut impl FieldParent, options: u32, base: usize) {
     let mut container = parent.add_container(&fields::OSPF_V3_OPTIONS, range, None);
     container.value = Value::Uint24(options);
     container.showname = Some(options_showname("Options", 6, u64::from(options), &visible));
-    for (definition, bit, pattern) in [
-        (
-            &fields::OSPF_V3_OPTIONS_AT,
-            0x400,
-            ".... .... .... .0.. .... ....",
-        ),
-        (
-            &fields::OSPF_V3_OPTIONS_L,
-            0x200,
-            ".... .... .... ..0. .... ....",
-        ),
-        (
-            &fields::OSPF_V3_OPTIONS_AF,
-            0x100,
-            ".... .... .... ...0 .... ....",
-        ),
-        (
-            &fields::OSPF_V3_OPTIONS_DC,
-            0x20,
-            ".... .... .... .... ..0. ....",
-        ),
-        (
-            &fields::OSPF_V3_OPTIONS_R,
-            0x10,
-            ".... .... .... .... ...0 ....",
-        ),
-        (
-            &fields::OSPF_V3_OPTIONS_N,
-            0x08,
-            ".... .... .... .... .... 0...",
-        ),
-        (
-            &fields::OSPF_V3_OPTIONS_MC,
-            0x04,
-            ".... .... .... .... .... .0..",
-        ),
-        (
-            &fields::OSPF_V3_OPTIONS_E,
-            0x02,
-            ".... .... .... .... .... ..0.",
-        ),
-        (
-            &fields::OSPF_V3_OPTIONS_V6,
-            0x01,
-            ".... .... .... .... .... ...0",
-        ),
+    for definition in [
+        &fields::OSPF_V3_OPTIONS_AT,
+        &fields::OSPF_V3_OPTIONS_L,
+        &fields::OSPF_V3_OPTIONS_AF,
+        &fields::OSPF_V3_OPTIONS_DC,
+        &fields::OSPF_V3_OPTIONS_R,
+        &fields::OSPF_V3_OPTIONS_N,
+        &fields::OSPF_V3_OPTIONS_MC,
+        &fields::OSPF_V3_OPTIONS_E,
+        &fields::OSPF_V3_OPTIONS_V6,
     ] {
-        let set_bit = options & bit != 0;
-        let pattern = if set_bit {
-            pattern.replace('0', "1")
-        } else {
-            pattern.to_string()
-        };
-        add_flag_child(
-            &mut container,
-            definition,
-            range,
-            set_bit,
-            &pattern,
-            "Set",
-            "Not set",
-        );
+        add_flag_bit(&mut container, definition, range, u64::from(options));
     }
 }
 
@@ -1398,27 +1244,13 @@ fn add_v3_prefix_options(parent: &mut impl FieldParent, options: u8, base: usize
         u64::from(options),
         &visible,
     ));
-    for (definition, bit, pattern) in [
-        (&fields::OSPF_V3_PREFIX_OPTIONS_P, 0x08, ".... 0..."),
-        (&fields::OSPF_V3_PREFIX_OPTIONS_MC, 0x04, ".... .0.."),
-        (&fields::OSPF_V3_PREFIX_OPTIONS_LA, 0x02, ".... ..0."),
-        (&fields::OSPF_V3_PREFIX_OPTIONS_NU, 0x01, ".... ...0"),
+    for definition in [
+        &fields::OSPF_V3_PREFIX_OPTIONS_P,
+        &fields::OSPF_V3_PREFIX_OPTIONS_MC,
+        &fields::OSPF_V3_PREFIX_OPTIONS_LA,
+        &fields::OSPF_V3_PREFIX_OPTIONS_NU,
     ] {
-        let set_bit = options & bit != 0;
-        let pattern = if set_bit {
-            pattern.replace('0', "1")
-        } else {
-            pattern.to_string()
-        };
-        add_flag_child(
-            &mut container,
-            definition,
-            range,
-            set_bit,
-            &pattern,
-            "Set",
-            "Not set",
-        );
+        add_flag_bit(&mut container, definition, range, u64::from(options));
     }
 }
 
@@ -1440,30 +1272,16 @@ fn add_v2_router_flags(parent: &mut impl FieldParent, flags: u8, base: usize) {
     let mut container = parent.add_container(&fields::OSPF_V2_ROUTER_LSA_FLAGS, range, None);
     container.value = Value::Uint8(flags);
     container.showname = Some(options_showname("Flags", 2, u64::from(flags), &visible));
-    for (definition, bit, pattern) in [
-        (&fields::OSPF_V2_ROUTER_LSA_FLAGS_H, 0x80, "0... ...."),
-        (&fields::OSPF_V2_ROUTER_LSA_FLAGS_S, 0x20, "..0. ...."),
-        (&fields::OSPF_V2_ROUTER_LSA_FLAGS_N, 0x10, "...0 ...."),
-        (&fields::OSPF_V2_ROUTER_LSA_FLAGS_W, 0x08, ".... 0..."),
-        (&fields::OSPF_V2_ROUTER_LSA_FLAGS_V, 0x04, ".... .0.."),
-        (&fields::OSPF_V2_ROUTER_LSA_FLAGS_E, 0x02, ".... ..0."),
-        (&fields::OSPF_V2_ROUTER_LSA_FLAGS_B, 0x01, ".... ...0"),
+    for definition in [
+        &fields::OSPF_V2_ROUTER_LSA_FLAGS_H,
+        &fields::OSPF_V2_ROUTER_LSA_FLAGS_S,
+        &fields::OSPF_V2_ROUTER_LSA_FLAGS_N,
+        &fields::OSPF_V2_ROUTER_LSA_FLAGS_W,
+        &fields::OSPF_V2_ROUTER_LSA_FLAGS_V,
+        &fields::OSPF_V2_ROUTER_LSA_FLAGS_E,
+        &fields::OSPF_V2_ROUTER_LSA_FLAGS_B,
     ] {
-        let set_bit = flags & bit != 0;
-        let pattern = if set_bit {
-            pattern.replace('0', "1")
-        } else {
-            pattern.to_string()
-        };
-        add_flag_child(
-            &mut container,
-            definition,
-            range,
-            set_bit,
-            &pattern,
-            "Yes",
-            "No",
-        );
+        add_flag_bit(&mut container, definition, range, u64::from(flags));
     }
 }
 
@@ -1482,27 +1300,13 @@ fn add_v3_router_flags(parent: &mut impl FieldParent, flags: u8, base: usize) {
     let mut container = parent.add_container(&fields::OSPF_V3_ROUTER_LSA_FLAGS, range, None);
     container.value = Value::Uint8(flags);
     container.showname = Some(options_showname("Flags", 2, u64::from(flags), &visible));
-    for (definition, bit, pattern) in [
-        (&fields::OSPF_V3_ROUTER_LSA_FLAGS_W, 0x08, ".... 0..."),
-        (&fields::OSPF_V3_ROUTER_LSA_FLAGS_V, 0x04, ".... .0.."),
-        (&fields::OSPF_V3_ROUTER_LSA_FLAGS_E, 0x02, ".... ..0."),
-        (&fields::OSPF_V3_ROUTER_LSA_FLAGS_B, 0x01, ".... ...0"),
+    for definition in [
+        &fields::OSPF_V3_ROUTER_LSA_FLAGS_W,
+        &fields::OSPF_V3_ROUTER_LSA_FLAGS_V,
+        &fields::OSPF_V3_ROUTER_LSA_FLAGS_E,
+        &fields::OSPF_V3_ROUTER_LSA_FLAGS_B,
     ] {
-        let set_bit = flags & bit != 0;
-        let pattern = if set_bit {
-            pattern.replace('0', "1")
-        } else {
-            pattern.to_string()
-        };
-        add_flag_child(
-            &mut container,
-            definition,
-            range,
-            set_bit,
-            &pattern,
-            "Yes",
-            "No",
-        );
+        add_flag_bit(&mut container, definition, range, u64::from(flags));
     }
 }
 
@@ -1520,44 +1324,12 @@ fn add_v3_external_flags(parent: &mut impl FieldParent, flags: u8, base: usize) 
     let mut container = parent.add_container(&fields::OSPF_V3_AS_EXTERNAL_FLAGS, range, None);
     container.value = Value::Uint8(flags);
     container.showname = Some(options_showname("Flags", 2, u64::from(flags), &visible));
-    for (definition, bit, pattern, set, clear) in [
-        (
-            &fields::OSPF_V3_AS_EXTERNAL_FLAGS_E,
-            0x04,
-            ".... .0..",
-            "Type 2",
-            "Type 1",
-        ),
-        (
-            &fields::OSPF_V3_AS_EXTERNAL_FLAGS_F,
-            0x02,
-            ".... ..0.",
-            "Present",
-            "Absent",
-        ),
-        (
-            &fields::OSPF_V3_AS_EXTERNAL_FLAGS_T,
-            0x01,
-            ".... ...0",
-            "Present",
-            "Not Present",
-        ),
+    for definition in [
+        &fields::OSPF_V3_AS_EXTERNAL_FLAGS_E,
+        &fields::OSPF_V3_AS_EXTERNAL_FLAGS_F,
+        &fields::OSPF_V3_AS_EXTERNAL_FLAGS_T,
     ] {
-        let set_bit = flags & bit != 0;
-        let pattern = if set_bit {
-            pattern.replace('0', "1")
-        } else {
-            pattern.to_string()
-        };
-        add_flag_child(
-            &mut container,
-            definition,
-            range,
-            set_bit,
-            &pattern,
-            set,
-            clear,
-        );
+        add_flag_bit(&mut container, definition, range, u64::from(flags));
     }
 }
 
@@ -1773,7 +1545,7 @@ fn decode_external_lsa_v2(
         );
         field.showname = Some(format!(
             "{} = External Type: {}",
-            bit_pattern(8, 0x80, u64::from(type_byte)),
+            fields::OSPF_LSA_ASEXT_TYPE.bit_pattern(u64::from(type_byte)),
             if external_type {
                 "Type 2 (metric is larger than any other link state path)"
             } else {
@@ -1785,10 +1557,12 @@ fn decode_external_lsa_v2(
             Range::new(base + offset, 1),
             Value::Uint8(((metric_word >> 24) & 0x7f) as u8),
         );
-        field.mask_override = Some(0x7f);
+        // The TOS field has no registered mask; it is the octet's low bits.
+        let tos_mask = 0x7f;
+        field.mask_override = Some(tos_mask);
         field.showname = Some(format!(
             "{} = TOS: {}",
-            bit_pattern(8, 0x7f, u64::from(type_byte)),
+            fields::bit_pattern(u64::from(type_byte), tos_mask, 8),
             (metric_word >> 24) & 0x7f
         ));
         parent.add_field(

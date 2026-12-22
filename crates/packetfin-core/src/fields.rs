@@ -24131,8 +24131,49 @@ pub fn true_false_name(abbrev: &str) -> Option<(&'static str, &'static str)> {
         | "lacp.partner.state.distributing" => ("Enabled", "Disabled"),
         "lacp.actor.state.defaulted" | "lacp.partner.state.defaulted" => ("Yes", "No"),
         "lacp.actor.state.expired" | "lacp.partner.state.expired" => ("Yes", "No"),
-        "bfd.flags.h" | "bfd.flags.d" | "bfd.flags.p" | "bfd.flags.f" | "bfd.flags.c"
-        | "bfd.flags.a" | "bfd.flags.m" => ("Set", "Not set"),
+        "bfd.flags.h"
+        | "bfd.flags.d"
+        | "bfd.flags.p"
+        | "bfd.flags.f"
+        | "bfd.flags.c"
+        | "bfd.flags.a"
+        | "bfd.flags.m"
+        | "ospf.dbd.r"
+        | "ospf.dbd.i"
+        | "ospf.dbd.m"
+        | "ospf.v2.options.dn"
+        | "ospf.v2.options.o"
+        | "ospf.v3.options.at"
+        | "ospf.v3.options.l"
+        | "ospf.v3.options.af"
+        | "ospf.v3.options.dc"
+        | "ospf.v3.options.r"
+        | "ospf.v3.options.n"
+        | "ospf.v3.options.mc"
+        | "ospf.v3.options.e"
+        | "ospf.v3.options.v6"
+        | "ospf.v3.prefix.options.p"
+        | "ospf.v3.prefix.options.mc"
+        | "ospf.v3.prefix.options.la"
+        | "ospf.v3.prefix.options.nu" => ("Set", "Not set"),
+        "ospf.dbd.ms"
+        | "ospf.v2.options.mt"
+        | "ospf.v2.router.lsa.flags.h"
+        | "ospf.v2.router.lsa.flags.s"
+        | "ospf.v2.router.lsa.flags.n"
+        | "ospf.v2.router.lsa.flags.w"
+        | "ospf.v2.router.lsa.flags.v"
+        | "ospf.v2.router.lsa.flags.e"
+        | "ospf.v2.router.lsa.flags.b"
+        | "ospf.v3.router.lsa.flags.w"
+        | "ospf.v3.router.lsa.flags.v"
+        | "ospf.v3.router.lsa.flags.e"
+        | "ospf.v3.router.lsa.flags.b" => ("Yes", "No"),
+        "ospf.v2.options.dc" | "ospf.v2.options.n" => ("Supported", "Not supported"),
+        "ospf.v2.options.l" | "ospf.v3.as.external.flags.t" => ("Present", "Not Present"),
+        "ospf.v2.options.mc" | "ospf.v2.options.e" => ("Capable", "Not capable"),
+        "ospf.v3.as.external.flags.e" => ("Type 2", "Type 1"),
+        "ospf.v3.as.external.flags.f" => ("Present", "Absent"),
         "stp.flags.tcack"
         | "stp.flags.agreement"
         | "stp.flags.forwarding"

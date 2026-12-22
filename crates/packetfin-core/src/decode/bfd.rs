@@ -13,7 +13,7 @@
 
 use crate::decode::DecodeContext;
 use crate::decode::bytes::read_u32_be;
-use crate::fields;
+use crate::fields::{self, add_flag_bit, add_flag_bit_at};
 use crate::tree::{ExpertInfo, FieldParent, Group, Node, Range, Severity, Value};
 
 const CONTROL_HEADER_LENGTH: usize = 24;
@@ -53,7 +53,7 @@ pub(crate) fn decode_control(
     );
     field.showname = Some(format!(
         "{} = Protocol Version: {version}",
-        bfd_bit_pattern(8, 0xe0, u64::from(first))
+        fields::BFD_VERSION.bit_pattern(u64::from(first))
     ));
     let field = node.add_field(
         &fields::BFD_DIAG,
@@ -62,7 +62,7 @@ pub(crate) fn decode_control(
     );
     field.showname = Some(format!(
         "{} = Diagnostic Code: {} (0x{diagnostic:02x})",
-        bfd_bit_pattern(8, 0x1f, u64::from(first)),
+        fields::BFD_DIAG.bit_pattern(u64::from(first)),
         fields::value_name("bfd.diag", u64::from(diagnostic)).unwrap_or("Unknown")
     ));
     let flags_range = Range::new(base + 1, 1);
@@ -78,14 +78,13 @@ pub(crate) fn decode_control(
                 (0x10, "Final"),
             ],
         ));
-        for (definition, bit, pattern) in [
-            (&fields::BFD_FLAGS_H, 0x80, "0... ...."),
-            (&fields::BFD_FLAGS_D, 0x40, ".0.. ...."),
-            (&fields::BFD_FLAGS_P, 0x20, "..0. ...."),
-            (&fields::BFD_FLAGS_F, 0x10, "...0 ...."),
+        for definition in [
+            &fields::BFD_FLAGS_H,
+            &fields::BFD_FLAGS_D,
+            &fields::BFD_FLAGS_P,
+            &fields::BFD_FLAGS_F,
         ] {
-            let set = second & bit != 0;
-            add_bfd_flag(&mut flags, definition, flags_range, set, pattern);
+            add_flag_bit(&mut flags, definition, flags_range, u64::from(second));
         }
     } else {
         add_field_with_showname(
@@ -95,7 +94,7 @@ pub(crate) fn decode_control(
             Value::Uint8(state),
             &format!(
                 "{} = Session State: {} (0x{:x})",
-                bfd_bit_pattern(8, 0xc0, u64::from(second)),
+                fields::BFD_STA.bit_pattern(u64::from(second)),
                 fields::value_name("bfd.sta", u64::from(state)).unwrap_or("Unknown"),
                 state
             ),
@@ -113,16 +112,25 @@ pub(crate) fn decode_control(
                 (0x01, "Multipoint"),
             ],
         ));
-        for (definition, bit, pattern) in [
-            (&fields::BFD_FLAGS_P, 0x20, "0... .."),
-            (&fields::BFD_FLAGS_F, 0x10, ".0.. .."),
-            (&fields::BFD_FLAGS_C, 0x08, "..0. .."),
-            (&fields::BFD_FLAGS_A, 0x04, "...0 .."),
-            (&fields::BFD_FLAGS_D, 0x02, ".... 0."),
-            (&fields::BFD_FLAGS_M, 0x01, ".... .0"),
+        // RFC 5880 section 4.1: the six bits after the State are P, F, C,
+        // A, D and M. P, F and D are registered at their version 0
+        // positions, so each flag names its version 1 mask.
+        for (definition, mask) in [
+            (&fields::BFD_FLAGS_P, 0x20),
+            (&fields::BFD_FLAGS_F, 0x10),
+            (&fields::BFD_FLAGS_C, 0x08),
+            (&fields::BFD_FLAGS_A, 0x04),
+            (&fields::BFD_FLAGS_D, 0x02),
+            (&fields::BFD_FLAGS_M, 0x01),
         ] {
-            let set = second & bit != 0;
-            add_bfd_flag(&mut flags, definition, flags_range, set, pattern);
+            add_flag_bit_at(
+                &mut flags,
+                definition,
+                flags_range,
+                u64::from(second),
+                mask,
+                6,
+            );
         }
     }
     let detect_multiplier = data.get(2).copied().unwrap_or(0);
@@ -189,22 +197,6 @@ pub(crate) fn decode_control(
     context.depth = context.depth.saturating_sub(1);
 }
 
-fn bfd_bit_pattern(width: usize, mask: u64, raw: u64) -> String {
-    let mut pattern = String::with_capacity(width + width / 4 + 2);
-    for bit in (0..width).rev() {
-        let bit_mask = 1_u64 << bit;
-        if mask & bit_mask == 0 {
-            pattern.push('.');
-        } else {
-            pattern.push(if raw & bit_mask != 0 { '1' } else { '0' });
-        }
-        if bit % 4 == 0 && bit != 0 {
-            pattern.push(' ');
-        }
-    }
-    pattern
-}
-
 fn bfd_flags_showname(flags: u8, names: &[(u8, &str)]) -> String {
     let mut text = format!("Message Flags: 0x{flags:02x}");
     for (bit, name) in names {
@@ -228,30 +220,6 @@ fn add_field_with_showname(
     field.showname = Some(showname.to_string());
 }
 
-fn add_bfd_flag(
-    parent: &mut impl FieldParent,
-    definition: &'static fields::FieldDef,
-    range: Range,
-    set: bool,
-    pattern: &str,
-) {
-    let pattern = if set {
-        pattern.replace('0', "1")
-    } else {
-        pattern.to_string()
-    };
-    add_field_with_showname(
-        parent,
-        definition,
-        range,
-        Value::Boolean(set),
-        &format!(
-            "{pattern} = {}: {}",
-            definition.name,
-            if set { "Set" } else { "Not set" }
-        ),
-    );
-}
 /// Decode the optional authentication section.
 ///
 /// `message_length` is the whole control packet length; the section itself

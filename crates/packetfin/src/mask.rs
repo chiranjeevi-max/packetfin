@@ -37,18 +37,6 @@ pub fn masked_field(field: &Field, frame: &Frame, source: Option<&[u8]>) -> Opti
     let (width, mask) = match field.def.abbrev {
         "ip.version" | "ipv6.version" => (8, 0xf0_u64),
         "ip.hdr_len" => (8, 0x0f_u64),
-        // BFD version 1 puts the Demand bit at 0x02; the version-0 layout
-        // moves it to 0x40, while the registry keeps the 0x40 -G mask for
-        // both.
-        "bfd.flags.d" => {
-            let version = field
-                .range
-                .offset
-                .checked_sub(1)
-                .and_then(|offset| source_byte(field, source, frame, offset))
-                .map_or(1, |byte| byte >> 5);
-            (8, if version == 0 { 0x40 } else { 0x02 })
-        }
         _ => {
             let mask = field.mask_override.or(field.def.bitmask)?;
             (field.def.mask_width(), mask)
@@ -106,16 +94,6 @@ pub fn masked_field(field: &Field, frame: &Frame, source: Option<&[u8]>) -> Opti
 
 fn window_offset(abbrev: &str) -> usize {
     if abbrev == "ipv6.flow" { 1 } else { 0 }
-}
-
-fn source_byte(field: &Field, source: Option<&[u8]>, frame: &Frame, offset: usize) -> Option<u8> {
-    source
-        .and_then(|bytes| bytes.get(offset).copied())
-        .or_else(|| {
-            let raw = field.raw.as_ref()?;
-            raw.bytes.get(offset.checked_sub(raw.start)?).copied()
-        })
-        .or_else(|| frame.captured.get(offset).copied())
 }
 
 fn read_window(source: Option<&[u8]>, frame: &Frame, offset: usize, length: usize) -> Vec<u8> {

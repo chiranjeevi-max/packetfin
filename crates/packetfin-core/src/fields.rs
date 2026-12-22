@@ -14,8 +14,8 @@ use crate::tree::Node;
 
 mod bits;
 
-pub(crate) use bits::add_flag_bit;
 pub use bits::bit_pattern;
+pub(crate) use bits::{add_flag_bit, add_flag_bit_at};
 
 /// The type of a field's value.
 ///
@@ -24131,6 +24131,8 @@ pub fn true_false_name(abbrev: &str) -> Option<(&'static str, &'static str)> {
         | "lacp.partner.state.distributing" => ("Enabled", "Disabled"),
         "lacp.actor.state.defaulted" | "lacp.partner.state.defaulted" => ("Yes", "No"),
         "lacp.actor.state.expired" | "lacp.partner.state.expired" => ("Yes", "No"),
+        "bfd.flags.h" | "bfd.flags.d" | "bfd.flags.p" | "bfd.flags.f" | "bfd.flags.c"
+        | "bfd.flags.a" | "bfd.flags.m" => ("Set", "Not set"),
         "stp.flags.tcack"
         | "stp.flags.agreement"
         | "stp.flags.forwarding"

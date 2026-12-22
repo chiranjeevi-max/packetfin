@@ -852,7 +852,7 @@ const LINK_IP_FIELDS_ARGS: &[&str] = &[
 
 const XML_ESCAPE_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "pdml-escape",
-    suite: Suite::PdmlLines(&["dns.qry.name", "dns.txt"]),
+    suite: Suite::PdmlLines(&["dns.qry.name", "dns.resp.name", "dns.txt"]),
     args: &["-n", "-T", "pdml", "-r", "{fixture}"],
 }];
 
@@ -12066,6 +12066,12 @@ static FIXTURES: &[Fixture] = &[
         case_specs: &[DNS_COMPRESSION_CASE_SPECS],
     },
     Fixture {
+        name: "dns-label-text",
+        extension: "pcap",
+        builder: build_dns_label_text,
+        case_specs: &[DNS_LABEL_TEXT_CASE_SPECS],
+    },
+    Fixture {
         name: "dns-malformed",
         extension: "pcap",
         builder: build_dns_malformed,
@@ -14305,6 +14311,44 @@ const DNS_QUERY_RESPONSE_MASK_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     ]),
     args: &["-n", "-T", "pdml", "-c", "1", "-r", "{fixture}"],
 }];
+
+/// Name text and name counts for labels that hold a dot or a backslash.
+const DNS_LABEL_TEXT_CASE_SPECS: &[CaseSpec] = &[
+    CaseSpec {
+        id: "summary",
+        suite: Suite::Summary,
+        args: &["-n", "-r", "{fixture}"],
+    },
+    CaseSpec {
+        id: "dns-fields",
+        suite: Suite::Fields,
+        args: &[
+            "-n",
+            "-T",
+            "fields",
+            "-e",
+            "frame.number",
+            "-e",
+            "dns.id",
+            "-e",
+            "dns.qry.name",
+            "-e",
+            "dns.qry.name.len",
+            "-e",
+            "dns.count.labels",
+            "-e",
+            "dns.resp.name",
+            "-e",
+            "dns.soa.mname",
+            "-e",
+            "dns.soa.rname",
+            "-e",
+            "dns.soa.rname.name",
+            "-r",
+            "{fixture}",
+        ],
+    },
+];
 
 /// The DNS flag lines `dns-malformed` compares in its PDML mask case.
 const DNS_MALFORMED_MASK_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
@@ -16787,6 +16831,68 @@ fn build_dns_compression() -> Result<Vec<u8>, String> {
             Timestamp::new(TIMESTAMP_SECONDS + index as u64, 0),
             dns_frame(53, 53_000, message)?,
         )?;
+    }
+    file.to_bytes()
+}
+
+/// Labels that hold the octets a presentation-form name uses as syntax.
+///
+/// A label is any octet string (RFC 2181 section 11), so a dot or backslash
+/// inside one is data; RFC 1035 section 5.1 quotes it with a backslash. The
+/// SOA RNAME's first label is a mailbox local part, which keeps its dot
+/// (RFC 1035 section 8). The family's truncated, malformed and padded
+/// variants cut a name inside such a label, follow it with a pointer to
+/// itself, and pad the Ethernet frame.
+fn build_dns_label_text() -> Result<Vec<u8>, String> {
+    let mut messages = Vec::new();
+
+    let mut split = dns_header(0x0060, 0x0100, [1, 0, 0, 0]);
+    split.extend_from_slice(&[3, b'a', b'.', b'b', 1, b'c', 0]);
+    split.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    messages.push(split.clone());
+
+    let mut quoted = dns_header(0x0061, 0x0100, [1, 0, 0, 0]);
+    quoted.extend_from_slice(&[4, b'a', b'\\', b'.', b'b', 0]);
+    quoted.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    messages.push(quoted);
+
+    let mut soa = dns_header(0x0062, 0x8180, [0, 1, 0, 0]);
+    let mut rdata = dns_name("ns1.example.com");
+    rdata.extend_from_slice(&[8, b'j', b'o', b'h', b'n', b'.', b'd', b'o', b'e']);
+    rdata.extend_from_slice(&dns_name("example.com"));
+    for value in [1_u32, 7200, 3600, 1_209_600, 300] {
+        rdata.extend_from_slice(&value.to_be_bytes());
+    }
+    soa.extend_from_slice(&dns_record(&dns_name("example.com"), 6, 1, 60, &rdata));
+    messages.push(soa);
+
+    // Cut inside the label after its dot.
+    let mut cut = dns_header(0x0063, 0x0100, [1, 0, 0, 0]);
+    cut.extend_from_slice(&[3, b'a', b'.']);
+    messages.push(cut);
+
+    // After the first label, a pointer to its own offset (16).
+    let mut looped = dns_header(0x0064, 0x0100, [1, 0, 0, 0]);
+    looped.extend_from_slice(&[3, b'a', b'.', b'b', 0xc0, 0x10, 0x00, 0x01, 0x00, 0x01]);
+    messages.push(looped);
+
+    let mut frames = Vec::new();
+    for message in &messages {
+        frames.push(dns_frame(53_000, 53, message)?);
+    }
+    // Ethernet padding beyond the IPv4 total length.
+    let mut padded = dns_frame(53_000, 53, &split)?;
+    padded.extend_from_slice(&[0, 0, 0, 0]);
+    frames.push(padded);
+
+    // The root name: no labels, zero octets long.
+    let mut root = dns_header(0x0065, 0x0100, [1, 0, 0, 0]);
+    root.extend_from_slice(&[0, 0x00, 0x02, 0x00, 0x01]);
+    frames.push(dns_frame(53_000, 53, &root)?);
+
+    let mut file = pcap::Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
+    for (index, frame) in frames.into_iter().enumerate() {
+        file.push(Timestamp::new(TIMESTAMP_SECONDS + index as u64, 0), frame)?;
     }
     file.to_bytes()
 }

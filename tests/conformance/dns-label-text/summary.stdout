@@ -1,0 +1,7 @@
+    1   0.000000     192.0.2.1 → 198.51.100.2 DNS 65 Standard query 0x0060 A a\.b.c
+    2   1.000000 1.000000    192.0.2.1 → 198.51.100.2 DNS 64 Standard query 0x0061 A a\\\.b
+    3   2.000000 1.000000    192.0.2.1 → 198.51.100.2 DNS 136 Standard query response 0x0062 SOA ns1.example.com
+    4   3.000000 1.000000    192.0.2.1 → 198.51.100.2 DNS 57 Standard query 0x0063[Malformed Packet]
+    5   4.000000 1.000000    192.0.2.1 → 198.51.100.2 DNS 64 Standard query 0x0064 A <Name contains a pointer that loops>
+    6   5.000000 1.000000    192.0.2.1 → 198.51.100.2 DNS 69 Standard query 0x0060 A a\.b.c
+    7   6.000000 1.000000    192.0.2.1 → 198.51.100.2 DNS 59 Standard query 0x0065 NS <Root>

@@ -63,6 +63,39 @@ its Info is the type alone. A `[Malformed Packet]` marker still follows.
 | `icmpv6-error/summary` | Frame 1 is type 1 code 3, `Destination Unreachable (Address unreachable)`; frame 3 type 3 code 0, `Time Exceeded (Hop limit exceeded in transit)`; frame 4 type 4 code 0, `Parameter Problem (Erroneous header field encountered)`; frame 5 type 1 code 0, `Destination Unreachable (No route to destination)`. Frame 2, Packet Too Big, is unchanged. |
 | `icmpv6-truncated/summary` | Frames 24 to 28 are type 1 code 3 and read `Destination Unreachable (Address unreachable)`, the first three followed by the malformed marker; frame 30 is type 4 code 0, `Parameter Problem (Erroneous header field encountered)[Malformed Packet]`. |
 
+## DNS names
+
+A label is any string of octets ([RFC 2181 section
+11](https://www.rfc-editor.org/rfc/rfc2181#section-11)), so a dot or a
+backslash inside one is data. Presentation form ([RFC 1035 section
+5.1](https://www.rfc-editor.org/rfc/rfc1035#section-5.1)) quotes such a
+character with a backslash: the one-label name `a.b` reads `a\.b`, and a
+backslash octet reads `\\`. Without the quoting the one-label name `a.b` and
+the two-label name `a` + `b` print the same. Other octets keep the escapes
+the name text already used (`\001`, `\033`, `\177`). The name length
+counts wire octets: label octets plus one dot between labels.
+
+The SOA RNAME encodes a mailbox ([RFC 1035 section
+8](https://www.rfc-editor.org/rfc/rfc1035#section-8)): its first label is the
+local part, which may hold dots, and the rest is the domain. The mailbox
+field joins them with `@`.
+
+When a name cannot be read (a compression pointer that loops, [RFC 1035
+section 4.1.4](https://www.rfc-editor.org/rfc/rfc1035#section-4.1.4), or a
+name over the 255-octet limit of section 3.1), the name field shows a
+placeholder in angle brackets. The placeholder is not a name, so the name
+length and label count fields are absent.
+
+In `-T fields` output each backslash is doubled again, so `a\.b` prints as
+`a\\.b`.
+
+| Case | Expected result |
+| --- | --- |
+| `dns-label-text/summary` | Frames 1 and 6 query the labels `a.b` and `c`: `a\.b.c`. Frame 2 queries the one label `a\.b` (four octets: `a`, backslash, dot, `b`): `a\\\.b`. Frame 6 is frame 1 with Ethernet padding. Frame 7, a root query, is unchanged. |
+| `dns-label-text/dns-fields` | Frame 1: `a\.b.c`, 5 octets, 2 labels. Frame 2: `a\\\.b`, 4 octets, 1 label. Frame 3 is an SOA answer whose RNAME labels are `john.doe`, `example` and `com`: RNAME `john\.doe.example.com`, mailbox `john.doe@example.com`. Frame 5's name is a label followed by a pointer to its own offset: the loop placeholder, with no length or label count. Frame 6 repeats frame 1. Frame 7, `<Root>` with 0 octets and 0 labels, is unchanged. |
+| `dns-malformed/dns-fields` | Frame 6's name is a pointer to its own offset, and frame 7's name is four 63-octet labels and the root, 257 octets. Both show their placeholder with no length or label count. |
+| `xml-escape/pdml-escape` | The query name is one 9-octet label: `a`, backslash, `b`, 0x01, `c`, 0x1b, `d`, 0x7f, `e`. The backslash is quoted, giving `a\\b\001c\033d\177e` in the `dns.qry.name` and `dns.resp.name` lines the case compares. The stored output is the golden with only those two lines changed. |
+
 ## Relay agent Flags suboption
 
 The Flags suboption of the relay agent information option is one octet

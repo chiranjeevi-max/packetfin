@@ -1,0 +1,7 @@
+1	0x0060	a.b.c	5	3				
+2	0x0061	a\\.b	4	2				
+3	0x0062				example.com	ns1.example.com	john.doe.example.com	john@doe.example.com
+4	0x0063							
+5	0x0064	<Name contains a pointer that loops>	36	1				
+6	0x0060	a.b.c	5	3				
+7	0x0065	<Root>	0	0				

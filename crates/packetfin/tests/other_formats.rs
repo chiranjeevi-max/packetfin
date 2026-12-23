@@ -313,7 +313,7 @@ fn ek_comment_and_data_layers_match_golden_output() {
         Suite::EkLayer(layer) => Some(layer),
         _ => None,
     });
-    for (fixture, case, layer) in cases {
+    for (fixture, case, name) in cases {
         let (fixture_name, case_id) = (fixture.name, case.id);
         let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
         let run = run(&args);
@@ -327,17 +327,20 @@ fn ek_comment_and_data_layers_match_golden_output() {
         assert_eq!(status_code(run.status), Some(0));
         let observed = String::from_utf8_lossy(&run.stdout);
         let stored = String::from_utf8_lossy(&expected.stdout);
-        let observed_document = observed.lines().nth(1).unwrap_or_default();
-        let stored_document = stored.lines().nth(1).unwrap_or_default();
+        let observed_document = Json::parse(observed.lines().nth(1).unwrap_or_default());
+        let stored_document = Json::parse(stored.lines().nth(1).unwrap_or_default());
         assert_eq!(
-            layer_keys(&Json::parse(observed_document)),
-            layer_keys(&Json::parse(stored_document)),
+            layer_keys(&observed_document),
+            layer_keys(&stored_document),
             "{case_id}: layer set differs"
         );
+        // Parsed, so the reference writer's key order does not count.
+        let stored_layer = layer(&stored_document, name);
+        assert!(stored_layer.is_some(), "{case_id}: no stored {name} layer");
         assert_eq!(
-            extract_object(observed_document, layer),
-            extract_object(stored_document, layer),
-            "{case_id}: {layer} differs"
+            layer(&observed_document, name),
+            stored_layer,
+            "{case_id}: {name} differs"
         );
         compared += 1;
     }

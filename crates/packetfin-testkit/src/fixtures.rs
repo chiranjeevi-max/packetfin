@@ -29227,6 +29227,22 @@ const DHCP_OPTION_82_CASE_SPECS: &[CaseSpec] = &[
             "{fixture}",
         ],
     },
+    // Frame 3's suboption 7 declares more octets than the option holds, so
+    // its raw value is the invalid-length marker, as in JSON and PDML.
+    CaseSpec {
+        id: "ek-x-raw-short",
+        suite: Suite::EkLayer("dhcp"),
+        args: &[
+            "-n",
+            "-x",
+            "-T",
+            "ek",
+            "-Y",
+            "frame.number == 3",
+            "-r",
+            "{fixture}",
+        ],
+    },
 ];
 
 const DHCP_OVERLOAD_CASE_SPECS: &[CaseSpec] = &[

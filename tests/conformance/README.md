@@ -130,3 +130,16 @@ outermost first. When nothing inside the layer decodes, the columns are
 | Case | Expected result |
 | --- | --- |
 | `geneve-tunnel/summary` | Frame 3 declares 8 option octets and captures 4; frame 5 ends inside the VNI. Both read `Geneve` and `Encapsulated Transparent Ethernet bridging[Malformed Packet]`. Frame 4's Protocol Type 0x1234 is not decoded: `Geneve`, `Encapsulated 0x1234 (unknown)`. Frame 10 carries 10 octets of an inner Ethernet header: `Geneve/Ethernet`, `Encapsulated Transparent Ethernet bridging[Malformed Packet]`. The frames with a decoded inner protocol are unchanged, among them frame 11, Geneve inside Geneve: `Geneve/Geneve/ICMP`, each layer's caption in turn before the ICMP Info. |
+
+## Following HTTP without reassembly
+
+With TCP reassembly off, each segment is decoded on its own. The follow
+output shows every HTTP byte once, in the segment that carried it: a header
+section is one record and the body bytes in its segment another ([RFC 9112
+section 6](https://www.rfc-editor.org/rfc/rfc9112#section-6)). A body that
+arrives in a later segment is a record there, and no record is printed for
+bytes that are not present.
+
+| Case | Expected result |
+| --- | --- |
+| `follow-http/follow-http-no-desegment` | Frame 5 carries a response header section with `Content-Length: 5` and frame 6 its body `hello`, followed as a 38-byte and a 5-byte record. Frames 10 and 13 carry chunked header sections whose chunks arrive in frames 11 and 14; their records follow each header directly, with no empty record between. |

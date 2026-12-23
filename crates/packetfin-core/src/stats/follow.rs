@@ -997,8 +997,9 @@ fn opens_message_head(bytes: &[u8]) -> bool {
 /// Split one un-reassembled HTTP segment into follow records.
 ///
 /// With `tcp.desegment_tcp_streams` disabled the dissector sees one segment
-/// at a time. A request segment is queued whole, while a response header
-/// queues the header and an empty body when the framing announces one. A
+/// at a time. Each header section is a record, and the body bytes its
+/// segment carries are another; a body that arrives in a later segment is
+/// queued there, so every byte is followed once and no record is empty. A
 /// segment or remainder that opens with neither a start line nor a field
 /// line is file data and queues unchanged. Pipelined start lines are
 /// still separate records, and the body bounds come from the shared
@@ -1066,11 +1067,8 @@ fn split_http_segments(
         }
         let body = rest.get(header_length..).unwrap_or_default();
         if body.is_empty() {
-            if announces_body(plan) {
-                // Without reassembly the tap queues an empty body when a
-                // header announces one but its body is in another segment.
-                records.push(Vec::new());
-            }
+            // A body announced here arrives in a later segment, which queues
+            // it as file data; no record stands in for it now.
             break;
         }
         if plan == BodyPlan::Chunked {
@@ -1241,17 +1239,6 @@ fn note_http_message(header: &[u8], direction: u8, exchange: &mut Exchange) {
         && let Some(tail) = last_three(header)
     {
         exchange.tunnel_pending = Some(PendingTunnel { direction, tail });
-    }
-}
-
-/// Whether the header announces a body its segment does not carry.
-fn announces_body(plan: BodyPlan) -> bool {
-    match plan {
-        BodyPlan::Chunked => true,
-        BodyPlan::Fixed(length) => length > 0,
-        BodyPlan::Empty | BodyPlan::Tunnel | BodyPlan::InvalidLength | BodyPlan::CloseDelimited => {
-            false
-        }
     }
 }
 
@@ -1562,12 +1549,7 @@ DDDD"
             let records = unsegmented_records(&[(0, request), (1, header.as_bytes()), (1, body)]);
             assert_eq!(
                 records,
-                [
-                    (0, request.len()),
-                    (1, header.len()),
-                    (1, 0),
-                    (1, body.len())
-                ],
+                [(0, request.len()), (1, header.len()), (1, body.len())],
                 "{body:?}"
             );
         }
@@ -1580,6 +1562,36 @@ DDDD"
             ),
         ]);
         assert_eq!(records, [(0, request.len()), (1, 38), (1, 2), (1, 12)]);
+    }
+
+    #[test]
+    fn a_body_in_a_later_segment_queues_no_empty_record() {
+        // A header section whose body (RFC 9112 section 6) arrives in the
+        // next segment is one record and the body another: every byte is
+        // followed once, and no record stands for bytes that are not there.
+        let request = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        let fixed = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let chunks = b"5\r\nhello\r\n0\r\n\r\n";
+        let records = unsegmented_records(&[
+            (0, request),
+            (1, fixed),
+            (1, b"hello"),
+            (0, request),
+            (1, chunked),
+            (1, chunks),
+        ]);
+        assert_eq!(
+            records,
+            [
+                (0, request.len()),
+                (1, fixed.len()),
+                (1, 5),
+                (0, request.len()),
+                (1, chunked.len()),
+                (1, chunks.len())
+            ]
+        );
     }
 
     #[test]
@@ -1605,7 +1617,6 @@ DDDD"
                 records,
                 [
                     (0, post.len()),
-                    (0, 0),
                     (0, body.len()),
                     (1, 38),
                     (1, 2),
@@ -1634,10 +1645,7 @@ DDDD"
             (1, b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n"),
             (1, b"Key: v\n\nmore"),
         ]);
-        assert_eq!(
-            records,
-            [(0, request.len()), (1, 39), (1, 0), (1, 8), (1, 4)]
-        );
+        assert_eq!(records, [(0, request.len()), (1, 39), (1, 8), (1, 4)]);
         // A cut before a field line's CRLF leaves the one leading CRLF that
         // is ignored before a message head (RFC 9112 section 2.2).
         let records = unsegmented_records(&[
@@ -1650,10 +1658,7 @@ DDDD"
             (1, b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n"),
             (1, b"\r\nKey: v\r\n\r\nmore"),
         ]);
-        assert_eq!(
-            records,
-            [(0, request.len()), (1, 39), (1, 0), (1, 12), (1, 4)]
-        );
+        assert_eq!(records, [(0, request.len()), (1, 39), (1, 12), (1, 4)]);
         // A cut between CR and LF leaves a bare LF, which is not ignored.
         let records = unsegmented_records(&[
             (0, b"POST /x HTTP/1.1\r\nHost: h\r"),

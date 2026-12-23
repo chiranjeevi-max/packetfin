@@ -58,6 +58,9 @@ const CASES: &[Expectation] = expectations! {
     "RFC 8926 section 3.4 protocol type of each Geneve layer" => [
         "geneve-tunnel/summary.stdout",
     ],
+    "RFC 9112 section 6 message body, each byte once" => [
+        "follow-http/follow-http-no-desegment.stdout",
+    ],
 };
 
 /// The reviewed expectation for one case's stdout, by `fixture/case.stdout`.

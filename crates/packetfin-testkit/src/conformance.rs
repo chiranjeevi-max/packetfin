@@ -55,6 +55,9 @@ const CASES: &[Expectation] = expectations! {
         "dhcp-option-82/json-tree.stdout",
         "dhcp-option-82/pdml-tree.stdout",
     ],
+    "RFC 8926 section 3.4 protocol type of each Geneve layer" => [
+        "geneve-tunnel/summary.stdout",
+    ],
 };
 
 /// The reviewed expectation for one case's stdout, by `fixture/case.stdout`.

@@ -22722,6 +22722,17 @@ fn build_geneve_tunnel() -> Result<Vec<u8>, String> {
     padded.extend_from_slice(&[0, 0, 0, 0]);
     frames.push(padded);
 
+    // The inner Ethernet header is cut after ten of its fourteen octets.
+    let inner = tunnel_ethernet_ipv4_icmp()?;
+    let cut = inner
+        .get(..10)
+        .ok_or_else(|| "inner Ethernet frame is shorter than ten octets".to_string())?;
+    frames.push(geneve_frame(0x00, 0, 0x6558, 200, cut)?);
+
+    // A Geneve datagram carried inside another one.
+    let nested = geneve_frame(0x00, 0, 0x6558, 201, &inner)?;
+    frames.push(geneve_frame(0x00, 0, 0x6558, 200, &nested)?);
+
     link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
 }
 

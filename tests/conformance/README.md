@@ -116,3 +116,17 @@ sender meant as flags.
 | --- | --- |
 | `dhcp-option-82/detail-tree`, `json-tree`, `pdml-tree`, `ek-tree` | Frame 5's suboption 10 has length 2 and value `05 06`. Its Flags show `0... .... = Unicast flag: Broadcast` and `.000 0101 = Reserved flags: 0x05`, followed by the error `length isn't 1`, between the `length isn't 4` errors of suboptions 5 and 11. The EK entry is the golden with that one expert added. |
 | `dhcp-option-82/dhcp-fields` | Frame 5's `dhcp.bad_length` column has four occurrences, one for each of suboptions 4, 5, 10 and 11. |
+
+## Geneve columns
+
+A Geneve header's Protocol Type names the protocol that follows it ([RFC
+8926 section 3.4](https://www.rfc-editor.org/rfc/rfc8926#section-3.4)). Each
+Geneve layer that carries a decoded protocol puts `Geneve/` before the
+Protocol column and `Encapsulated <type>, ` before the Info column,
+outermost first. When nothing inside the layer decodes, the columns are
+`Geneve` and `Encapsulated <type>`, with no trailing separator; a
+`[Malformed Packet]` marker follows directly.
+
+| Case | Expected result |
+| --- | --- |
+| `geneve-tunnel/summary` | Frame 3 declares 8 option octets and captures 4; frame 5 ends inside the VNI. Both read `Geneve` and `Encapsulated Transparent Ethernet bridging[Malformed Packet]`. Frame 4's Protocol Type 0x1234 is not decoded: `Geneve`, `Encapsulated 0x1234 (unknown)`. Frame 10 carries 10 octets of an inner Ethernet header: `Geneve/Ethernet`, `Encapsulated Transparent Ethernet bridging[Malformed Packet]`. The frames with a decoded inner protocol are unchanged, among them frame 11, Geneve inside Geneve: `Geneve/Geneve/ICMP`, each layer's caption in turn before the ICMP Info. |

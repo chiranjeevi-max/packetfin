@@ -1046,10 +1046,8 @@ fn protocol_and_info(
                 protocol.push_str("ERSPAN");
                 info.push_str("ERSPAN:");
             }
-            "geneve" => {
-                protocol.push_str("Geneve");
-                info = encapsulated_info(top, "geneve.proto_type", false);
-            }
+            // `wrap_geneve_layers` names every Geneve layer, this one too.
+            "geneve" => {}
             "mpls" => {
                 protocol.push_str("MPLS");
                 info.push_str("MPLS Label Switched Packet");
@@ -1201,6 +1199,8 @@ fn protocol_and_info(
             }
         }
     }
+
+    wrap_geneve_layers(chain, &mut protocol, &mut info);
 
     // A capture cut short is not the same as malformed data. The summary
     // still reports a capture limit when a decoder needed bytes that were
@@ -1588,10 +1588,10 @@ fn sll_info(node: &Node) -> String {
 fn tunnel_caption(chain: &[&Node], eth_index: usize) -> Option<String> {
     let parent = chain.get(eth_index.checked_sub(1)?)?;
     match parent.protocol.filter_name {
-        "geneve" => Some(encapsulated_info(parent, "geneve.proto_type", false)),
+        // VXLAN has no caption; `wrap_geneve_layers` adds the Geneve one.
+        "geneve" | "vxlan" => Some(String::new()),
         "gre" => Some(encapsulated_info(parent, "gre.proto", true)),
         "erspan" => Some("ERSPAN:".to_string()),
-        "vxlan" => Some(String::new()),
         _ => None,
     }
 }
@@ -1630,6 +1630,32 @@ fn display_protocol(filter_name: &str) -> &'static str {
         "cflow" => "CFLOW",
         "snmp" => "SNMP",
         _ => "",
+    }
+}
+
+/// Wrap the columns of what each Geneve layer carries in that layer's
+/// name and caption, innermost layer first ([RFC 8926 section
+/// 3.4](https://www.rfc-editor.org/rfc/rfc8926#section-3.4)): `Geneve/ICMP`
+/// and `Encapsulated Transparent Ethernet bridging, Echo (ping) request ...`.
+/// A layer with nothing decoded inside it reads `Geneve` and its caption
+/// alone, with no separator.
+fn wrap_geneve_layers(chain: &[&Node], protocol: &mut String, info: &mut String) {
+    for layer in chain
+        .iter()
+        .rev()
+        .filter(|node| node.protocol.filter_name == "geneve")
+    {
+        *protocol = if protocol.is_empty() {
+            "Geneve".to_string()
+        } else {
+            format!("Geneve/{protocol}")
+        };
+        let caption = encapsulated_info(layer, "geneve.proto_type", false);
+        *info = match (caption.is_empty(), info.is_empty()) {
+            (true, _) => std::mem::take(info),
+            (false, true) => caption,
+            (false, false) => format!("{caption}, {info}"),
+        };
     }
 }
 

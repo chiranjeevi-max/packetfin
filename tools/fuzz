@@ -14,6 +14,11 @@
 # room for the fuzzer's own retained corpus, which is unrelated to the bytes
 # a single input makes the decoder hold.
 #
+# The committed corpus under fuzz/corpus/<target>, where a target has one,
+# holds named seeds and is only read. Inputs the fuzzer finds go to
+# fuzz/target/corpus/<target>, which is build output: later runs start from
+# it, and it is never committed.
+#
 # Exits 1 with an actionable message if cargo-fuzz is missing or the fuzz/
 # directory does not exist. Does not create an empty fuzz crate.
 
@@ -66,7 +71,15 @@ printf 'Fuzzing each target for %d seconds (minutes=%d, toolchain=%s)\n' \
 while IFS= read -r target; do
     [ -n "$target" ] || continue
     printf '\n==> fuzzing target: %s\n' "$target"
-    cargo "+$FUZZ_NIGHTLY" fuzz run "$target" -- \
+    found="fuzz/target/corpus/$target"
+    mkdir -p "$found"
+    # libFuzzer writes new inputs to the first corpus directory and stops
+    # at one that does not exist, so the seeds follow only when present.
+    corpora=("$found")
+    if [ -d "fuzz/corpus/$target" ]; then
+        corpora+=("fuzz/corpus/$target")
+    fi
+    cargo "+$FUZZ_NIGHTLY" fuzz run "$target" "${corpora[@]}" -- \
         -max_total_time="$max_total_time" -timeout=10 -rss_limit_mb=2048
 done <<< "$targets"
 

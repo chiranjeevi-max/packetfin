@@ -13358,6 +13358,12 @@ static FIXTURES: &[Fixture] = &[
         case_specs: &[STATS_IO_STAT_CASE_SPECS],
     },
     Fixture {
+        name: "stats-io-stat-rounded",
+        extension: "pcap",
+        builder: build_stats_io_stat_rounded,
+        case_specs: &[STATS_IO_STAT_ROUNDED_CASE_SPECS],
+    },
+    Fixture {
         name: "stats-conv",
         extension: "pcap",
         builder: build_stats_conv,
@@ -39431,6 +39437,53 @@ const STATS_IO_STAT_CASE_SPECS: &[CaseSpec] = &[
             "{fixture}",
         ],
     },
+    // The capture lasts 3 s, so the last 2 s interval spans 1 s and the
+    // last 0.7 s interval 0.2 s; LOAD divides by the time each spans.
+    CaseSpec {
+        id: "stats-io-stat-load-partial",
+        suite: Suite::Stats,
+        args: &[
+            "-n",
+            "-q",
+            "-z",
+            "io,stat,2,LOAD(frame.time_relative)frame.time_relative",
+            "-r",
+            "{fixture}",
+        ],
+    },
+    CaseSpec {
+        id: "stats-io-stat-load-fraction",
+        suite: Suite::Stats,
+        args: &[
+            "-n",
+            "-q",
+            "-z",
+            "io,stat,0.7,LOAD(frame.time_relative)frame.time_relative",
+            "-r",
+            "{fixture}",
+        ],
+    },
+];
+
+const STATS_IO_STAT_ROUNDED_CASE_SPECS: &[CaseSpec] = &[
+    CaseSpec {
+        id: "stats-io-stat-rounded",
+        suite: Suite::Stats,
+        args: &["-n", "-q", "-z", "io,stat,1", "-r", "{fixture}"],
+    },
+    // The last row runs from 3 s to the rounded 4 s, so LOAD divides by 1 s.
+    CaseSpec {
+        id: "stats-io-stat-rounded-load",
+        suite: Suite::Stats,
+        args: &[
+            "-n",
+            "-q",
+            "-z",
+            "io,stat,1,LOAD(frame.time_relative)frame.time_relative",
+            "-r",
+            "{fixture}",
+        ],
+    },
 ];
 
 const STATS_CONV_CASE_SPECS: &[CaseSpec] = &[
@@ -40834,17 +40887,29 @@ fn build_stats_phs() -> Result<Vec<u8>, String> {
 }
 
 fn build_stats_io_stat() -> Result<Vec<u8>, String> {
+    build_io_stat_frames(3, 0)
+}
+
+/// The same frames, with the last at 3.6 s: a whole-second table rounds the
+/// duration up to 4 s.
+fn build_stats_io_stat_rounded() -> Result<Vec<u8>, String> {
+    build_io_stat_frames(3, 600_000)
+}
+
+/// Five UDP frames at 0, 0.25, 1 and 2.5 s, and the last at `last_seconds`
+/// plus `last_micros`.
+fn build_io_stat_frames(last_seconds: u64, last_micros: u32) -> Result<Vec<u8>, String> {
     let mut file = pcap::Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
-    for (seconds, nanos, size) in [
+    for (seconds, micros, size) in [
         (0_u64, 0_u32, 10_usize),
         (0, 250_000, 20),
         (1, 0, 30),
         (2, 500_000, 40),
-        (3, 0, 50),
+        (last_seconds, last_micros, 50),
     ] {
         let payload = vec![0x40_u8; size];
         let frame = stats_udp4(SOURCE_ADDRESS, DESTINATION_ADDRESS, 1234, 5678, &payload)?;
-        file.push(Timestamp::new(TIMESTAMP_SECONDS + seconds, nanos), frame)?;
+        file.push(Timestamp::new(TIMESTAMP_SECONDS + seconds, micros), frame)?;
     }
     file.to_bytes()
 }

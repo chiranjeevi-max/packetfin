@@ -648,8 +648,10 @@ impl State {
         )?;
         write_column_header(output, borderlen, tabrow_w, invl_col_w, spec, &widths, self)?;
 
+        // A capture without elapsed time (no frames, or one timestamp) is one
+        // zero-length interval, so its totals still print as a row.
         let computed_rows = if interval == 0 || duration == 0 {
-            0
+            1
         } else {
             duration / interval + u64::from(!duration.is_multiple_of(interval))
         };
@@ -668,29 +670,32 @@ impl State {
         }
         let truncated = num_rows < computed_rows;
         let dur_w = time_width;
-        let mut row_start = 0_u64;
         for row_index in 0..num_rows {
             let last = row_index + 1 == num_rows;
-            let start = time_text(row_index.saturating_mul(interval), precision);
+            let row_start = row_index.saturating_mul(interval);
+            let start = time_text(row_start, precision);
             let end = if precision == 0 && last && !truncated {
                 "Dur".to_string()
             } else {
                 time_text((row_index + 1).saturating_mul(interval), precision)
             };
-            let _ = row_start;
-            row_start += interval;
             write!(output, "|{start:>dur_w$} <")?;
             write!(output, "> {end:<dur_w$}|")?;
+            // The final interval ends at the printed duration, rounded like
+            // its `Dur` label, so a rate over it divides by the width the
+            // row shows.
+            let remaining = duration.saturating_sub(row_start);
+            let span = if last && !truncated && remaining > 0 && remaining < interval {
+                remaining
+            } else {
+                interval
+            };
             for (index, column) in self.columns.iter().enumerate() {
                 let row = column
                     .rows
                     .get(usize::try_from(row_index).unwrap_or(usize::MAX));
-                let value = column_value(
-                    column,
-                    row,
-                    interval,
-                    widths.get(index).copied().unwrap_or(2),
-                );
+                let value =
+                    column_value(column, row, span, widths.get(index).copied().unwrap_or(2));
                 write!(output, " {value} |")?;
             }
             if tabrow_w < borderlen {
@@ -1080,11 +1085,13 @@ fn column_value(column: &Column, row: Option<&Row>, interval: u64, width: usize)
             if !relative {
                 return format!("{:>width$}", row.counter);
             }
-            if interval == 0 {
-                return format!("{:>width$}", 0);
-            }
-            let seconds = row.counter / interval;
-            let micros = (row.counter % interval).saturating_mul(1_000_000) / interval;
+            // A zero-length interval carries no load.
+            let seconds = row.counter.checked_div(interval).unwrap_or(0);
+            let micros = row
+                .counter
+                .checked_rem(interval)
+                .and_then(|rest| rest.saturating_mul(1_000_000).checked_div(interval))
+                .unwrap_or(0);
             format!(
                 "{:>mag$}.{:06}",
                 seconds,

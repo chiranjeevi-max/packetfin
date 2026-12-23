@@ -15,7 +15,7 @@ use crate::record_buffer::RecordBuffer;
 
 mod cell;
 
-use cell::{escape_value, escapes, fixed_values_may_contain, write_value};
+use cell::{escape_value, escapes, fixed_values_may_contain, reads_as_formula, write_value};
 
 /// Which occurrences of a repeated field are printed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +68,8 @@ pub struct FieldOutputOptions {
     /// Escape control characters, the backslash and the separator with
     /// C-style backslash sequences.
     pub escape: bool,
+    /// Prefix a value a spreadsheet would evaluate as a formula with `'`.
+    pub escape_formulas: bool,
 }
 
 impl Default for FieldOutputOptions {
@@ -80,6 +82,7 @@ impl Default for FieldOutputOptions {
             aggregator: b',',
             quote: Quote::None,
             escape: true,
+            escape_formulas: false,
         }
     }
 }
@@ -301,7 +304,15 @@ impl Formatter {
                         writer.write_all(&[quote])?;
                     }
                 } else {
-                    write_value(writer, &values.bytes, options.quote)?;
+                    // A spilled value is a byte rendering, which starts with a
+                    // hex digit and so never reads as a formula.
+                    let prefix: &[u8] =
+                        if options.escape_formulas && reads_as_formula(&values.bytes) {
+                            b"'"
+                        } else {
+                            b""
+                        };
+                    write_value(writer, prefix, &values.bytes, options.quote)?;
                 }
             }
         }

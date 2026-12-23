@@ -149,6 +149,30 @@ macro_rules! field_output_args {
 }
 
 const SUMMARY_ARGS: &[&str] = &["-n", "-r", "{fixture}"];
+
+/// `-E escape_formulas` alone and with each quoting style.
+const FIELD_FORMULAS_CASE_SPECS: &[CaseSpec] = &[
+    CaseSpec {
+        id: "field-escape-formulas",
+        suite: Suite::Fields,
+        args: field_output_args!("-E", "escape_formulas=y"),
+    },
+    CaseSpec {
+        id: "field-escape-formulas-off",
+        suite: Suite::Fields,
+        args: field_output_args!("-E", "escape_formulas=n"),
+    },
+    CaseSpec {
+        id: "field-escape-formulas-quote-double",
+        suite: Suite::Fields,
+        args: field_output_args!("-E", "escape_formulas=y", "-E", "quote=d"),
+    },
+    CaseSpec {
+        id: "field-escape-formulas-quote-single",
+        suite: Suite::Fields,
+        args: field_output_args!("-E", "escape_formulas=y", "-E", "quote=s"),
+    },
+];
 const FRAME_FIELDS_ARGS: &[&str] = &[
     "-n",
     "-T",
@@ -11661,6 +11685,12 @@ static FIXTURES: &[Fixture] = &[
         case_specs: &[REWRITE_TRUNCATED_CASE_SPECS],
     },
     Fixture {
+        name: "field-formulas",
+        extension: "pcapng",
+        builder: build_field_formulas,
+        case_specs: &[FIELD_FORMULAS_CASE_SPECS],
+    },
+    Fixture {
         name: "field-output",
         extension: "pcapng",
         builder: build_field_output,
@@ -15920,6 +15950,38 @@ fn build_rewrite_comments() -> Result<Vec<u8>, String> {
         pcapng::EnhancedPacket::new(interface, Timestamp::new(TIMESTAMP_SECONDS + 1, 1), frame)
             .comment("short"),
     )?;
+    file.to_bytes()
+}
+
+/// Interface names that a spreadsheet would read as formulas, and names
+/// that only resemble them.
+fn build_field_formulas() -> Result<Vec<u8>, String> {
+    let frame = ethernet_ipv4_udp()?;
+    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
+    for (index, name) in [
+        "=1+2",
+        "+plus",
+        "-minus",
+        "@at",
+        "  =spaced",
+        "a=b",
+        "'quoted",
+        "plain",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let interface = file.add_interface(
+            pcapng::Interface::ethernet()
+                .with_name(name)
+                .with_timestamp_resolution(TimestampResolution::Microsecond),
+        )?;
+        file.add_enhanced_packet(pcapng::EnhancedPacket::new(
+            interface,
+            Timestamp::new(TIMESTAMP_SECONDS + index as u64, 0),
+            frame.clone(),
+        ))?;
+    }
     file.to_bytes()
 }
 

@@ -14,7 +14,7 @@ use quote::ToTokens;
 #[test]
 fn fixture_registry_has_unique_names() {
     let fixtures = fixtures::all();
-    assert_eq!(fixtures.len(), 310);
+    assert_eq!(fixtures.len(), 311);
     let mut names = HashSet::new();
     for fixture in fixtures {
         assert!(

@@ -1,5 +1,6 @@
-//! One field value as a `-T fields` cell: the backslash escapes and the
-//! quoting of `-E quote`.
+//! One field value as a `-T fields` cell: the backslash escapes, the
+//! spreadsheet formula guard of `-E escape_formulas` and the quoting of
+//! `-E quote`.
 
 use std::io::{self, Write};
 
@@ -112,19 +113,37 @@ fn push_escaped_byte(out: &mut Vec<u8>, byte: u8, options: &FieldOutputOptions) 
     out.push(byte);
 }
 
-/// Write one field value, duplicating any quote byte it contains.
-pub(super) fn write_value(writer: &mut impl Write, bytes: &[u8], quote: Quote) -> io::Result<()> {
+/// Whether a spreadsheet would evaluate a cell as a formula: its first
+/// byte after any leading spaces is `=`, `+`, `-` or `@`. The check covers
+/// the whole cell, so only its first occurrence counts.
+pub(super) fn reads_as_formula(cell: &[u8]) -> bool {
+    cell.iter()
+        .find(|&&byte| byte != b' ')
+        .is_some_and(|byte| matches!(byte, b'=' | b'+' | b'-' | b'@'))
+}
+
+/// Write one field value after `prefix`, duplicating any quote byte either
+/// contains, so a prefix sits inside the quotes.
+pub(super) fn write_value(
+    writer: &mut impl Write,
+    prefix: &[u8],
+    bytes: &[u8],
+    quote: Quote,
+) -> io::Result<()> {
     let Some(quote) = quote.byte() else {
+        writer.write_all(prefix)?;
         return writer.write_all(bytes);
     };
     writer.write_all(&[quote])?;
-    let mut parts = bytes.split(|&byte| byte == quote);
-    if let Some(first) = parts.next() {
-        writer.write_all(first)?;
-    }
-    for part in parts {
-        writer.write_all(&[quote, quote])?;
-        writer.write_all(part)?;
+    for text in [prefix, bytes] {
+        let mut parts = text.split(|&byte| byte == quote);
+        if let Some(first) = parts.next() {
+            writer.write_all(first)?;
+        }
+        for part in parts {
+            writer.write_all(&[quote, quote])?;
+            writer.write_all(part)?;
+        }
     }
     writer.write_all(&[quote])
 }
@@ -133,7 +152,9 @@ pub(super) fn write_value(writer: &mut impl Write, bytes: &[u8], quote: Quote) -
 mod tests {
     use packetfin_core::Value;
 
-    use super::{FieldOutputOptions, escapes, fixed_values_may_contain};
+    use super::{
+        FieldOutputOptions, Quote, escapes, fixed_values_may_contain, reads_as_formula, write_value,
+    };
 
     #[test]
     fn fixed_value_renderings_only_need_scans_for_listed_separators() {
@@ -201,5 +222,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn formula_cells_are_recognised_by_their_first_byte() {
+        for cell in [&b"=1+2"[..], b"+a", b"-1", b"@sum", b"  =x"] {
+            assert!(reads_as_formula(cell), "{cell:?}");
+        }
+        for cell in [&b""[..], b"   ", b"a=b", b"'=x", b"0x0d", b"1,-2"] {
+            assert!(!reads_as_formula(cell), "{cell:?}");
+        }
+    }
+
+    #[test]
+    fn a_formula_prefix_sits_inside_the_quotes() -> std::io::Result<()> {
+        let mut out = Vec::new();
+        write_value(&mut out, b"'", b"=a'b", Quote::Single)?;
+        assert_eq!(out, b"'''=a''b'");
+        out.clear();
+        write_value(&mut out, b"'", b"=a\"b", Quote::Double)?;
+        assert_eq!(out, b"\"'=a\"\"b\"");
+        out.clear();
+        write_value(&mut out, b"'", b"=a", Quote::None)?;
+        assert_eq!(out, b"'=a");
+        Ok(())
     }
 }

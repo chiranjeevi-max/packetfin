@@ -2512,6 +2512,7 @@ fn apply_field_output_option(value: &[u8], options: &mut FieldOutputOptions) -> 
             };
         }
         b"escape" => options.escape = field_output_switch(setting)?,
+        b"escape_formulas" => options.escape_formulas = field_output_switch(setting)?,
         _ => {
             return Err(format!(
                 "unknown -E option: {}",
@@ -3380,6 +3381,10 @@ pub fn print_help() {
     let _ = writeln!(handle, "                  bom=y|n, header=y|n, escape=y|n,");
     let _ = writeln!(
         handle,
+        "                  escape_formulas=y|n (prefix ' before =, +, -, @),",
+    );
+    let _ = writeln!(
+        handle,
         "                  separator=/t|/s|CHAR, aggregator=CHAR|/s,"
     );
     let _ = writeln!(handle, "                  occurrence=f|l|a, quote=d|s|n.");
@@ -3745,6 +3750,7 @@ mod tests {
             "-Eaggregator=/s",
             "-E",
             "escape=n",
+            "-Eescape_formulas=yes",
         ]);
         assert!(options.output.header);
         assert_eq!(options.output.separator, b',');
@@ -3752,6 +3758,8 @@ mod tests {
         assert_eq!(options.output.occurrence, Occurrence::Last);
         assert_eq!(options.output.aggregator, b' ');
         assert!(!options.output.escape);
+        assert!(options.output.escape_formulas);
+        assert!(!with_options(&[]).output.escape_formulas);
     }
 
     #[test]

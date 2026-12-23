@@ -30,7 +30,7 @@ It is built for captures you don't trust. A malformed or hostile capture should 
 - Read pcap and pcapng files, or standard input with `-r -`.
 - Read gzip, zstd and lz4 compressed captures. Packetfin detects compression from the file contents, so pipes work too.
 - Capture live traffic on macOS and Linux through libpcap. Windows builds use Npcap but haven't been tested on Windows yet.
-- Write pcap, pcapng or nanosecond pcap files, optionally compressed with gzip or lz4, with ring buffers (`-b`), autostop conditions (`-a`) and capture comments.
+- Write pcap, pcapng or nanosecond pcap files, optionally compressed with gzip, lz4 or zstd, with ring buffers (`-b`), autostop conditions (`-a`) and capture comments.
 
 **Protocols**
 

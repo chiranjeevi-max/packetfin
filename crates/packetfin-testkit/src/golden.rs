@@ -414,8 +414,8 @@ fn compare_stream(
 
 /// Decompress a capture stream and normalise implementation-specific bytes.
 ///
-/// gzip and lz4 output is stored decompressed because the compressed frame
-/// bytes are encoder-specific. A pcapng stream then gets its `shb_userappl`
+/// gzip, lz4 and zstd output is stored decompressed because the compressed
+/// frame bytes are encoder-specific. A pcapng stream then gets its `shb_userappl`
 /// values replaced and its name-resolution block bodies canonicalised; pcap
 /// bytes are returned unchanged.
 pub fn normalize_capture(bytes: &[u8]) -> Vec<u8> {
@@ -423,7 +423,8 @@ pub fn normalize_capture(bytes: &[u8]) -> Vec<u8> {
     normalize_pcapng(&decompressed).unwrap_or(decompressed)
 }
 
-/// Decode gzip or lz4 framing, leaving every other byte stream unchanged.
+/// Decode gzip, lz4 or zstd framing, leaving every other byte stream
+/// unchanged.
 fn decompress_capture(bytes: &[u8]) -> Vec<u8> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
@@ -441,8 +442,23 @@ fn decompress_capture(bytes: &[u8]) -> Vec<u8> {
         {
             return out;
         }
+    } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        && let Some(out) = decompress_zstd_frames(bytes)
+    {
+        return out;
     }
     bytes.to_vec()
+}
+
+/// Decode every concatenated zstd frame (RFC 8878 section 3.1).
+fn decompress_zstd_frames(mut bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    while !bytes.is_empty() {
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(bytes).ok()?;
+        decoder.read_to_end(&mut out).ok()?;
+        bytes = decoder.into_inner();
+    }
+    Some(out)
 }
 
 /// Replace the implementation-specific pcapng bytes both writers may choose.

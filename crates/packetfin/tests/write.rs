@@ -204,12 +204,94 @@ fn unknown_compression_mode_exits_zero_without_a_file() {
 }
 
 #[test]
-fn zstd_compression_and_extension_exit_one() {
+fn a_zstd_capture_reads_back_like_its_source() {
+    // The written stream is zstd frames (RFC 8878), selected by the option
+    // or the `.zst` extension, and the reader decodes it to the same packets.
     let capture = fixture("rewrite-basic.pcap");
-    let run = invoke(&["-n", "-r", &capture, "--compress", "zstd", "-w", "/tmp/x"]);
-    assert_eq!(run.status.code(), Some(1));
-    let run = invoke(&["-n", "-r", &capture, "-w", "/tmp/x.zst"]);
-    assert_eq!(run.status.code(), Some(1));
+    let directory = scratch("zstd-read-back");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let source = invoke(&["-n", "-r", &capture]);
+    for (name, extra) in [
+        ("by-extension.pcapng.zst", &[][..]),
+        ("by-option.pcapng", &["--compress", "zstd"][..]),
+    ] {
+        let output = directory.join(name);
+        let path = must_some(output.to_str(), "utf-8 path");
+        let mut args = vec!["-n", "-r", capture.as_str()];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["-w", path]);
+        let run = invoke(&args);
+        assert_eq!(run.status.code(), Some(0), "{name}");
+        let written = must(fs::read(&output), "written capture");
+        assert_eq!(
+            written.get(..4),
+            Some(&[0x28, 0xb5, 0x2f, 0xfd][..]),
+            "{name}"
+        );
+        let read_back = invoke(&["-n", "-r", path]);
+        assert_eq!(read_back.status.code(), Some(0), "{name}");
+        assert_eq!(read_back.stdout, source.stdout, "{name}");
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_zstd_capture_of_several_frames_reads_back_byte_for_byte() {
+    // The writer cuts its output into zstd frames of at most 1 MiB, so a
+    // capture of about 2.3 MB spans several frames (RFC 8878 section 3.1).
+    // Payloads come from a xorshift generator, so they do not compress away.
+    let directory = scratch("zstd-frames");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let mut input = pcap::Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    for index in 0..1500_u32 {
+        let mut frame = Vec::with_capacity(1514);
+        while frame.len() < 1514 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            frame.extend_from_slice(&state.to_le_bytes());
+        }
+        frame.truncate(1514);
+        must(
+            input.push(Timestamp::new(1_700_000_000, index), frame),
+            "pcap frame",
+        );
+    }
+    let source = directory.join("source.pcap");
+    must(
+        fs::write(&source, must(input.to_bytes(), "pcap bytes")),
+        "source capture",
+    );
+    let path = |name: &str| must_some(directory.join(name).to_str(), "utf-8 path").to_string();
+    let (source, plain, compressed, again) = (
+        path("source.pcap"),
+        path("plain.pcap"),
+        path("written.pcap.zst"),
+        path("again.pcap"),
+    );
+    for (from, to) in [
+        (&source, &plain),
+        (&source, &compressed),
+        (&compressed, &again),
+    ] {
+        let run = invoke(&["-n", "-r", from, "-F", "pcap", "-w", to]);
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{from} -> {to}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+    let written = must(fs::read(&compressed), "zstd capture");
+    assert_eq!(written.get(..4), Some(&[0x28, 0xb5, 0x2f, 0xfd][..]));
+    let plain = must(fs::read(&plain), "plain capture");
+    assert!(plain.len() > 2 * 1024 * 1024, "{} octets", plain.len());
+    assert!(
+        must(fs::read(&again), "read-back capture") == plain,
+        "the zstd capture read back differently"
+    );
+    let _ = fs::remove_dir_all(&directory);
 }
 
 #[test]

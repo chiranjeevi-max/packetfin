@@ -771,6 +771,18 @@ fn gzip_and_lz4_output_is_deterministic_and_counts_logical_bytes() -> Result<(),
         .read_to_end(&mut decoded)
         .map_err(|error| error.to_string())?;
     assert_eq!(decoded, plain);
+
+    let (zstd_one, zstd_logical) = compressed(Compression::Zstd)?;
+    let (zstd_two, _) = compressed(Compression::Zstd)?;
+    assert_eq!(zstd_one, zstd_two);
+    assert_eq!(zstd_logical, plain.len() as u64);
+    assert_eq!(zstd_one.get(..4), Some(&[0x28, 0xb5, 0x2f, 0xfd][..]));
+    let mut decoded = Vec::new();
+    ruzstd::decoding::StreamingDecoder::new(zstd_one.as_slice())
+        .map_err(|error| error.to_string())?
+        .read_to_end(&mut decoded)
+        .map_err(|error| error.to_string())?;
+    assert_eq!(decoded, plain);
     Ok(())
 }
 
@@ -1306,7 +1318,12 @@ fn pcap_output_copies_classic_source_snaplen() -> Result<(), String> {
 
 #[test]
 fn compressed_sinks_flush_a_buffered_writer() -> Result<(), String> {
-    for compression in [Compression::None, Compression::Gzip, Compression::Lz4] {
+    for compression in [
+        Compression::None,
+        Compression::Gzip,
+        Compression::Lz4,
+        Compression::Zstd,
+    ] {
         let mut writer = CaptureWriter::new(
             BufWriter::with_capacity(8_192, Vec::new()),
             WriterOptions {
@@ -1344,7 +1361,7 @@ fn compressed_sinks_flush_a_buffered_writer() -> Result<(), String> {
 
 #[test]
 fn compressed_sinks_report_flush_failures() -> Result<(), String> {
-    for compression in [Compression::Gzip, Compression::Lz4] {
+    for compression in [Compression::Gzip, Compression::Lz4, Compression::Zstd] {
         let mut writer = CaptureWriter::new(
             FlushFailure,
             WriterOptions {

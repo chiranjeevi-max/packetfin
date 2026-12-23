@@ -424,6 +424,7 @@ dependencies = [
  "md-5",
  "proc-macro2",
  "quote",
+ "ruzstd",
  "sha1",
  "sha2",
  "syn",

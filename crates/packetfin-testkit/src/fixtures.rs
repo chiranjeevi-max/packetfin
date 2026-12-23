@@ -2088,6 +2088,24 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
         args: &["-n", "-r", "{fixture}", "-w", "{output}.lz4"],
     },
     CaseSpec {
+        id: "write-zstd",
+        suite: Suite::Write(&[]),
+        args: &["-n", "-r", "{fixture}", "-w", "{output}.zst"],
+    },
+    CaseSpec {
+        id: "write-explicit-zstd",
+        suite: Suite::Write(&[]),
+        args: &[
+            "-n",
+            "-r",
+            "{fixture}",
+            "--compress",
+            "zstd",
+            "-w",
+            "{output}",
+        ],
+    },
+    CaseSpec {
         id: "write-explicit-gzip",
         suite: Suite::Write(&[]),
         args: &[
@@ -2257,6 +2275,20 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
         ],
     },
     CaseSpec {
+        id: "write-stdout-zstd",
+        suite: Suite::Write(&[]),
+        args: &[
+            "-n",
+            "-r",
+            "{fixture}",
+            "-q",
+            "--compress",
+            "zstd",
+            "-w",
+            "-",
+        ],
+    },
+    CaseSpec {
         id: "write-two-pass",
         suite: Suite::Write(&[]),
         args: &[
@@ -2385,24 +2417,6 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
         id: "write-fail-stdout-print",
         suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "-", "-P"],
-    },
-    CaseSpec {
-        id: "write-fail-zst",
-        suite: Suite::Write(&[]),
-        args: &["-n", "-r", "{fixture}", "-w", "{scratch}.zst"],
-    },
-    CaseSpec {
-        id: "write-fail-zstd",
-        suite: Suite::Write(&[]),
-        args: &[
-            "-n",
-            "-r",
-            "{fixture}",
-            "--compress",
-            "zstd",
-            "-w",
-            "{scratch}",
-        ],
     },
     CaseSpec {
         id: "write-fail-compress-unknown",

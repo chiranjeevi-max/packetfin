@@ -2690,7 +2690,6 @@ fn output_format_from_os(value: &OsStr) -> Result<OutputFormat, String> {
 /// Map a `--compress` value to a sink compression.
 ///
 /// An unknown name prints a diagnostic and exits 0 without creating a file.
-/// zstd is a hard error because Packetfin does not write it.
 fn compression_from_os(value: &OsStr) -> Result<Compression, Action> {
     let Some(value) = value.to_str() else {
         return Err(Action::Error(
@@ -2700,11 +2699,9 @@ fn compression_from_os(value: &OsStr) -> Result<Compression, Action> {
     match value {
         "gzip" => Ok(Compression::Gzip),
         "lz4" => Ok(Compression::Lz4),
-        "zstd" => Err(Action::Error(
-            "output files can't be written as zstd compressed".to_string(),
-        )),
+        "zstd" => Ok(Compression::Zstd),
         _ => Err(Action::ExitZero(format!(
-            "\"{value}\" isn't a valid output compression mode; use gzip or lz4"
+            "\"{value}\" isn't a valid output compression mode; use gzip, lz4 or zstd"
         ))),
     }
 }
@@ -2997,9 +2994,7 @@ fn output_extension_compression(path: Option<&Path>) -> Result<Compression, Acti
     } else if name.ends_with(".lz4") {
         Ok(Compression::Lz4)
     } else if name.ends_with(".zst") {
-        Err(Action::Error(
-            "output files can't be written as zstd compressed".to_string(),
-        ))
+        Ok(Compression::Zstd)
     } else {
         Ok(Compression::None)
     }
@@ -3295,10 +3290,10 @@ pub fn print_help() {
         handle,
         "  -F TYPE         Output format: pcap, pcapng or nsecpcap."
     );
-    let _ = writeln!(handle, "  --compress gzip|lz4");
+    let _ = writeln!(handle, "  --compress gzip|lz4|zstd");
     let _ = writeln!(
         handle,
-        "                  Compress the output; .gz and .lz4 select it too."
+        "                  Compress the output; .gz, .lz4 and .zst select it too."
     );
     let _ = writeln!(handle, "  --capture-comment TEXT");
     let _ = writeln!(
@@ -4202,14 +4197,10 @@ mod tests {
         assert_eq!(options.write.compression, super::Compression::None);
         let options = with_options(&["-w", "out.gz", "--compress", "lz4"]);
         assert_eq!(options.write.compression, super::Compression::Lz4);
-        assert!(matches!(
-            parse(&["-r", "capture.pcap", "-w", "out.zst"]),
-            Action::Error(_)
-        ));
-        assert!(matches!(
-            parse(&["-r", "capture.pcap", "--compress", "zstd"]),
-            Action::Error(_)
-        ));
+        let options = with_options(&["-w", "out.zst"]);
+        assert_eq!(options.write.compression, super::Compression::Zstd);
+        let options = with_options(&["-w", "out.pcap", "--compress", "zstd"]);
+        assert_eq!(options.write.compression, super::Compression::Zstd);
         assert!(matches!(
             parse(&["-r", "capture.pcap", "--compress", "NOPE"]),
             Action::ExitZero(_)

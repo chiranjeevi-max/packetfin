@@ -415,9 +415,9 @@ fn compare_stream(
 /// Decompress a capture stream and normalise implementation-specific bytes.
 ///
 /// gzip, lz4 and zstd output is stored decompressed because the compressed
-/// frame bytes are encoder-specific. A pcapng stream then gets its `shb_userappl`
-/// values replaced and its name-resolution block bodies canonicalised; pcap
-/// bytes are returned unchanged.
+/// frame bytes are encoder-specific. A pcapng stream then gets its
+/// `shb_userappl` values replaced and its name-resolution block bodies
+/// canonicalised; pcap bytes are returned unchanged.
 pub fn normalize_capture(bytes: &[u8]) -> Vec<u8> {
     let decompressed = decompress_capture(bytes);
     normalize_pcapng(&decompressed).unwrap_or(decompressed)

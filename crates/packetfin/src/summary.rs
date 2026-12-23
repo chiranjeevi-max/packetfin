@@ -1759,13 +1759,8 @@ fn ipv4_info(node: &Node, forced_data: bool) -> String {
             ip_protocol_name(protocol)
         );
     }
-    if !is_registered_transport(protocol) && total > header {
-        return ip_protocol_label(protocol);
-    }
-    if !forced_data
-        && is_registered_transport(protocol)
-        && node.children.is_empty()
-        && total > header
+    if total > header
+        && (!is_registered_transport(protocol) || (!forced_data && node.children.is_empty()))
     {
         return ip_protocol_label(protocol);
     }

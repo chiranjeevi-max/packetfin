@@ -1,8 +1,8 @@
 # Registry provenance
 
-Packetfin's MAC and service-name tables are generated from the authoritative
-registries below by `tools/gen-names`. The generated Rust files record the same
-facts in their headers. Do not hand-edit them.
+Packetfin's MAC, service-name and IP protocol-number tables are generated from
+the authoritative registries below by `tools/gen-names`. The generated Rust
+files record the same facts in their headers. Do not hand-edit them.
 
 ## IEEE MA-L (OUI)
 

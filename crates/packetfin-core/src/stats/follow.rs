@@ -1068,7 +1068,7 @@ fn split_http_segments(
         let body = rest.get(header_length..).unwrap_or_default();
         if body.is_empty() {
             // A body announced here arrives in a later segment, which queues
-            // it as file data; no record stands in for it now.
+            // it as file data.
             break;
         }
         if plan == BodyPlan::Chunked {

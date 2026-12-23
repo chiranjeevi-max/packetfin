@@ -20,8 +20,7 @@ mod links;
 pub(crate) use links::apply_replay_links;
 
 use crate::decode::DecodeContext;
-use crate::fields::add_flag_bit;
-use crate::fields::{self, FieldDef};
+use crate::fields::{self, FieldDef, add_flag_bit};
 use crate::state::{
     BlockFragment, BlockOrigin, BlockStart, BodyFailure, BodyFragmentView, DataOutcome, Http2Data,
     Http2Key,
@@ -741,9 +740,11 @@ fn add_flag_fields(stream: &mut Field, kind: u8, bits: u8, base: usize) {
             &fields::HTTP2_FLAGS_UNUSED_PING,
             &[&fields::HTTP2_FLAGS_ACK_PING],
         ),
+        // RFC 9113 section 6.10: END_HEADERS is the only CONTINUATION flag,
+        // so 0x08 belongs to the unused bits, not PADDED.
         CONTINUATION => (
             &fields::HTTP2_FLAGS_UNUSED_CONTINUATION,
-            &[&fields::HTTP2_FLAGS_PADDED, &fields::HTTP2_FLAGS_EH],
+            &[&fields::HTTP2_FLAGS_EH],
         ),
         _ => (&fields::HTTP2_FLAGS_UNUSED, &[]),
     };
@@ -2637,6 +2638,44 @@ mod tests {
             synthesize_uri(&summary, &block).as_deref(),
             Some("http://www.example.com/")
         );
+    }
+
+    /// The first field named `abbrev` at or below `fields`, depth first.
+    fn find_field<'a>(fields: &'a [Field], abbrev: &str) -> Option<&'a Field> {
+        fields.iter().find_map(|field| {
+            if field.def.abbrev == abbrev {
+                Some(field)
+            } else {
+                find_field(&field.children, abbrev)
+            }
+        })
+    }
+
+    #[test]
+    fn continuation_flags_define_only_end_headers() {
+        let mut data = PREFACE.to_vec();
+        data.extend_from_slice(&frame_pdu(HEADERS, 0, 1, &[0x82, 0x86]));
+        data.extend_from_slice(&frame_pdu(
+            CONTINUATION,
+            FLAG_END_HEADERS | FLAG_PADDED,
+            1,
+            &[0x84],
+        ));
+        let (parent, _) = decode_payload(&data);
+        let continuation = parent
+            .children
+            .last()
+            .unwrap_or_else(|| unreachable!("the CONTINUATION frame node"));
+        let flags = find_field(&continuation.fields, "http2.flags")
+            .unwrap_or_else(|| unreachable!("the CONTINUATION flags"));
+        let names: Vec<&str> = flags.children.iter().map(|bit| bit.def.abbrev).collect();
+        assert_eq!(names, ["http2.flags.unused_continuation", "http2.flags.eh"]);
+        assert_eq!(flags.showname.as_deref(), Some("Flags: 0x0c, End Headers"));
+        let unused = flags
+            .children
+            .first()
+            .and_then(|bit| bit.showname.as_deref());
+        assert_eq!(unused, Some("0000 1.00 = Unused: 0x08"));
     }
 
     /// One frame's wire bytes, header and payload.

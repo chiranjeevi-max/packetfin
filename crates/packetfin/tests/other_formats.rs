@@ -334,7 +334,7 @@ fn ek_comment_and_data_layers_match_golden_output() {
             layer_keys(&stored_document),
             "{case_id}: layer set differs"
         );
-        // Parsed, so the reference writer's key order does not count.
+        // Parsed, so the golden's key order does not count.
         let stored_layer = layer(&stored_document, name);
         assert!(stored_layer.is_some(), "{case_id}: no stored {name} layer");
         assert_eq!(

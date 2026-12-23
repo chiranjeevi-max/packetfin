@@ -150,7 +150,8 @@ macro_rules! field_output_args {
 
 const SUMMARY_ARGS: &[&str] = &["-n", "-r", "{fixture}"];
 
-/// `-E escape_formulas` alone and with each quoting style.
+/// `-E escape_formulas` alone, with each quoting style, and unquoted with
+/// the apostrophe as separator, where the prefix is escaped like one.
 const FIELD_FORMULAS_CASE_SPECS: &[CaseSpec] = &[
     CaseSpec {
         id: "field-escape-formulas",
@@ -172,7 +173,13 @@ const FIELD_FORMULAS_CASE_SPECS: &[CaseSpec] = &[
         suite: Suite::Fields,
         args: field_output_args!("-E", "escape_formulas=y", "-E", "quote=s"),
     },
+    CaseSpec {
+        id: "field-escape-formulas-separator",
+        suite: Suite::Fields,
+        args: field_output_args!("-E", "escape_formulas=y", "-E", "separator='"),
+    },
 ];
+
 const FRAME_FIELDS_ARGS: &[&str] = &[
     "-n",
     "-T",

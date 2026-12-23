@@ -755,11 +755,10 @@ fn follow_retained(states: &[State]) -> usize {
 /// `relative_ns` is the current frame's time since the first timestamped
 /// frame (negative for out-of-order captures). A frame without a timestamp
 /// (a pcapng Simple Packet Block) keeps the time of the last timestamped
-/// frame before it, the earliest it can have arrived, or zero before any;
-/// it is never moved back to the start of the capture. `duration_micros` spans the
-/// earliest and latest frame read, independent of both any statistic filter
-/// and the first frame's position, so a capture that starts with a late frame
-/// still reports its full span.
+/// frame before it, the earliest it can have arrived, or zero before any.
+/// `duration_micros` spans the earliest and latest frame read, independent
+/// of both any statistic filter and the first frame's position, so a
+/// capture that starts with a late frame still reports its full span.
 #[derive(Default)]
 struct Clock {
     first: Option<Timestamp>,

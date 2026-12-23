@@ -202,7 +202,7 @@ fn parse_options(
             Value::Uint16(option_type),
         );
         type_field.showname = Some(type_label);
-        // The option name also stays filterable as a hidden string.
+        // The option name is also a hidden, filterable string.
         let type_str = field.add_field(
             &fields::DHCPV6_OPTION_TYPE_STR,
             option_range,

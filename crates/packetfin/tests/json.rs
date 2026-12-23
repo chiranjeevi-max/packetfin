@@ -351,6 +351,51 @@ fn masked_raw_spans_use_storage_windows() {
     ));
 }
 
+/// The `_raw` arrays of one frame with all whitespace removed.
+fn compact_jsonraw(fixture_name: &str, frame: u32) -> String {
+    let run = run(&[
+        OsString::from("-n"),
+        OsString::from("-T"),
+        OsString::from("jsonraw"),
+        OsString::from("-Y"),
+        OsString::from(format!("frame.number == {frame}")),
+        OsString::from("-r"),
+        fixture_path(fixture(fixture_name)).as_os_str().to_owned(),
+    ]);
+    String::from_utf8_lossy(&run.stdout)
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
+}
+
+#[test]
+fn occurrence_masks_reach_raw_arrays() {
+    // RFC 5880 section 4.1: version 1 moves Demand to bit 0x02, while the
+    // registry keeps the version 0 position, 0x40.
+    let version_one = compact_jsonraw("routing-bfd", 2);
+    assert!(
+        version_one.contains("\"bfd.flags.d_raw\":[\"0\",43,1,2,2,0]"),
+        "{version_one}"
+    );
+    let version_zero = compact_jsonraw("routing-bfd", 10);
+    assert!(
+        version_zero.contains("\"bfd.flags.d_raw\":[\"0\",43,1,64,2,0]"),
+        "{version_zero}"
+    );
+    // An AS-external TOS shares its octet with the E bit (RFC 2328
+    // appendix A.4.5), so it is the low seven bits of that one octet; the
+    // router-LSA TOS octet has no mask.
+    let ospf = compact_jsonraw("routing-ospf-v2", 4);
+    assert!(
+        ospf.contains("\"ospf.lsa.tos_raw\":[\"00\",166,1,0,4,0]"),
+        "{ospf}"
+    );
+    assert!(
+        ospf.contains("\"ospf.lsa.tos_raw\":[\"0\",222,1,127,4,0]"),
+        "{ospf}"
+    );
+}
+
 #[test]
 fn zero_length_protocol_raw_is_limited_to_ipv6_and_llc() {
     for (name, frame, protocol) in [

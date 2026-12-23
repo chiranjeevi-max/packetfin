@@ -38,7 +38,7 @@ pub fn masked_field(field: &Field, frame: &Frame, source: Option<&[u8]>) -> Opti
         "ip.version" | "ipv6.version" => (8, 0xf0_u64),
         "ip.hdr_len" => (8, 0x0f_u64),
         _ => {
-            let mask = field.mask_override.or(field.def.bitmask)?;
+            let mask = field.bitmask()?;
             (field.def.mask_width(), mask)
         }
     };

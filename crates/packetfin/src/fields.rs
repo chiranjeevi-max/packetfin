@@ -15,7 +15,9 @@ use crate::record_buffer::RecordBuffer;
 
 mod cell;
 
-use cell::{escape_value, escapes, fixed_values_may_contain, reads_as_formula, write_value};
+use cell::{
+    escape_value, escapes, fixed_values_may_contain, formula_prefix, reads_as_formula, write_value,
+};
 
 /// Which occurrences of a repeated field are printed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,6 +298,8 @@ impl Formatter {
                 && values.written
             {
                 if let Some(spill) = values.spill.as_mut() {
+                    // A spilled value is a byte rendering, which starts with a
+                    // hex digit and so never needs the formula prefix.
                     if let Some(quote) = options.quote.byte() {
                         writer.write_all(&[quote])?;
                     }
@@ -304,11 +308,9 @@ impl Formatter {
                         writer.write_all(&[quote])?;
                     }
                 } else {
-                    // A spilled value is a byte rendering, which starts with a
-                    // hex digit and so never reads as a formula.
                     let prefix: &[u8] =
                         if options.escape_formulas && reads_as_formula(&values.bytes) {
-                            b"'"
+                            formula_prefix(&options)
                         } else {
                             b""
                         };

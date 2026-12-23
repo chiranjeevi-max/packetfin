@@ -791,6 +791,12 @@ pub struct Field {
 }
 
 impl Field {
+    /// The mask this occurrence was read under: its own when the decoder
+    /// recorded one, otherwise the registered mask.
+    pub fn bitmask(&self) -> Option<u64> {
+        self.mask_override.or(self.def.bitmask)
+    }
+
     /// The label an output format prints for this field.
     ///
     /// A lazy hex label is rendered here rather than during decoding.

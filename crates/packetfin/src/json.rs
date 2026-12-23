@@ -1544,7 +1544,7 @@ fn field_raw_has_data(field: &Field) -> bool {
     if let Some(raw) = &field.raw {
         return raw.length > 0 || !raw.bytes.is_empty();
     }
-    if field.def.bitmask.is_some_and(|mask| mask != 0) {
+    if field.bitmask().is_some_and(|mask| mask != 0) {
         return true;
     }
     let abbrev = field.def.abbrev;
@@ -1590,14 +1590,20 @@ fn field_raw(
     };
     let start = field.range.offset;
     let length = field.range.length;
-    let bitmask = field.def.bitmask.unwrap_or(0);
+    let bitmask = field.bitmask().unwrap_or(0);
     let ftype = ftenum(&field.value);
     if bitmask != 0 {
         let text = match masked_value(&field.value) {
             Some(value) => format!("{value:X}"),
             None => String::new(),
         };
-        let (start, length) = masked_location(field, bitmask);
+        // A mask the decoder recorded for this occurrence applies to the
+        // field's own range; only a registered mask names a storage window.
+        let (start, length) = if field.mask_override.is_some() {
+            (start, length)
+        } else {
+            masked_location(field, bitmask)
+        };
         return raw_array_with_source(text, start, length, bitmask, ftype, source);
     }
     let abbrev = field.def.abbrev;
@@ -1674,10 +1680,11 @@ fn field_raw(
     } else {
         None
     };
+    // A range that runs past its data source gets the marker, as in PDML
+    // and EK, whether the source is the frame or a reassembled datagram.
     let value = match if let Some(source) = node_fallback {
-        let end = start.saturating_add(length).min(source.len());
         source
-            .get(start..end)
+            .get(start..start.saturating_add(length))
             .map(|bytes| Bytes::from(bytes.to_vec()))
     } else {
         shared_bytes_at(captured, sources, field.range.source, start, length)
@@ -1779,9 +1786,9 @@ fn shared_bytes_at(
             .map(|bytes| Bytes::from(bytes.to_vec()));
     }
     let index = usize::try_from(source).ok()?.checked_sub(1)?;
-    sources
-        .get(index)
-        .map(|bytes| bytes.subslice(start, length))
+    let bytes = sources.get(index)?;
+    let end = start.checked_add(length)?;
+    (end <= bytes.len()).then(|| bytes.subslice(start, length))
 }
 
 fn protocol_raw(

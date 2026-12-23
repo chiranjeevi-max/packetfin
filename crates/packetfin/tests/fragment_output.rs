@@ -1,7 +1,7 @@
 //! Raw byte sources for transports decoded from a reassembled fragment
 //! datagram, and the fragment-specific output contracts.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use packetfin_testkit::golden;
@@ -13,7 +13,10 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 fn run(arguments: &[&str], fixture_name: &str) -> String {
-    let path = fixture(fixture_name);
+    run_path(arguments, &fixture(fixture_name))
+}
+
+fn run_path(arguments: &[&str], path: &Path) -> String {
     let output = Command::new(BIN)
         .args(arguments)
         .arg("-r")
@@ -347,4 +350,119 @@ fn tunnel_reassembly_link_is_placed_on_the_inner_ip_header() {
         second > first && link > second,
         "link must follow the inner IPv4 header: {frame:?}"
     );
+}
+
+fn scratch(label: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "packetfin-fragment-output-{}-{label}",
+        std::process::id()
+    ))
+}
+
+/// The IPv4 header checksum (RFC 791 section 3.1).
+fn ipv4_checksum(header: &[u8]) -> u16 {
+    let mut sum = header.chunks(2).fold(0_u32, |sum, pair| {
+        let word = match pair {
+            [high, low] => u16::from_be_bytes([*high, *low]),
+            [high] => u16::from_be_bytes([*high, 0]),
+            _ => 0,
+        };
+        sum + u32::from(word)
+    });
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !u16::try_from(sum).unwrap_or(u16::MAX)
+}
+
+/// A little-endian classic pcap holding only record `index` of `capture`, an
+/// Ethernet frame carrying IPv4, as two fragments of its datagram split near
+/// the middle.
+fn fragment_record(capture: &[u8], index: usize) -> Option<Vec<u8>> {
+    let mut out = capture.get(..24)?.to_vec();
+    let mut offset = 24_usize;
+    for current in 0..=index {
+        let length = capture.get(offset + 8..offset + 12)?;
+        let length = usize::try_from(u32::from_le_bytes(length.try_into().ok()?)).ok()?;
+        let record = capture.get(offset..offset + 16)?;
+        let packet = capture.get(offset + 16..offset + 16 + length)?;
+        offset += 16 + length;
+        if current < index {
+            continue;
+        }
+        let (ethernet, datagram) = packet.split_at_checked(14)?;
+        let header_length = usize::from(datagram.first()? & 0x0f) * 4;
+        let (header, payload) = datagram.split_at_checked(header_length)?;
+        let cut = payload.len() / 2 / 8 * 8;
+        for (start, part, more) in [
+            (0, payload.get(..cut)?, true),
+            (cut, payload.get(cut..)?, false),
+        ] {
+            let mut fragment = header.to_vec();
+            let total = u16::try_from(header_length + part.len()).ok()?;
+            let flags = u16::try_from(start / 8).ok()? | if more { 0x2000 } else { 0 };
+            fragment
+                .get_mut(2..4)?
+                .copy_from_slice(&total.to_be_bytes());
+            fragment
+                .get_mut(6..8)?
+                .copy_from_slice(&flags.to_be_bytes());
+            fragment.get_mut(10..12)?.copy_from_slice(&[0, 0]);
+            let checksum = ipv4_checksum(&fragment);
+            fragment
+                .get_mut(10..12)?
+                .copy_from_slice(&checksum.to_be_bytes());
+            let frame_length = u32::try_from(ethernet.len() + fragment.len() + part.len()).ok()?;
+            out.extend_from_slice(record.get(..8)?);
+            out.extend_from_slice(&frame_length.to_le_bytes());
+            out.extend_from_slice(&frame_length.to_le_bytes());
+            out.extend_from_slice(ethernet);
+            out.extend_from_slice(&fragment);
+            out.extend_from_slice(part);
+        }
+    }
+    Some(out)
+}
+
+#[test]
+fn a_field_past_its_reassembled_datagram_is_invalid_in_every_format() -> Result<(), String> {
+    // Frame 3 of dhcp-option-82 ends inside a relay agent suboption that
+    // declares more octets than remain. Sent as two fragments, frame 2
+    // completes the datagram and the suboption is read from it, so no
+    // format may print the octets that are present as the whole field.
+    let capture =
+        std::fs::read(fixture("dhcp-option-82.pcap")).map_err(|error| error.to_string())?;
+    let fragmented = fragment_record(&capture, 2).ok_or("frame 3 is not an IPv4 datagram")?;
+    let path = scratch("dhcp-option-82-fragments.pcap");
+    std::fs::write(&path, fragmented).map_err(|error| error.to_string())?;
+    let mut json = String::new();
+    for arguments in [
+        &["-n", "-Y", "frame.number == 2", "-x", "-T", "json"][..],
+        &["-n", "-Y", "frame.number == 2", "-x", "-T", "ek"][..],
+        &["-n", "-Y", "frame.number == 2", "-T", "pdml"][..],
+    ] {
+        let text = run_path(arguments, &path);
+        assert!(
+            text.contains("agent_information_option"),
+            "{arguments:?}: no relay agent option"
+        );
+        assert_eq!(
+            text.matches("field length invalid.").count(),
+            1,
+            "{arguments:?}: {text}"
+        );
+        if arguments.contains(&"json") {
+            json = text;
+        }
+    }
+    let suboption = raw_array_last(
+        &json,
+        "\"dhcp.option.agent_information_option.suboption_raw\"",
+    );
+    assert!(
+        suboption.is_some_and(|array| array.contains("\"field length invalid.\"")),
+        "the short suboption printed its present octets: {suboption:?}"
+    );
+    std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+    Ok(())
 }

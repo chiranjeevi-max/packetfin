@@ -1,9 +1,10 @@
 //! Name resolution for MAC, network and transport addresses.
 //!
 //! Static OUI, service-name and IP protocol-number tables come from
-//! authoritative registries (`tools/gen-names`). Address-to-name mappings are learned from three
-//! bounded sources: the `-H` hosts file, pcapng name-resolution blocks and,
-//! when the corresponding `-N` flags are set, DNS answers and TLS SNI.
+//! authoritative registries (`tools/gen-names`). Address-to-name mappings
+//! are learned from three bounded sources: the `-H` hosts file, pcapng
+//! name-resolution blocks and, when the corresponding `-N` flags are set,
+//! DNS answers and TLS SNI.
 //! Lookup precedence is hosts file, capture block, then learned names.
 //!
 //! No network lookups happen here. `-N N` is accepted for compatibility but

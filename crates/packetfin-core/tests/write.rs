@@ -719,7 +719,7 @@ fn binary_resolution_and_tsoffset_survive_a_pcapng_rewrite() -> Result<(), Strin
 }
 
 #[test]
-fn gzip_and_lz4_output_is_deterministic_and_counts_logical_bytes() -> Result<(), String> {
+fn compressed_output_is_deterministic_and_counts_logical_bytes() -> Result<(), String> {
     let mut file = pcap::Pcap::new(ByteOrder::Little, BuilderResolution::Microsecond);
     file.push(BuilderTimestamp::new(1_700_000_000, 1), vec![0x5a; 64])?;
     let input = file.to_bytes()?;
@@ -1537,6 +1537,93 @@ fn empty_source_interface_names_are_dropped_on_rewrite() -> Result<(), String> {
             .iter()
             .all(|option| !matches!(option, InterfaceOption::Name(_)))
     );
+    Ok(())
+}
+
+/// Accepts `remaining` bytes, fails one write, then accepts everything, as
+/// a device does once space is freed.
+struct TransientFailure {
+    remaining: usize,
+    failed: bool,
+}
+
+impl Write for TransientFailure {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.failed {
+            return Ok(buffer.len());
+        }
+        if self.remaining == 0 {
+            self.failed = true;
+            return Err(io::Error::other("device full"));
+        }
+        let taken = buffer.len().min(self.remaining);
+        self.remaining -= taken;
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_output_error_ends_the_stream() -> Result<(), String> {
+    for compression in [
+        Compression::None,
+        Compression::Gzip,
+        Compression::Lz4,
+        Compression::Zstd,
+    ] {
+        let mut writer = CaptureWriter::new(
+            TransientFailure {
+                remaining: 40,
+                failed: false,
+            },
+            WriterOptions {
+                format: OutputFormat::Pcap(Resolution::Microsecond),
+                compression,
+                application: "test",
+                capture_comments: &[],
+            },
+        );
+        writer
+            .open_live(&[ethernet_interface(0)])
+            .map_err(|error| error.to_string())?;
+        let options = PacketOptions::default();
+        let captured = [0x5a; 2048];
+        let record = PacketRecord {
+            timestamp: Some(Timestamp {
+                seconds: 1,
+                nanos: 0,
+            }),
+            timestamp_units: Some(1_000_000),
+            interface: 0,
+            captured: &captured,
+            original_len: 2048,
+            options: &options,
+        };
+        // The first error may come from the packet, the flush or the
+        // finish, depending on how much the encoder buffers.
+        let first = writer
+            .write_packet(record)
+            .and_then(|()| writer.flush())
+            .and_then(|()| writer.finish())
+            .err()
+            .ok_or_else(|| format!("{compression:?}: the short output reported success"))?;
+        assert!(
+            matches!(first, WriteError::Io(_)),
+            "{compression:?}: {first}"
+        );
+        // The output now ends inside a record or frame. The device would
+        // accept more, but bytes appended after that unknown prefix would
+        // duplicate or misalign it, so every retry repeats the failure.
+        for retry in [writer.write_packet(record), writer.flush(), writer.finish()] {
+            let error = retry
+                .err()
+                .ok_or_else(|| format!("{compression:?}: a retry reported success"))?;
+            assert_eq!(error.to_string(), first.to_string(), "{compression:?}");
+        }
+    }
     Ok(())
 }
 

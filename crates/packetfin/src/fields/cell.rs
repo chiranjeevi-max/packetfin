@@ -8,10 +8,10 @@ use super::{FieldOutputOptions, FieldValues, Quote};
 
 /// Escape a joined field value if it contains an escapable byte.
 ///
-/// Values are formatted straight into their occurrence buffer, as before the
-/// `-E` work. Only a value that actually contains a byte needing an escape is
-/// copied through `scratch`, so the common numeric and address values pay one
-/// scan and no copy.
+/// Values are formatted straight into their occurrence buffer. Only a value
+/// that actually contains a byte needing an escape is copied through
+/// `scratch`, so the common numeric and address values pay one scan and no
+/// copy.
 pub(super) fn escape_value(
     values: &mut FieldValues,
     scratch: &mut Vec<u8>,
@@ -122,6 +122,17 @@ pub(super) fn reads_as_formula(cell: &[u8]) -> bool {
         .is_some_and(|byte| matches!(byte, b'=' | b'+' | b'-' | b'@'))
 }
 
+/// The prefix `-E escape_formulas` puts before a formula cell. Unquoted
+/// cells escape an apostrophe separator, so the prefix is escaped like the
+/// cell's own bytes and cannot start a new column.
+pub(super) fn formula_prefix(options: &FieldOutputOptions) -> &'static [u8] {
+    if escapes(b'\'', options) {
+        b"\\'"
+    } else {
+        b"'"
+    }
+}
+
 /// Write one field value after `prefix`, duplicating any quote byte either
 /// contains, so a prefix sits inside the quotes.
 pub(super) fn write_value(
@@ -153,7 +164,8 @@ mod tests {
     use packetfin_core::Value;
 
     use super::{
-        FieldOutputOptions, Quote, escapes, fixed_values_may_contain, reads_as_formula, write_value,
+        FieldOutputOptions, Quote, escapes, fixed_values_may_contain, formula_prefix,
+        reads_as_formula, write_value,
     };
 
     #[test]
@@ -246,5 +258,20 @@ mod tests {
         write_value(&mut out, b"'", b"=a", Quote::None)?;
         assert_eq!(out, b"'=a");
         Ok(())
+    }
+
+    #[test]
+    fn an_apostrophe_separator_escapes_the_formula_prefix() {
+        let unquoted = FieldOutputOptions {
+            separator: b'\'',
+            ..FieldOutputOptions::default()
+        };
+        assert_eq!(formula_prefix(&unquoted), b"\\'");
+        let quoted = FieldOutputOptions {
+            quote: Quote::Double,
+            ..unquoted
+        };
+        assert_eq!(formula_prefix(&quoted), b"'");
+        assert_eq!(formula_prefix(&FieldOutputOptions::default()), b"'");
     }
 }

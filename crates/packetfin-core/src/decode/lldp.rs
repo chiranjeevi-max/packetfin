@@ -15,8 +15,7 @@
 
 use crate::decode::DecodeContext;
 use crate::decode::bytes::{array, read_u16_be, read_u32_be};
-use crate::fields;
-use crate::fields::add_flag_bit;
+use crate::fields::{self, add_flag_bit};
 use crate::tree::{
     Bytes, ExpertInfo, Field, FieldParent, Group, Node, Range, RawField, RawSource, Severity, Value,
 };

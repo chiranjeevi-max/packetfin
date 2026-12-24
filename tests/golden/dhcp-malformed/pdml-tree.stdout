@@ -182,7 +182,7 @@
       <field name="dhcp.option.value" showname="Value: 01" hide="yes" size="1" pos="284" show="01" value="01"/>
       <field name="dhcp.option.dhcp" showname="DHCP: Discover (1)" size="1" pos="284" show="1" value="01"/>
     </field>
-    <field name="dhcp.option.type" showname="Option: (100) PCode" size="7" pos="285" show="100" value="field length invalid!">
+    <field name="dhcp.option.type" showname="Option: (100) PCode" size="7" pos="285" show="100" value="field length invalid.">
       <field name="dhcp.option.length" showname="Length: 5" size="1" pos="286" show="5" value="05"/>
     </field>
   </proto>
@@ -743,7 +743,7 @@
           <field name="_ws.expert.group" showname="Group: Protocol" size="0" pos="0" show="150994944"/>
         </field>
       </field>
-      <field name="dhcp.option.agent_information_option.suboption" showname="Option 82 Suboption: (1) Agent Circuit ID" size="11" pos="300" show="1" value="field length invalid!">
+      <field name="dhcp.option.agent_information_option.suboption" showname="Option 82 Suboption: (1) Agent Circuit ID" size="11" pos="300" show="1" value="field length invalid.">
         <field name="dhcp.option.suboption_length" showname="Length: 9" size="1" pos="301" show="9" value="09"/>
         <field name="_ws.expert" showname="Expert Info (Error/Protocol): Suboption 1: no room left in option for suboption value" size="0" pos="300">
           <field name="dhcp.missing_subopt_value" showname="Suboption 1: no room left in option for suboption value" size="0" pos="0" show="" value=""/>

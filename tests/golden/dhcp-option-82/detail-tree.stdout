@@ -159,10 +159,9 @@ Dynamic Host Configuration Protocol (Discover)
                 [Group: Protocol]
         Option 82 Suboption: (10) Flags
             Length: 2
-            [Expert Info (Error/Protocol): length isn't 1]
-                [length isn't 1]
-                [Severity level: Error]
-                [Group: Protocol]
+            Flags: 0x05, Unicast flag: Broadcast
+                0... .... = Unicast flag: Broadcast
+                .000 0101 = Reserved flags: 0x05
         Option 82 Suboption: (11) Server ID Override
             Length: 3
             [Expert Info (Error/Protocol): length isn't 4]
@@ -208,7 +207,6 @@ Dynamic Host Configuration Protocol (Discover)
             Reserved: <MISSING>
         Option 82 Suboption: (7) RADIUS Attributes
             Length: 0
-            RADIUS Attributes: <MISSING>
         Option 82 Suboption: (8) Authentication
             Length: 0
             Authentication: <MISSING>

@@ -1,9 +1,10 @@
 //! Name resolution for MAC, network and transport addresses.
 //!
-//! Static OUI and service-name tables come from authoritative registries
-//! (`tools/gen-names`). Address-to-name mappings are learned from three
-//! bounded sources: the `-H` hosts file, pcapng name-resolution blocks and,
-//! when the corresponding `-N` flags are set, DNS answers and TLS SNI.
+//! Static OUI, service-name and IP protocol-number tables come from
+//! authoritative registries (`tools/gen-names`). Address-to-name mappings
+//! are learned from three bounded sources: the `-H` hosts file, pcapng
+//! name-resolution blocks and, when the corresponding `-N` flags are set,
+//! DNS answers and TLS SNI.
 //! Lookup precedence is hosts file, capture block, then learned names.
 //!
 //! No network lookups happen here. `-N N` is accepted for compatibility but
@@ -11,6 +12,7 @@
 //! recorded and the session prints one notice.
 
 mod oui;
+mod protocols;
 mod services;
 mod sni;
 
@@ -19,6 +21,7 @@ use std::io::{BufRead, Read};
 use std::net::IpAddr;
 
 pub use oui::{mac_organization, short_label as mac_short_label};
+pub use protocols::ip_protocol_name;
 pub use services::service_name;
 pub use sni::client_hello_sni;
 

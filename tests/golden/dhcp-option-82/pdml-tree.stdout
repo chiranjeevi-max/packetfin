@@ -125,7 +125,7 @@
         <field name="dhcp.option.agent_information_option.value" showname="Value: aabb" hide="yes" size="2" pos="289" show="aa:bb" value="aabb"/>
         <field name="dhcp.option.agent_information_option.reserved" showname="Reserved: aabb" size="2" pos="289" show="aa:bb" value="aabb"/>
       </field>
-      <field name="dhcp.option.agent_information_option.suboption" showname="Option 82 Suboption: (7) RADIUS Attributes" size="11" pos="291" show="7" value="field length invalid!">
+      <field name="dhcp.option.agent_information_option.suboption" showname="Option 82 Suboption: (7) RADIUS Attributes" size="11" pos="291" show="7" value="field length invalid.">
         <field name="dhcp.option.suboption_length" showname="Length: 9" size="1" pos="292" show="9" value="09"/>
         <field name="_ws.expert" showname="Expert Info (Error/Protocol): Suboption 7: no room left in option for suboption value" size="0" pos="291">
           <field name="dhcp.missing_subopt_value" showname="Suboption 7: no room left in option for suboption value" size="0" pos="0" show="" value=""/>
@@ -278,11 +278,9 @@
       <field name="dhcp.option.agent_information_option.suboption" showname="Option 82 Suboption: (10) Flags" size="4" pos="296" show="10" value="0a020506">
         <field name="dhcp.option.suboption_length" showname="Length: 2" size="1" pos="297" show="2" value="02"/>
         <field name="dhcp.option.agent_information_option.value" showname="Value: 0506" hide="yes" size="2" pos="298" show="05:06" value="0506"/>
-        <field name="_ws.expert" showname="Expert Info (Error/Protocol): length isn&#x27;t 1" size="0" pos="296">
-          <field name="dhcp.bad_length" showname="length isn&#x27;t 1" size="0" pos="0" show="" value=""/>
-          <field name="_ws.expert.message" showname="Message: length isn&#x27;t 1" hide="yes" size="0" pos="0" show="length isn&#x27;t 1"/>
-          <field name="_ws.expert.severity" showname="Severity level: Error" size="0" pos="0" show="8388608"/>
-          <field name="_ws.expert.group" showname="Group: Protocol" size="0" pos="0" show="150994944"/>
+        <field name="dhcp.option.agent_information_option.flags" showname="Flags: 0x05, Unicast flag: Broadcast" size="1" pos="298" show="0x05" value="05">
+          <field name="dhcp.option.agent_information_option.flags.unicast" showname="0... .... = Unicast flag: Broadcast" size="1" pos="298" show="False" value="0" unmaskedvalue="05"/>
+          <field name="dhcp.option.agent_information_option.flags.reserved" showname=".000 0101 = Reserved flags: 0x05" size="1" pos="298" show="0x05" value="5" unmaskedvalue="05"/>
         </field>
       </field>
       <field name="dhcp.option.agent_information_option.suboption" showname="Option 82 Suboption: (11) Server ID Override" size="5" pos="300" show="11" value="0b03c63364">
@@ -363,7 +361,6 @@
       <field name="dhcp.option.agent_information_option.suboption" showname="Option 82 Suboption: (7) RADIUS Attributes" size="2" pos="291" show="7" value="0700">
         <field name="dhcp.option.suboption_length" showname="Length: 0" size="1" pos="292" show="0" value="00"/>
         <field name="dhcp.option.agent_information_option.value" showname="Value: &lt;MISSING&gt;" hide="yes" size="0" pos="293" show=""/>
-        <field name="dhcp.option.agent_information_option.radius_attributes" showname="RADIUS Attributes: &lt;MISSING&gt;" size="0" pos="293" show=""/>
       </field>
       <field name="dhcp.option.agent_information_option.suboption" showname="Option 82 Suboption: (8) Authentication" size="2" pos="293" show="8" value="0800">
         <field name="dhcp.option.suboption_length" showname="Length: 0" size="1" pos="294" show="0" value="00"/>

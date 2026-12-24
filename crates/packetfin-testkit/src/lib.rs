@@ -4,6 +4,7 @@
 //! This crate is development tooling. Production crates may depend on it only
 //! as a dev-dependency.
 
+mod conformance;
 mod wire;
 
 pub mod compress;

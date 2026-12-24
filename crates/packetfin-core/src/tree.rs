@@ -253,6 +253,22 @@ pub struct FormattedValue<'a> {
 }
 
 impl Value {
+    /// An unsigned integer of `field_type`, or `None` when the type is not
+    /// an unsigned integer or `value` does not fit it.
+    pub fn unsigned(field_type: FieldType, value: u64) -> Option<Self> {
+        match field_type {
+            FieldType::Uint8 => u8::try_from(value).ok().map(Self::Uint8),
+            FieldType::Uint16 => u16::try_from(value).ok().map(Self::Uint16),
+            FieldType::Uint24 => u32::try_from(value)
+                .ok()
+                .filter(|value| *value <= 0x00ff_ffff)
+                .map(Self::Uint24),
+            FieldType::Uint32 => u32::try_from(value).ok().map(Self::Uint32),
+            FieldType::Uint64 => Some(Self::Uint64(value)),
+            _ => None,
+        }
+    }
+
     /// Build a bytes value from any byte storage, sharing without a copy
     /// when the caller already owns a [`Bytes`].
     pub fn bytes(data: impl Into<Bytes>) -> Self {
@@ -775,6 +791,12 @@ pub struct Field {
 }
 
 impl Field {
+    /// The mask this occurrence was read under: its own when the decoder
+    /// recorded one, otherwise the registered mask.
+    pub fn bitmask(&self) -> Option<u64> {
+        self.mask_override.or(self.def.bitmask)
+    }
+
     /// The label an output format prints for this field.
     ///
     /// A lazy hex label is rendered here rather than during decoding.
@@ -1255,6 +1277,31 @@ impl Node {
         for child in &mut self.children {
             child.set_range_source(source);
         }
+    }
+
+    /// The length of the data this node's ranges index, given the length
+    /// of the buffer its range names as `range_source_len`.
+    ///
+    /// A nonzero range source names a reassembled PDU or decrypted
+    /// plaintext, and the ranges index it even when the segment that
+    /// completed it was itself an IP reassembly. A source-zero range
+    /// indexes the IP reassembly buffer the node was decoded from, or else
+    /// the frame.
+    pub fn data_len(&self, range_source_len: usize) -> usize {
+        match &self.source {
+            Some(source) if self.range.source == 0 => source.len(),
+            _ => range_source_len,
+        }
+    }
+
+    /// The bytes captured from this node's offset to the end of its data,
+    /// with `range_source_len` as for [`Node::data_len`].
+    ///
+    /// A protocol extent derived from a header's length fields stops here,
+    /// so a truncated header covers only the bytes present.
+    pub fn captured_from_offset(&self, range_source_len: usize) -> usize {
+        self.data_len(range_source_len)
+            .saturating_sub(self.range.offset)
     }
 
     /// Mark this node and its descendants as a quoted datagram.

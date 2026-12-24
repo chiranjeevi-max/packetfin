@@ -3,6 +3,7 @@
 <structure>
 <section>No.</section>
 <section>Time</section>
+<section>Delta</section>
 <section>Source</section>
 <section>Destination</section>
 <section>Protocol</section>
@@ -13,6 +14,7 @@
 <packet>
 <section>1</section>
 <section>0.000000</section>
+<section></section>
 <section>192.0.2.1</section>
 <section>198.51.100.2</section>
 <section>UDP</section>
@@ -22,6 +24,7 @@
 
 <packet>
 <section>2</section>
+<section>0.000001</section>
 <section>0.000001</section>
 <section>02:00:00:00:00:01</section>
 <section>02:00:00:00:00:02</section>
@@ -33,6 +36,7 @@
 <packet>
 <section>3</section>
 <section>0.000002</section>
+<section>0.000001</section>
 <section>02:00:00:00:00:01</section>
 <section>02:00:00:00:00:02</section>
 <section>LLC</section>
@@ -43,6 +47,7 @@
 <packet>
 <section>4</section>
 <section>0.000003</section>
+<section>0.000001</section>
 <section>192.0.2.1</section>
 <section>198.51.100.2</section>
 <section>UDP</section>
@@ -53,6 +58,7 @@
 <packet>
 <section>5</section>
 <section>0.000004</section>
+<section>0.000001</section>
 <section>02:00:00:00:00:01</section>
 <section>02:00:00:00:00:02</section>
 <section>0x05dd</section>
@@ -63,6 +69,7 @@
 <packet>
 <section>6</section>
 <section>0.000005</section>
+<section>0.000001</section>
 <section>02:00:00:00:00:01</section>
 <section>02:00:00:00:00:02</section>
 <section>IDP</section>

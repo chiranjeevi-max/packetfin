@@ -11,7 +11,7 @@ DHCPv6
         DUID: 00010001e9000000020000000001
         DUID Type: link-layer address plus time (1)
         Hardware type: Ethernet (1)
-        DUID Time: Oct  9, 1987 20:13:52.000000000 UTC
+        DUID Time: Nov 16, 2123 02:42:08.000000000 UTC
         Link-layer address: 02:00:00:00:00:01
         Link-layer address (Ethernet): 02:00:00:00:00:01
     Identity Association for Non-temporary Address
@@ -92,7 +92,7 @@ DHCPv6
         DUID: 00010001e9000000020000000001
         DUID Type: link-layer address plus time (1)
         Hardware type: Ethernet (1)
-        DUID Time: Oct  9, 1987 20:13:52.000000000 UTC
+        DUID Time: Nov 16, 2123 02:42:08.000000000 UTC
         Link-layer address: 02:00:00:00:00:01
         Link-layer address (Ethernet): 02:00:00:00:00:01
     Identity Association for Non-temporary Address
@@ -140,7 +140,7 @@ DHCPv6
         DUID: 00010006e9000000010203
         DUID Type: link-layer address plus time (1)
         Hardware type: IEEE 802 (6)
-        DUID Time: Oct  9, 1987 20:13:52.000000000 UTC
+        DUID Time: Nov 16, 2123 02:42:08.000000000 UTC
         Link-layer address: 010203
 
 Frame 4: Packet, 65 bytes on wire (520 bits), 65 bytes captured (520 bits)
@@ -156,7 +156,7 @@ DHCPv6
         DUID: 00010001e900000001020304050607
         DUID Type: link-layer address plus time (1)
         Hardware type: Ethernet (1)
-        DUID Time: Oct  9, 1987 20:13:52.000000000 UTC
+        DUID Time: Nov 16, 2123 02:42:08.000000000 UTC
         Link-layer address: 01020304050607
 
 Frame 5: Packet, 64 bytes on wire (512 bits), 64 bytes captured (512 bits)
@@ -172,7 +172,7 @@ DHCPv6
         DUID: 00010006e9000000010203040506
         DUID Type: link-layer address plus time (1)
         Hardware type: IEEE 802 (6)
-        DUID Time: Oct  9, 1987 20:13:52.000000000 UTC
+        DUID Time: Nov 16, 2123 02:42:08.000000000 UTC
         Link-layer address: 01:02:03:04:05:06
         Link-layer address (Ethernet): 01:02:03:04:05:06
 

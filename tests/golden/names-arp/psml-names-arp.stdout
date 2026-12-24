@@ -3,6 +3,7 @@
 <structure>
 <section>No.</section>
 <section>Time</section>
+<section>Delta</section>
 <section>Source</section>
 <section>Destination</section>
 <section>Protocol</section>
@@ -13,6 +14,7 @@
 <packet>
 <section>1</section>
 <section>0.000000</section>
+<section></section>
 <section>Cisco_11:22:33</section>
 <section>Broadcast</section>
 <section>ARP</section>
@@ -22,6 +24,7 @@
 
 <packet>
 <section>2</section>
+<section>0.000001</section>
 <section>0.000001</section>
 <section>Apple_01:02:03</section>
 <section>Cisco_11:22:33</section>

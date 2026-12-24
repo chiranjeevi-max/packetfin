@@ -1,10 +1,15 @@
 //! Default text output: one summary line per packet.
 //!
-//! The default columns are number, time, source,
-//! destination, protocol, length and info. Addresses and protocol names are
-//! read from the decoded tree so field output and summary output share one
-//! decode. Time formats mirror `-t`; `-u hms` changes relative and delta
-//! seconds to hours, minutes and seconds.
+//! The default columns are number, time, delta, source, destination,
+//! protocol, length and info. Addresses and protocol names are read from the
+//! decoded tree so field output and summary output share one decode. Time
+//! formats mirror `-t`; `-u hms` changes relative and delta seconds to hours,
+//! minutes and seconds.
+//!
+//! The delta column is the time since the previous displayed frame, whatever
+//! `-t` selects for the time column. It takes the time column's precision and
+//! `-u` style, is never padded, and is empty for the first displayed frame and
+//! whenever this frame or the previous displayed one has no time stamp.
 //!
 //! UTC times without a date (`-t u`) have at most seven fractional digits,
 //! and only the seven-digit form ends in `Z`.
@@ -49,7 +54,7 @@ pub enum TimeFormat {
     UtcWithDayOfYear,
 }
 
-/// How the seven summary columns are laid out.
+/// How the summary columns are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SummaryStyle {
     /// Single spaces between columns, as `-T text` and the default summary.
@@ -79,12 +84,14 @@ impl Default for TimeOptions {
     }
 }
 
-/// The seven summary columns for one displayed frame.
+/// The summary columns for one displayed frame.
 pub struct Columns {
     /// `No.` column: the frame number.
     pub number: u64,
     /// `Time` column, already rendered with the selected `-t`/`-u` format.
     pub time: String,
+    /// `Delta` column: seconds since the previous displayed frame.
+    pub delta: String,
     /// `Source` column.
     pub source: String,
     /// `Destination` column.
@@ -122,16 +129,11 @@ impl SummaryWriter {
 
     /// Restart the state `-M` resets.
     ///
-    /// The first file frame becomes the delta reference again and the first
-    /// `-t d` delta of the new session is blank; the following delta is
-    /// therefore measured from the first file frame. `-t dd` deltas continue
-    /// from the previous displayed frame. Frame numbers restart with the
-    /// session, so an echo request from the old numbering cannot answer for
-    /// a frame in the new one.
+    /// An echo request from the old numbering cannot answer for a frame in
+    /// the new one. Frame times are untouched: a reset restarts numbering,
+    /// not the capture's timeline, so every delta still measures from the
+    /// real previous frame (see [`FrameClock`]).
     pub fn reset_session(&mut self) {
-        if self.options.format == TimeFormat::Delta {
-            self.clock.restart_captured();
-        }
         self.echo_requests = EchoBook::default();
     }
 
@@ -188,9 +190,10 @@ impl SummaryWriter {
             SummaryStyle::Text => {
                 let _ = writeln!(
                     self.line,
-                    "{:>5} {:>10} {:>12} \u{2192} {:<12} {} {} {}",
+                    "{:>5} {:>10} {} {:>12} \u{2192} {:<12} {} {} {}",
                     columns.number,
                     columns.time,
+                    columns.delta,
                     source,
                     destination,
                     columns.protocol,
@@ -201,9 +204,10 @@ impl SummaryWriter {
             SummaryStyle::Tabs => {
                 let _ = writeln!(
                     self.line,
-                    "{:>5}\t{:>10}\t{:>12}\t\u{2192}\t{:<12}\t{}\t{}\t{}",
+                    "{:>5}\t{:>10}\t{}\t{:>12}\t\u{2192}\t{:<12}\t{}\t{}\t{}",
                     columns.number,
                     columns.time,
+                    columns.delta,
                     source,
                     destination,
                     columns.protocol,
@@ -252,7 +256,7 @@ impl SummaryWriter {
         }
     }
 
-    /// Render the seven summary columns for a displayed frame.
+    /// Render the summary columns for a displayed frame.
     ///
     /// This is the summary line's data without its fixed-width layout, so
     /// XML summary output can reuse the exact same time, address, protocol
@@ -260,6 +264,12 @@ impl SummaryWriter {
     pub fn columns(&mut self, frame: &Frame, packet: &Packet) -> Columns {
         let times = self.clock.advance(frame.timestamp, true);
         let time = self.render_time(frame, times);
+        let delta = times.map_or_else(String::new, |times| {
+            self.render_difference(
+                difference(times.at, times.previous_displayed),
+                self.precision(frame),
+            )
+        });
         let chain = outer_chain(packet);
         let (source, destination) = addresses(packet, &chain);
         let (protocol, info) = protocol_and_info(
@@ -273,6 +283,7 @@ impl SummaryWriter {
         Columns {
             number: frame.number,
             time,
+            delta,
             source,
             destination,
             protocol,
@@ -286,8 +297,7 @@ impl SummaryWriter {
             return String::new();
         };
         let timestamp = times.at;
-        let precision =
-            u32::from(self.options.precision.unwrap_or(frame.timestamp_precision)).min(9);
+        let precision = self.precision(frame);
         match self.options.format {
             TimeFormat::Relative => {
                 self.render_difference(difference(timestamp, Some(times.first)), precision)
@@ -317,6 +327,11 @@ impl SummaryWriter {
                 self.options.format == TimeFormat::UtcWithDayOfYear,
             ),
         }
+    }
+
+    /// Fractional digits for this frame's time and delta columns.
+    fn precision(&self, frame: &Frame) -> u32 {
+        u32::from(self.options.precision.unwrap_or(frame.timestamp_precision)).min(9)
     }
 
     fn render_difference(&self, difference: Option<SignedTime>, precision: u32) -> String {
@@ -1004,17 +1019,7 @@ fn protocol_and_info(
                     .or_else(|| field_u64(top, "sll.etype"))
                     .map(|value| format!("0x{value:04x}"))
                     .unwrap_or_default();
-                if field_u64(top, "sll.ifindex").is_some() {
-                    info = sll2_info(top);
-                } else {
-                    info = sll_info(top);
-                }
-            }
-            "sll2" => {
-                protocol = field_u64(top, "sll2.etype")
-                    .map(|value| format!("0x{value:04x}"))
-                    .unwrap_or_default();
-                info = sll2_info(top);
+                info = sll_info(top);
             }
             "ip" => {
                 protocol.push_str("IPv4");
@@ -1041,10 +1046,8 @@ fn protocol_and_info(
                 protocol.push_str("ERSPAN");
                 info.push_str("ERSPAN:");
             }
-            "geneve" => {
-                protocol.push_str("Geneve");
-                info = encapsulated_info(top, "geneve.proto_type", false);
-            }
+            // `wrap_geneve_layers` names every Geneve layer, this one too.
+            "geneve" => {}
             "mpls" => {
                 protocol.push_str("MPLS");
                 info.push_str("MPLS Label Switched Packet");
@@ -1068,7 +1071,7 @@ fn protocol_and_info(
                             if next == 59 && top.children.is_empty() {
                                 info.push_str("IPv6 no next header");
                             } else if !is_registered_ip_protocol(next) {
-                                info = format!("Unknown IP Protocol: Unknown ({next})");
+                                info = format!("Unknown IP Protocol: {}", ip_protocol_label(next));
                             }
                         } else if next == 59 && top.children.is_empty() {
                             info.push_str("IPv6 no next header");
@@ -1196,6 +1199,8 @@ fn protocol_and_info(
             }
         }
     }
+
+    wrap_geneve_layers(chain, &mut protocol, &mut info);
 
     // A capture cut short is not the same as malformed data. The summary
     // still reports a capture limit when a decoder needed bytes that were
@@ -1566,26 +1571,15 @@ fn slow_info(node: &Node) -> String {
         .unwrap_or_default()
 }
 
+/// A cooked-capture header (v1 or v2) whose protocol has no decoder shows
+/// its packet type: the registered name, or the number when it has none.
 fn sll_info(node: &Node) -> String {
-    match field_u64(node, "sll.pkttype") {
-        Some(0) => "Host".to_string(),
-        Some(1) => "Broadcast".to_string(),
-        Some(2) => "Multicast".to_string(),
-        Some(3) => "Otherhost".to_string(),
-        Some(4) => "Outgoing".to_string(),
-        _ => String::new(),
-    }
-}
-
-fn sll2_info(node: &Node) -> String {
-    // The unknown protocol value is read from the two bytes at
-    // offset 10 (packet type and address length in this header revision).
-    match (field_u64(node, "sll.pkttype"), field_u64(node, "sll.halen")) {
-        (Some(packet_type), Some(address_length)) => {
-            format!("Unknown ({})", (packet_type << 8) | address_length)
-        }
-        _ => String::new(),
-    }
+    field_u64(node, "sll.pkttype")
+        .map(|packet_type| {
+            packetfin_core::fields::value_name("sll.pkttype", packet_type)
+                .map_or_else(|| format!("Unknown ({packet_type})"), str::to_string)
+        })
+        .unwrap_or_default()
 }
 
 /// The enclosing tunnel's information-column caption for a short inner
@@ -1594,10 +1588,10 @@ fn sll2_info(node: &Node) -> String {
 fn tunnel_caption(chain: &[&Node], eth_index: usize) -> Option<String> {
     let parent = chain.get(eth_index.checked_sub(1)?)?;
     match parent.protocol.filter_name {
-        "geneve" => Some(encapsulated_info(parent, "geneve.proto_type", false)),
+        // VXLAN has no caption; `wrap_geneve_layers` adds the Geneve one.
+        "geneve" | "vxlan" => Some(String::new()),
         "gre" => Some(encapsulated_info(parent, "gre.proto", true)),
         "erspan" => Some("ERSPAN:".to_string()),
-        "vxlan" => Some(String::new()),
         _ => None,
     }
 }
@@ -1636,6 +1630,32 @@ fn display_protocol(filter_name: &str) -> &'static str {
         "cflow" => "CFLOW",
         "snmp" => "SNMP",
         _ => "",
+    }
+}
+
+/// Wrap the columns of what each Geneve layer carries in that layer's
+/// name and caption, innermost layer first ([RFC 8926 section
+/// 3.4](https://www.rfc-editor.org/rfc/rfc8926#section-3.4)): `Geneve/ICMP`
+/// and `Encapsulated Transparent Ethernet bridging, Echo (ping) request ...`.
+/// A layer with nothing decoded inside it reads `Geneve` and its caption
+/// alone, with no separator.
+fn wrap_geneve_layers(chain: &[&Node], protocol: &mut String, info: &mut String) {
+    for layer in chain
+        .iter()
+        .rev()
+        .filter(|node| node.protocol.filter_name == "geneve")
+    {
+        *protocol = if protocol.is_empty() {
+            "Geneve".to_string()
+        } else {
+            format!("Geneve/{protocol}")
+        };
+        let caption = encapsulated_info(layer, "geneve.proto_type", false);
+        *info = match (caption.is_empty(), info.is_empty()) {
+            (true, _) => std::mem::take(info),
+            (false, true) => caption,
+            (false, false) => format!("{caption}, {info}"),
+        };
     }
 }
 
@@ -1739,15 +1759,10 @@ fn ipv4_info(node: &Node, forced_data: bool) -> String {
             ip_protocol_name(protocol)
         );
     }
-    if !is_registered_transport(protocol) && total > header {
-        return format!("Unknown ({protocol})");
-    }
-    if !forced_data
-        && is_registered_transport(protocol)
-        && node.children.is_empty()
-        && total > header
+    if total > header
+        && (!is_registered_transport(protocol) || (!forced_data && node.children.is_empty()))
     {
-        return format!("{} ({protocol})", ip_protocol_name(protocol));
+        return ip_protocol_label(protocol);
     }
     String::new()
 }
@@ -1756,17 +1771,18 @@ fn is_registered_transport(protocol: u64) -> bool {
     matches!(protocol, 1 | 4 | 6 | 17 | 41 | 47 | 58)
 }
 
+/// The IANA protocol-number registry name (RFC 5237), or "Unknown" for a
+/// number the registry leaves unnamed.
 fn ip_protocol_name(protocol: u64) -> &'static str {
-    match protocol {
-        1 => "ICMP",
-        4 => "IPIP",
-        6 => "TCP",
-        17 => "UDP",
-        41 => "IPv6",
-        47 => "Generic Routing Encapsulation",
-        58 => "ICMPv6",
-        _ => "Unknown",
-    }
+    u8::try_from(protocol)
+        .ok()
+        .and_then(packetfin_core::names::ip_protocol_name)
+        .unwrap_or("Unknown")
+}
+
+/// A protocol number with its registry name, as in "Unassigned (250)".
+fn ip_protocol_label(protocol: u64) -> String {
+    format!("{} ({protocol})", ip_protocol_name(protocol))
 }
 
 fn ipv6_info(node: &Node, forced_data: bool) -> String {
@@ -1791,15 +1807,12 @@ fn ipv6_info(node: &Node, forced_data: bool) -> String {
         if !is_registered_ip_protocol(next)
             && field_u64(node, "ipv6.plen").is_some_and(|len| len > 0)
         {
-            return format!("Unknown IP Protocol: Unknown ({next})");
+            return format!("Unknown IP Protocol: {}", ip_protocol_label(next));
         }
     }
     let next_header = field_u64(node, "ipv6.nxt").unwrap_or(0);
     if !forced_data && is_registered_transport(next_header) && node.children.is_empty() {
-        return format!(
-            "Unknown IP Protocol: {} ({next_header})",
-            ip_protocol_name(next_header)
-        );
+        return format!("Unknown IP Protocol: {}", ip_protocol_label(next_header));
     }
     String::new()
 }

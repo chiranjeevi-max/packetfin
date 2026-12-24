@@ -2150,7 +2150,7 @@ fn evaluate_function<'a>(
                         RuntimeValue::Ipv4(bytes) => u64::try_from(bytes.len()).ok()?,
                         RuntimeValue::Ipv6(bytes) => u64::try_from(bytes.len()).ok()?,
                         RuntimeValue::Protocol(node, _) => {
-                            u64::try_from(protocol_length(node)).ok()?
+                            u64::try_from(protocol_length(node, tree.frame.range.length)).ok()?
                         }
                         _ => return None,
                     };
@@ -2511,24 +2511,40 @@ fn prefix_matches(value: &[u8], network: &[u8], prefix: u8) -> bool {
     )
 }
 
-fn protocol_length(node: &Node) -> usize {
+/// The bytes a protocol covers: its header extent for the link, network and
+/// transport layers, its field union otherwise.
+///
+/// A header extent comes from the header's own length fields and stops at
+/// the last captured byte, so a truncated header is only as long as the
+/// bytes present: a 19-byte IPv4 header has `len(ip) == 19`, not 20.
+fn protocol_length(node: &Node, frame_captured: usize) -> usize {
     let name = node.protocol.filter_name;
+    // The tree does not carry the reassembled PDUs and decrypted plaintext
+    // that nonzero range sources name. They hold application protocols,
+    // never the headers capped below, so only a frame node is capped.
+    let range_source_len = if node.range.source == 0 {
+        frame_captured
+    } else {
+        usize::MAX
+    };
+    let available = node.captured_from_offset(range_source_len);
+    let header = |declared: usize| declared.min(available);
     match name {
         "frame" | "dns" | "mdns" | "llmnr" | "data" | "raw" => node.range.length,
-        "eth" => 14,
-        "vlan" | "ieee8021ad" => 4,
+        "eth" => header(14),
+        "vlan" | "ieee8021ad" => header(4),
         "sll" => {
             if node
                 .fields
                 .iter()
                 .any(|field| field.def.abbrev == "sll.ifindex")
             {
-                20
+                header(20)
             } else {
-                16
+                header(16)
             }
         }
-        "null" => 4,
+        "null" => header(4),
         "llc" => {
             let has_type_or_oui = node
                 .fields
@@ -2537,7 +2553,7 @@ fn protocol_length(node: &Node) -> usize {
             let has_control = field_integer(node, "llc.control").is_some();
             let snap_prefix = field_integer(node, "llc.dsap") == Some(0xaa)
                 && field_integer(node, "llc.ssap") == Some(0xaa);
-            if has_type_or_oui || (snap_prefix && has_control) {
+            header(if has_type_or_oui || (snap_prefix && has_control) {
                 8
             } else if snap_prefix {
                 2
@@ -2547,18 +2563,20 @@ fn protocol_length(node: &Node) -> usize {
                 2
             } else {
                 1
-            }
+            })
         }
         "arp" => {
             let hw = field_integer(node, "arp.hw.size").unwrap_or(6);
             let proto = field_integer(node, "arp.proto.size").unwrap_or(4);
-            8_usize
-                .saturating_add(2_usize.saturating_mul(hw))
-                .saturating_add(2_usize.saturating_mul(proto))
+            header(
+                8_usize
+                    .saturating_add(2_usize.saturating_mul(hw))
+                    .saturating_add(2_usize.saturating_mul(proto)),
+            )
         }
-        "ip" => field_integer(node, "ip.hdr_len").unwrap_or(20),
-        "tcp" => field_integer(node, "tcp.hdr_len").unwrap_or(20),
-        "udp" => 8,
+        "ip" => header(field_integer(node, "ip.hdr_len").unwrap_or(20)),
+        "tcp" => header(field_integer(node, "tcp.hdr_len").unwrap_or(20)),
+        "udp" => header(8),
         "ipv6" => {
             let mut length = 40_usize;
             for child in &node.children {
@@ -2566,11 +2584,11 @@ fn protocol_length(node: &Node) -> usize {
                     length = length.saturating_add(extension_chain_length(child));
                 }
             }
-            length
+            header(length)
         }
         "icmp" | "icmpv6" => node.range.length,
-        "ipv6.hopopts" => declared_extension_length(node, "ipv6.hopopts.len"),
-        "ipv6.dstopts" => declared_extension_length(node, "ipv6.dstopts.len"),
+        "ipv6.hopopts" => header(declared_extension_length(node, "ipv6.hopopts.len")),
+        "ipv6.dstopts" => header(declared_extension_length(node, "ipv6.dstopts.len")),
         "ipv6.routing" => {
             let declared = field_integer(node, "ipv6.routing.len")
                 .map(|len| len.saturating_add(1).saturating_mul(8));

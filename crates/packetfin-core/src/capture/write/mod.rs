@@ -191,9 +191,13 @@ impl From<io::Error> for WriteError {
 pub struct CaptureWriter<W: Write> {
     inner: Inner<W>,
     finished: bool,
-    /// The finish failure to repeat. The sink is consumed before it flushes,
-    /// so a failed finish cannot be retried; every later call reports the
-    /// error that ended the stream instead of reporting success.
+    /// The failure that ended the stream, repeated by every later call.
+    ///
+    /// A failed finish consumes the sink, and an I/O error while writing
+    /// leaves an unknown prefix of the last block or compressed frame in
+    /// the output; writing again would duplicate or misalign those bytes.
+    /// A refused record (too large, unknown interface) writes nothing and
+    /// leaves the stream usable.
     failure: Option<WriteError>,
 }
 
@@ -224,7 +228,16 @@ impl<W: Write> CaptureWriter<W> {
         }
     }
 
-    /// Refuse work once the output is closed, repeating a finish failure.
+    /// Keep an I/O failure, after which the output holds an unknown prefix.
+    fn latch<T>(&mut self, result: Result<T, WriteError>) -> Result<T, WriteError> {
+        if let Err(error @ WriteError::Io(_)) = &result {
+            self.failure = Some(error.clone());
+        }
+        result
+    }
+
+    /// Refuse work once the output is closed or failed, repeating the
+    /// failure.
     fn ensure_open(&self) -> Result<(), WriteError> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
@@ -243,7 +256,7 @@ impl<W: Write> CaptureWriter<W> {
     /// selected frames.
     pub fn observe(&mut self, event: &CaptureEvent) -> Result<(), WriteError> {
         self.ensure_open()?;
-        match (&mut self.inner, event) {
+        let result = match (&mut self.inner, event) {
             (Inner::PcapNg(writer), CaptureEvent::Section(section)) => {
                 writer.observe_section(section)
             }
@@ -270,7 +283,8 @@ impl<W: Write> CaptureWriter<W> {
             (Inner::Pcap(writer), CaptureEvent::Frame(frame)) => {
                 writer.write_packet(&record(frame))
             }
-        }
+        };
+        self.latch(result)
     }
 
     /// Write a live capture's interfaces and open the output eagerly.
@@ -280,28 +294,31 @@ impl<W: Write> CaptureWriter<W> {
     /// snapshot length because live capture has no classic-pcap source.
     pub fn open_live(&mut self, interfaces: &[InterfaceInfo]) -> Result<(), WriteError> {
         self.ensure_open()?;
-        match &mut self.inner {
+        let result = match &mut self.inner {
             Inner::PcapNg(writer) => writer.open_live(interfaces),
             Inner::Pcap(writer) => writer.open_live(interfaces),
-        }
+        };
+        self.latch(result)
     }
 
     /// Write one packet.
     pub fn write_packet(&mut self, record: PacketRecord<'_>) -> Result<(), WriteError> {
         self.ensure_open()?;
-        match &mut self.inner {
+        let result = match &mut self.inner {
             Inner::PcapNg(writer) => writer.write_packet(&record),
             Inner::Pcap(writer) => writer.write_packet(&record),
-        }
+        };
+        self.latch(result)
     }
 
     /// Flush the current output without finishing the compression stream.
     pub fn flush(&mut self) -> Result<(), WriteError> {
         self.ensure_open()?;
-        match &mut self.inner {
+        let result = match &mut self.inner {
             Inner::PcapNg(writer) => writer.flush(),
             Inner::Pcap(writer) => writer.flush(),
-        }
+        };
+        self.latch(result)
     }
 
     /// Uncompressed output bytes written so far.
@@ -314,8 +331,8 @@ impl<W: Write> CaptureWriter<W> {
 
     /// Finish the output, including any compression stream.
     ///
-    /// A failure is latched: the sink is consumed before it flushes, so the
-    /// stream cannot be retried, and every later call repeats the error.
+    /// Any failure is latched: the sink is consumed before it flushes, so
+    /// the stream cannot be retried, and every later call repeats the error.
     pub fn finish(&mut self) -> Result<(), WriteError> {
         if let Some(error) = &self.failure {
             return Err(error.clone());

@@ -273,8 +273,10 @@ pub fn compare_owned_cases(suite: Suite, program: &str) -> Result<(), String> {
 
 /// Compare a run of `case` with its stored stdout and exit status.
 ///
-/// Both stdouts pass through the case's [`Suite::normalization`]; stderr is
-/// left out because diagnostics use Packetfin's own wording.
+/// A case registered under `tests/conformance/` is compared with its reviewed
+/// stdout instead of the stored one; the exit status always comes from the
+/// golden. Both stdouts pass through the case's [`Suite::normalization`];
+/// stderr is left out because diagnostics use Packetfin's own wording.
 pub fn compare_case(
     fixture: &str,
     case: &GoldenCase,
@@ -283,14 +285,46 @@ pub fn compare_case(
 ) -> Result<(), String> {
     let expected = load(fixture, case.id)?;
     let normalization = case.suite.normalization();
+    let (source, reference) =
+        reviewed(fixture, case.id).unwrap_or(("golden", expected.stdout.as_slice()));
     compare_stream(
         fixture,
         case.id,
-        "stdout",
-        &normalization.apply(&expected.stdout),
+        source,
+        &normalization.apply(reference),
         &normalization.apply(stdout),
     )?;
     compare_status(fixture, case.id, expected.status, status)
+}
+
+/// The expected run of one fixture case: the stored golden, with its
+/// stdout replaced by the reviewed output when the case is registered under
+/// `tests/conformance/`.
+///
+/// Tests that compare part of a stdout (named PDML lines, EK documents and
+/// layers) read their expectation here, so a reviewed case is held to the
+/// same output whichever comparison it uses.
+pub fn load_expected(fixture: &str, case: &str) -> Result<Golden, String> {
+    let mut golden = load(fixture, case)?;
+    if let Some((_, stdout)) = reviewed(fixture, case) {
+        golden.stdout = stdout.to_vec();
+    }
+    Ok(golden)
+}
+
+/// Whether `tests/conformance/` holds a reviewed stdout for this case.
+///
+/// A suite that compares part of a stdout checks such an entry in its own
+/// test, where its comparison lives: the golden must differ from the entry
+/// in the compared part, and the entry from the golden nowhere else.
+pub fn is_reviewed(fixture: &str, case: &str) -> bool {
+    reviewed(fixture, case).is_some()
+}
+
+/// The basis and reviewed stdout registered for a case, if any.
+fn reviewed(fixture: &str, case: &str) -> Option<(&'static str, &'static [u8])> {
+    crate::conformance::find(&format!("{fixture}/{case}.stdout"))
+        .map(|entry| (entry.basis, entry.contents.as_bytes()))
 }
 
 /// Load the stored stdout, stderr and exit status for one fixture case.
@@ -345,7 +379,7 @@ fn read(path: &std::path::Path, fixture: &str, case: &str) -> Result<Vec<u8>, St
 fn compare_stream(
     fixture: &str,
     case: &str,
-    stream: &str,
+    source: &str,
     expected: &[u8],
     observed: &[u8],
 ) -> Result<(), String> {
@@ -370,7 +404,7 @@ fn compare_stream(
         .get(first)
         .map_or_else(|| "<end>".to_string(), |byte| format!("0x{byte:02x}"));
     Err(format!(
-        "golden {fixture}/{case}: {stream} differs at byte {first} (line {line}): \
+        "{source} {fixture}/{case}: stdout differs at byte {first} (line {line}): \
          stored {stored_byte}, observed {observed_byte}; \
          stored {} bytes, observed {} bytes",
         expected.len(),
@@ -380,16 +414,17 @@ fn compare_stream(
 
 /// Decompress a capture stream and normalise implementation-specific bytes.
 ///
-/// gzip and lz4 output is stored decompressed because the compressed frame
-/// bytes are encoder-specific. A pcapng stream then gets its `shb_userappl`
-/// values replaced and its name-resolution block bodies canonicalised; pcap
-/// bytes are returned unchanged.
+/// gzip, lz4 and zstd output is stored decompressed because the compressed
+/// frame bytes are encoder-specific. A pcapng stream then gets its
+/// `shb_userappl` values replaced and its name-resolution block bodies
+/// canonicalised; pcap bytes are returned unchanged.
 pub fn normalize_capture(bytes: &[u8]) -> Vec<u8> {
     let decompressed = decompress_capture(bytes);
     normalize_pcapng(&decompressed).unwrap_or(decompressed)
 }
 
-/// Decode gzip or lz4 framing, leaving every other byte stream unchanged.
+/// Decode gzip, lz4 or zstd framing, leaving every other byte stream
+/// unchanged.
 fn decompress_capture(bytes: &[u8]) -> Vec<u8> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         let mut out = Vec::new();
@@ -407,8 +442,23 @@ fn decompress_capture(bytes: &[u8]) -> Vec<u8> {
         {
             return out;
         }
+    } else if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        && let Some(out) = decompress_zstd_frames(bytes)
+    {
+        return out;
     }
     bytes.to_vec()
+}
+
+/// Decode every concatenated zstd frame (RFC 8878 section 3.1).
+fn decompress_zstd_frames(mut bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    while !bytes.is_empty() {
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(bytes).ok()?;
+        decoder.read_to_end(&mut out).ok()?;
+        bytes = decoder.into_inner();
+    }
+    Some(out)
 }
 
 /// Replace the implementation-specific pcapng bytes both writers may choose.

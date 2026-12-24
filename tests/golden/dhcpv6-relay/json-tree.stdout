@@ -21,16 +21,16 @@
           "dhcpv6.hopcount": "0",
           "dhcpv6.linkaddr": "fe80::1",
           "dhcpv6.peeraddr": "fe80::2",
-          "dhcpv6.option.type_str": "Relay Message",
-          "dhcpv6.option.type_str_tree": {
+          "dhcpv6.option": {
             "dhcpv6.option.type": "9",
+            "dhcpv6.option.type_str": "Relay Message",
             "dhcpv6.option.length": "24",
             "dhcpv6": {
               "dhcpv6.msgtype": "1",
               "dhcpv6.xid": "0x123456",
-              "dhcpv6.option.type_str": "Client Identifier",
-              "dhcpv6.option.type_str_tree": {
+              "dhcpv6.option": {
                 "dhcpv6.option.type": "1",
+                "dhcpv6.option.type_str": "Client Identifier",
                 "dhcpv6.option.length": "10",
                 "dhcpv6.duid.bytes": "00:03:00:01:02:00:00:00:00:01",
                 "dhcpv6.duid.type": "3",
@@ -38,17 +38,17 @@
                 "dhcpv6.duidll.link_layer_addr": "02:00:00:00:00:01",
                 "dhcpv6.duidll.link_layer_addr_ether": "02:00:00:00:00:01"
               },
-              "dhcpv6.option.type_str": "Option Request",
-              "dhcpv6.option.type_str_tree": {
+              "dhcpv6.option": {
                 "dhcpv6.option.type": "6",
+                "dhcpv6.option.type_str": "Option Request",
                 "dhcpv6.option.length": "2",
                 "dhcpv6.requested_option_code": "23"
               }
             }
           },
-          "dhcpv6.option.type_str": "Interface-Id",
-          "dhcpv6.option.type_str_tree": {
+          "dhcpv6.option": {
             "dhcpv6.option.type": "18",
+            "dhcpv6.option.type_str": "Interface-Id",
             "dhcpv6.option.length": "4",
             "dhcpv6.interface_id": "65:74:68:30"
           }
@@ -78,16 +78,16 @@
           "dhcpv6.hopcount": "0",
           "dhcpv6.linkaddr": "fe80::1",
           "dhcpv6.peeraddr": "fe80::2",
-          "dhcpv6.option.type_str": "Relay Message",
-          "dhcpv6.option.type_str_tree": {
+          "dhcpv6.option": {
             "dhcpv6.option.type": "9",
+            "dhcpv6.option.type_str": "Relay Message",
             "dhcpv6.option.length": "10",
             "dhcpv6": {
               "dhcpv6.msgtype": "7",
               "dhcpv6.xid": "0x123456",
-              "dhcpv6.option.type_str": "Status code",
-              "dhcpv6.option.type_str_tree": {
+              "dhcpv6.option": {
                 "dhcpv6.option.type": "13",
+                "dhcpv6.option.type_str": "Status code",
                 "dhcpv6.option.length": "2",
                 "dhcpv6.status_code": "0"
               }
@@ -147,9 +147,9 @@
           "dhcpv6.hopcount": "0",
           "dhcpv6.linkaddr": "fe80::1",
           "dhcpv6.peeraddr": "fe80::2",
-          "dhcpv6.option.type_str": "Client Identifier",
-          "dhcpv6.option.type_str_tree": {
+          "dhcpv6.option": {
             "dhcpv6.option.type": "1",
+            "dhcpv6.option.type_str": "Client Identifier",
             "dhcpv6.option.length": "10",
             "dhcpv6.duid.bytes": "00:03:00:01:02:00:00:00:00:01",
             "dhcpv6.duid.type": "3",
@@ -157,16 +157,16 @@
             "dhcpv6.duidll.link_layer_addr": "02:00:00:00:00:01",
             "dhcpv6.duidll.link_layer_addr_ether": "02:00:00:00:00:01"
           },
-          "dhcpv6.option.type_str": "Relay Message",
-          "dhcpv6.option.type_str_tree": {
+          "dhcpv6.option": {
             "dhcpv6.option.type": "9",
+            "dhcpv6.option.type_str": "Relay Message",
             "dhcpv6.option.length": "24",
             "dhcpv6": {
               "dhcpv6.msgtype": "1",
               "dhcpv6.xid": "0x123456",
-              "dhcpv6.option.type_str": "Client Identifier",
-              "dhcpv6.option.type_str_tree": {
+              "dhcpv6.option": {
                 "dhcpv6.option.type": "1",
+                "dhcpv6.option.type_str": "Client Identifier",
                 "dhcpv6.option.length": "10",
                 "dhcpv6.duid.bytes": "00:03:00:01:02:00:00:00:00:01",
                 "dhcpv6.duid.type": "3",
@@ -174,9 +174,9 @@
                 "dhcpv6.duidll.link_layer_addr": "02:00:00:00:00:01",
                 "dhcpv6.duidll.link_layer_addr_ether": "02:00:00:00:00:01"
               },
-              "dhcpv6.option.type_str": "Option Request",
-              "dhcpv6.option.type_str_tree": {
+              "dhcpv6.option": {
                 "dhcpv6.option.type": "6",
+                "dhcpv6.option.type_str": "Option Request",
                 "dhcpv6.option.length": "2",
                 "dhcpv6.requested_option_code": "23"
               }
@@ -208,16 +208,16 @@
           "dhcpv6.hopcount": "0",
           "dhcpv6.linkaddr": "fe80::1",
           "dhcpv6.peeraddr": "fe80::2",
-          "dhcpv6.option.type_str": "Relay Message",
-          "dhcpv6.option.type_str_tree": {
+          "dhcpv6.option": {
             "dhcpv6.option.type": "9",
+            "dhcpv6.option.type_str": "Relay Message",
             "dhcpv6.option.length": "24",
             "dhcpv6": {
               "dhcpv6.msgtype": "1",
               "dhcpv6.xid": "0x123456",
-              "dhcpv6.option.type_str": "Client Identifier",
-              "dhcpv6.option.type_str_tree": {
+              "dhcpv6.option": {
                 "dhcpv6.option.type": "1",
+                "dhcpv6.option.type_str": "Client Identifier",
                 "dhcpv6.option.length": "10",
                 "dhcpv6.duid.bytes": "00:03:00:01:02:00:00:00:00:01",
                 "dhcpv6.duid.type": "3",
@@ -225,24 +225,24 @@
                 "dhcpv6.duidll.link_layer_addr": "02:00:00:00:00:01",
                 "dhcpv6.duidll.link_layer_addr_ether": "02:00:00:00:00:01"
               },
-              "dhcpv6.option.type_str": "Option Request",
-              "dhcpv6.option.type_str_tree": {
+              "dhcpv6.option": {
                 "dhcpv6.option.type": "6",
+                "dhcpv6.option.type_str": "Option Request",
                 "dhcpv6.option.length": "2",
                 "dhcpv6.requested_option_code": "23"
               }
             }
           },
-          "dhcpv6.option.type_str": "Relay Message",
-          "dhcpv6.option.type_str_tree": {
+          "dhcpv6.option": {
             "dhcpv6.option.type": "9",
+            "dhcpv6.option.type_str": "Relay Message",
             "dhcpv6.option.length": "10",
             "dhcpv6": {
               "dhcpv6.msgtype": "7",
               "dhcpv6.xid": "0x123456",
-              "dhcpv6.option.type_str": "Status code",
-              "dhcpv6.option.type_str_tree": {
+              "dhcpv6.option": {
                 "dhcpv6.option.type": "13",
+                "dhcpv6.option.type_str": "Status code",
                 "dhcpv6.option.length": "2",
                 "dhcpv6.status_code": "0"
               }

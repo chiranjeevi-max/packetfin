@@ -240,7 +240,7 @@ fn standard_input_matches_golden() {
             std::process::exit(1);
         }
     };
-    let expected = match golden::load(fixture.name, "frame-fields") {
+    let expected = match golden::load_expected(fixture.name, "frame-fields") {
         Ok(golden) => golden,
         Err(message) => {
             eprintln!("{message}");

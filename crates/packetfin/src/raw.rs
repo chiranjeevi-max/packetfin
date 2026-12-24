@@ -8,6 +8,10 @@
 use packetfin_core::tree::Bytes;
 use packetfin_core::{Frame, Range};
 
+/// The raw value PDML, JSON and EK print for a field whose range runs past
+/// the captured bytes of its data source.
+pub(crate) const FIELD_LENGTH_INVALID: &str = "field length invalid.";
+
 /// The buffer a range source refers to.
 pub(crate) fn source_bytes<'a>(frame: &'a Frame, sources: &'a [Bytes], source: u32) -> &'a [u8] {
     if source == 0 {

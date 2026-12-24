@@ -608,10 +608,38 @@ impl State {
         let time_width = (dur_w + 1).max(3) as usize;
         let invl_col_w = 2 * (time_width + 3);
 
+        // A capture without elapsed time (no frames, or one timestamp) is one
+        // zero-length interval, so its totals still print as a row.
+        let computed_rows = if interval == 0 || duration == 0 {
+            1
+        } else {
+            duration / interval + u64::from(!duration.is_multiple_of(interval))
+        };
+        // A hostile interval cannot make the renderer print unbounded rows.
+        // When the budget capped storage, print only rows that exist; an
+        // uncapped run keeps zero-filled gaps.
+        let mut num_rows = computed_rows.min(MAX_BUCKETS as u64);
+        if self.capped {
+            let stored = self
+                .columns
+                .iter()
+                .map(|column| column.rows.len())
+                .max()
+                .unwrap_or(0);
+            num_rows = num_rows.min(u64::try_from(stored).unwrap_or(0));
+        }
+        let truncated = num_rows < computed_rows;
+        let rows = RowSpans {
+            count: num_rows,
+            truncated,
+            duration,
+            interval,
+        };
+
         let mut widths = Vec::with_capacity(self.columns.len());
         let mut tabrow_w = invl_col_w;
         for column in &self.columns {
-            let width = column_width(column, interval);
+            let width = column_width(column, rows);
             tabrow_w += width + 3;
             widths.push(width);
         }
@@ -648,49 +676,25 @@ impl State {
         )?;
         write_column_header(output, borderlen, tabrow_w, invl_col_w, spec, &widths, self)?;
 
-        let computed_rows = if interval == 0 || duration == 0 {
-            0
-        } else {
-            duration / interval + u64::from(!duration.is_multiple_of(interval))
-        };
-        // A hostile interval cannot make the renderer print unbounded rows.
-        // When the budget capped storage, print only rows that exist; an
-        // uncapped run keeps zero-filled gaps.
-        let mut num_rows = computed_rows.min(MAX_BUCKETS as u64);
-        if self.capped {
-            let stored = self
-                .columns
-                .iter()
-                .map(|column| column.rows.len())
-                .max()
-                .unwrap_or(0);
-            num_rows = num_rows.min(u64::try_from(stored).unwrap_or(0));
-        }
-        let truncated = num_rows < computed_rows;
         let dur_w = time_width;
-        let mut row_start = 0_u64;
         for row_index in 0..num_rows {
             let last = row_index + 1 == num_rows;
-            let start = time_text(row_index.saturating_mul(interval), precision);
+            let row_start = row_index.saturating_mul(interval);
+            let start = time_text(row_start, precision);
             let end = if precision == 0 && last && !truncated {
                 "Dur".to_string()
             } else {
                 time_text((row_index + 1).saturating_mul(interval), precision)
             };
-            let _ = row_start;
-            row_start += interval;
             write!(output, "|{start:>dur_w$} <")?;
             write!(output, "> {end:<dur_w$}|")?;
+            let span = rows.span(row_index);
             for (index, column) in self.columns.iter().enumerate() {
                 let row = column
                     .rows
                     .get(usize::try_from(row_index).unwrap_or(usize::MAX));
-                let value = column_value(
-                    column,
-                    row,
-                    interval,
-                    widths.get(index).copied().unwrap_or(2),
-                );
+                let value =
+                    column_value(column, row, span, widths.get(index).copied().unwrap_or(2));
                 write!(output, " {value} |")?;
             }
             if tabrow_w < borderlen {
@@ -982,7 +986,47 @@ fn is_signed(field_type: FieldType) -> bool {
     )
 }
 
-fn column_width(column: &Column, interval: u64) -> usize {
+/// The rows a table prints and the time each one covers.
+#[derive(Clone, Copy)]
+struct RowSpans {
+    count: u64,
+    truncated: bool,
+    duration: u64,
+    interval: u64,
+}
+
+impl RowSpans {
+    /// The time a row's rate divides by. The final interval ends at the
+    /// printed duration, rounded like its `Dur` label, so a rate over it
+    /// divides by the width the row shows.
+    fn span(self, row_index: u64) -> u64 {
+        let remaining = self
+            .duration
+            .saturating_sub(row_index.saturating_mul(self.interval));
+        let last = row_index.saturating_add(1) == self.count;
+        if last && !self.truncated && remaining > 0 && remaining < self.interval {
+            remaining
+        } else {
+            self.interval
+        }
+    }
+
+    /// The whole-second load the column is sized for: the largest count
+    /// over a full interval, or a short final interval's load when that is
+    /// wider, so every printed value fits.
+    fn peak_load(self, column: &Column) -> u64 {
+        let full = column.max_vals.checked_div(self.interval).unwrap_or(0);
+        let last = self.count.saturating_sub(1);
+        let short = column
+            .rows
+            .get(usize::try_from(last).unwrap_or(usize::MAX))
+            .and_then(|row| row.counter.checked_div(self.span(last)))
+            .unwrap_or(0);
+        full.max(short)
+    }
+}
+
+fn column_width(column: &Column, rows: RowSpans) -> usize {
     match column.kind {
         IoCalc::FramesAndBytes => column.max_frame.max(1).to_string().len().max(6),
         IoCalc::Count => bytes_width(column.max_vals),
@@ -997,7 +1041,7 @@ fn column_width(column: &Column, interval: u64) -> usize {
                 }
                 Some(FieldType::RelativeTime) => {
                     let scaled = match column.kind {
-                        IoCalc::Load => column.max_vals.checked_div(interval).unwrap_or(0),
+                        IoCalc::Load => rows.peak_load(column),
                         IoCalc::Avg => column.max_vals,
                         _ => (column.max_vals.saturating_add(500_000_000)) / 1_000_000_000,
                     };
@@ -1080,11 +1124,13 @@ fn column_value(column: &Column, row: Option<&Row>, interval: u64, width: usize)
             if !relative {
                 return format!("{:>width$}", row.counter);
             }
-            if interval == 0 {
-                return format!("{:>width$}", 0);
-            }
-            let seconds = row.counter / interval;
-            let micros = (row.counter % interval).saturating_mul(1_000_000) / interval;
+            // A zero-length interval carries no load.
+            let seconds = row.counter.checked_div(interval).unwrap_or(0);
+            let micros = row
+                .counter
+                .checked_rem(interval)
+                .and_then(|rest| rest.saturating_mul(1_000_000).checked_div(interval))
+                .unwrap_or(0);
             format!(
                 "{:>mag$}.{:06}",
                 seconds,

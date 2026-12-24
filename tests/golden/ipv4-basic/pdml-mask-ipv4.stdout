@@ -151,6 +151,12 @@
       <field name="ip.flags.rb" showname="1... .... = Reserved bit: Set" size="1" pos="20" show="True" value="1" unmaskedvalue="80"/>
       <field name="ip.flags.df" showname=".0.. .... = Don&#x27;t fragment: Not set" size="1" pos="20" show="False" value="0" unmaskedvalue="80"/>
       <field name="ip.flags.mf" showname="..0. .... = More fragments: Not set" size="1" pos="20" show="False" value="0" unmaskedvalue="80"/>
+      <field name="_ws.expert" showname="Expert Info (Warning/Protocol): Reserved bit is set (must be zero)" size="0" pos="20">
+        <field name="ip.flags.rb.set" showname="Reserved bit is set (must be zero)" size="0" pos="0" show="" value=""/>
+        <field name="_ws.expert.message" showname="Message: Reserved bit is set (must be zero)" hide="yes" size="0" pos="0" show="Reserved bit is set (must be zero)"/>
+        <field name="_ws.expert.severity" showname="Severity level: Warning" size="0" pos="0" show="6291456"/>
+        <field name="_ws.expert.group" showname="Group: Protocol" size="0" pos="0" show="150994944"/>
+      </field>
     </field>
     <field name="ip.frag_offset" showname="...0 0000 0000 0000 = Fragment Offset: 0" size="2" pos="20" show="0" value="0" unmaskedvalue="8000"/>
     <field name="ip.ttl" showname="Time to Live: 1" size="1" pos="22" show="1" value="01">

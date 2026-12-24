@@ -6,11 +6,14 @@
 //! then options with 16-bit type and length. Identity associations
 //! (IA_NA/IA_TA/IA_PD), IA Address and IA Prefix nest further options; every
 //! nested body is bounded by its declared length and the enclosing option.
-//! A truncated option header or a body that runs past the message is skipped,
-//! so the rest of the message still decodes.
+//! A truncated option header ends the options around it. An option whose
+//! body runs past the message, or past the option that encloses it, keeps
+//! its type and length over the bytes present, carries a Bogus length error
+//! and ends the options around it, since the next one's start is unknown;
+//! options after the enclosing one still decode.
 //!
-//! Each option is a `dhcpv6.option.type_str` container that holds its type,
-//! length and decoded subfields.
+//! Each option is a `dhcpv6.option` container that holds its type, length
+//! and decoded subfields.
 
 use crate::decode::bytes::{ascii_lossy, hex_lower, link_layer_mac, link_layer_text};
 use crate::decode::{DecodeContext, MAX_DECODE_DEPTH};
@@ -179,19 +182,16 @@ fn parse_options(
         let option_type = u16::from_be_bytes([header[0], header[1]]);
         let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
         let body_start = position + 4;
-        let Some(body) = data.get(body_start..body_start + length) else {
-            // Ignore an option whose declared body is not captured.
-            break;
-        };
+        let body = data.get(body_start..body_start + length);
+        // An option whose declared body runs past the message keeps the
+        // bytes that are there: RFC 8415 section 21.1 counts the length in
+        // octets of option-data, so the header is still readable.
+        let option_end = body.map_or(end, |_| body_start + length);
         let name = option_name(option_type)
             .map(str::to_string)
             .unwrap_or_else(|| format!("DHCP option {option_type}"));
-        let field = parent.add_container(
-            &fields::DHCPV6_OPTION_TYPE_STR,
-            Range::new(base + position, 4 + length),
-            Some(name.clone()),
-        );
-        field.value = Value::String(name);
+        let option_range = Range::new(base + position, option_end - position);
+        let field = parent.add_container(&fields::DHCPV6_OPTION, option_range, Some(name.clone()));
         let type_label = match option_name(option_type) {
             Some(name) => format!("Option: {name} ({option_type})"),
             None => format!("Option: Unknown ({option_type})"),
@@ -202,11 +202,30 @@ fn parse_options(
             Value::Uint16(option_type),
         );
         type_field.showname = Some(type_label);
-        field.add_field(
+        // The option name is also a hidden, filterable string.
+        let type_str = field.add_field(
+            &fields::DHCPV6_OPTION_TYPE_STR,
+            option_range,
+            Value::String(name.clone()),
+        );
+        type_str.showname = Some(name);
+        type_str.hidden = true;
+        let length_field = field.add_field(
             &fields::DHCPV6_OPTION_LENGTH,
             Range::new(base + position + 2, 2),
             Value::Uint16(u16::try_from(length).unwrap_or(u16::MAX)),
         );
+        let Some(body) = body else {
+            length_field.add_expert_for(
+                ExpertInfo {
+                    severity: Severity::Error,
+                    group: Group::Malformed,
+                    message: "Bogus length".to_string(),
+                },
+                &fields::DHCPV6_BOGUS_LENGTH,
+            );
+            break;
+        };
         if option_type == OPTION_RELAY_MESSAGE {
             relay_message = true;
         }
@@ -568,7 +587,9 @@ fn decode_duid(node: &mut dyn FieldParent, body: &[u8], offset: usize, option_of
                     Value::Uint16(hardware_type),
                 );
                 if let Some(time) = read_u32(body, 4) {
-                    let unix = i64::from(DUID_EPOCH_OFFSET.wrapping_add(time));
+                    // RFC 8415 section 11.2: seconds since 2000-01-01 UTC,
+                    // modulo 2^32, so the sum needs more than 32 bits.
+                    let unix = i64::from(DUID_EPOCH_OFFSET) + i64::from(time);
                     node.add_field(
                         &fields::DHCPV6_DUIDLLT_TIME,
                         Range::new(offset + 4, 4),

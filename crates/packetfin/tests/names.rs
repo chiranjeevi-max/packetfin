@@ -521,11 +521,10 @@ fn a_disabled_port_protocol_leaves_the_tcp_stream_undecoded() {
         let streamed = text(&streamed);
         assert_eq!(streamed, text(&segments), "{capture}");
         for line in streamed.lines() {
-            assert_eq!(
-                line.split_whitespace().nth(5),
-                Some("TCP"),
-                "{capture}: {line}"
-            );
+            let protocol = line
+                .split_once(" \u{2192} ")
+                .and_then(|(_, rest)| rest.split_whitespace().nth(1));
+            assert_eq!(protocol, Some("TCP"), "{capture}: {line}");
         }
     }
 }

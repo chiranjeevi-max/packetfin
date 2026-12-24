@@ -121,6 +121,7 @@ impl<'a> EkWriter<'a> {
                 ("timestamp".to_string(), Ek::string(timestamp.to_string())),
                 ("no_".to_string(), Ek::string(columns.number.to_string())),
                 ("time".to_string(), Ek::string(columns.time)),
+                ("delta".to_string(), Ek::string(columns.delta)),
                 ("source".to_string(), Ek::string(columns.source)),
                 ("destination".to_string(), Ek::string(columns.destination)),
                 ("protocol".to_string(), Ek::string(columns.protocol)),
@@ -1116,7 +1117,7 @@ fn raw_field_value(
     {
         return Some(RawValue::Text(masked.value));
     }
-    if field.range.source == 0
+    let bytes = if field.range.source == 0
         && let Some(bytes) = node_source
     {
         let end = field
@@ -1124,15 +1125,14 @@ fn raw_field_value(
             .offset
             .saturating_add(field.range.length)
             .min(bytes.len());
-        return Some(RawValue::Bytes(Bytes::from(
-            bytes.get(field.range.offset..end).unwrap_or(&[]).to_vec(),
-        )));
+        bytes.get(field.range.offset..end).unwrap_or(&[])
+    } else {
+        crate::raw::raw_bytes(frame, sources, field.range)
+    };
+    if bytes.len() < field.range.length {
+        return Some(RawValue::Text(crate::raw::FIELD_LENGTH_INVALID.to_string()));
     }
-    Some(RawValue::Bytes(Bytes::from(crate::raw::raw_bytes(
-        frame,
-        sources,
-        field.range,
-    ))))
+    Some(RawValue::Bytes(Bytes::from(bytes.to_vec())))
 }
 
 fn quote_sibling(child: &Node, scope: Scope) -> bool {
@@ -1140,10 +1140,7 @@ fn quote_sibling(child: &Node, scope: Scope) -> bool {
 }
 
 fn protocol_extent(node: &Node, scope: Scope, captured_len: usize) -> usize {
-    let captured_len = node
-        .source
-        .as_ref()
-        .map_or(captured_len, |source| source.len());
+    let captured_len = node.data_len(captured_len);
     let start = node.range.offset;
     let mut end = if detail::is_extension(node.protocol.filter_name) {
         extension_extent(node, scope, captured_len)
@@ -1160,10 +1157,7 @@ fn protocol_extent(node: &Node, scope: Scope, captured_len: usize) -> usize {
 }
 
 fn nested_extent(node: &Node, scope: Scope, captured_len: usize) -> usize {
-    let captured_len = node
-        .source
-        .as_ref()
-        .map_or(captured_len, |source| source.len());
+    let captured_len = node.data_len(captured_len);
     if detail::is_extension(node.protocol.filter_name) {
         extension_extent(node, scope, captured_len)
     } else {
@@ -1175,10 +1169,7 @@ fn nested_extent(node: &Node, scope: Scope, captured_len: usize) -> usize {
 }
 
 fn extension_extent(node: &Node, scope: Scope, captured_len: usize) -> usize {
-    let captured_len = node
-        .source
-        .as_ref()
-        .map_or(captured_len, |source| source.len());
+    let captured_len = node.data_len(captured_len);
     let start = node.range.offset;
     let mut end = json::fields_end(node);
     if let Some(declared) = json::extension_declared_length(node) {

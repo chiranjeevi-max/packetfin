@@ -696,6 +696,50 @@ fn stats_budget_caps_a_flow_flood() -> Result<(), String> {
     Ok(())
 }
 
+#[test]
+fn io_stat_load_columns_fit_a_short_final_interval() -> Result<(), String> {
+    use packetfin_testkit::pcap::Pcap;
+    use packetfin_testkit::{ByteOrder, Timestamp, TimestampResolution};
+
+    // One frame at 0 s, then ten UDP flows that each send at 10.0 and
+    // 10.5 s. The 10.5 s capture ends the second interval after 0.5 s, so
+    // its load is 10 while no full interval reaches 1.
+    let mut capture = Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
+    capture.push(Timestamp::new(1_700_000_000, 0), flow_frame(100))?;
+    for micros in [0, 500_000] {
+        for flow in 0..10 {
+            capture.push(Timestamp::new(1_700_000_010, micros), flow_frame(flow))?;
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "packetfin-io-stat-short-load-{}.pcap",
+        std::process::id()
+    ));
+    std::fs::write(&path, capture.to_bytes()?).map_err(|error| error.to_string())?;
+    let run = run(&[
+        OsString::from("-n"),
+        OsString::from("-q"),
+        OsString::from("-z"),
+        OsString::from("io,stat,10,LOAD(udp.time_delta)udp.time_delta"),
+        OsString::from("-r"),
+        path.as_os_str().to_owned(),
+    ]);
+    std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run.stderr));
+    let stdout = text(&run.stdout);
+    assert!(stdout.contains("| 10 <> Dur| 10.000000 |"), "{stdout}");
+    let widths: Vec<usize> = stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.chars().count())
+        .collect();
+    assert!(
+        widths.windows(2).all(|pair| pair.first() == pair.last()),
+        "every table line must have the same width: {widths:?}\n{stdout}"
+    );
+    Ok(())
+}
+
 /// The first data cell of the single `io,stat` interval row.
 fn interval_value(table: &str, spec: &str) -> String {
     let row = table

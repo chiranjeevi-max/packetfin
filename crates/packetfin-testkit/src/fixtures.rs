@@ -149,6 +149,37 @@ macro_rules! field_output_args {
 }
 
 const SUMMARY_ARGS: &[&str] = &["-n", "-r", "{fixture}"];
+
+/// `-E escape_formulas` alone, with each quoting style, and unquoted with
+/// the apostrophe as separator, where the prefix is escaped like one.
+const FIELD_FORMULAS_CASE_SPECS: &[CaseSpec] = &[
+    CaseSpec {
+        id: "field-escape-formulas",
+        suite: Suite::Fields,
+        args: field_output_args!("-E", "escape_formulas=y"),
+    },
+    CaseSpec {
+        id: "field-escape-formulas-off",
+        suite: Suite::Fields,
+        args: field_output_args!("-E", "escape_formulas=n"),
+    },
+    CaseSpec {
+        id: "field-escape-formulas-quote-double",
+        suite: Suite::Fields,
+        args: field_output_args!("-E", "escape_formulas=y", "-E", "quote=d"),
+    },
+    CaseSpec {
+        id: "field-escape-formulas-quote-single",
+        suite: Suite::Fields,
+        args: field_output_args!("-E", "escape_formulas=y", "-E", "quote=s"),
+    },
+    CaseSpec {
+        id: "field-escape-formulas-separator",
+        suite: Suite::Fields,
+        args: field_output_args!("-E", "escape_formulas=y", "-E", "separator='"),
+    },
+];
+
 const FRAME_FIELDS_ARGS: &[&str] = &[
     "-n",
     "-T",
@@ -852,7 +883,7 @@ const LINK_IP_FIELDS_ARGS: &[&str] = &[
 
 const XML_ESCAPE_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     id: "pdml-escape",
-    suite: Suite::PdmlLines(&["dns.qry.name", "dns.txt"]),
+    suite: Suite::PdmlLines(&["dns.qry.name", "dns.resp.name", "dns.txt"]),
     args: &["-n", "-T", "pdml", "-r", "{fixture}"],
 }];
 
@@ -2064,6 +2095,24 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
         args: &["-n", "-r", "{fixture}", "-w", "{output}.lz4"],
     },
     CaseSpec {
+        id: "write-zstd",
+        suite: Suite::Write(&[]),
+        args: &["-n", "-r", "{fixture}", "-w", "{output}.zst"],
+    },
+    CaseSpec {
+        id: "write-explicit-zstd",
+        suite: Suite::Write(&[]),
+        args: &[
+            "-n",
+            "-r",
+            "{fixture}",
+            "--compress",
+            "zstd",
+            "-w",
+            "{output}",
+        ],
+    },
+    CaseSpec {
         id: "write-explicit-gzip",
         suite: Suite::Write(&[]),
         args: &[
@@ -2233,6 +2282,20 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
         ],
     },
     CaseSpec {
+        id: "write-stdout-zstd",
+        suite: Suite::Write(&[]),
+        args: &[
+            "-n",
+            "-r",
+            "{fixture}",
+            "-q",
+            "--compress",
+            "zstd",
+            "-w",
+            "-",
+        ],
+    },
+    CaseSpec {
         id: "write-two-pass",
         suite: Suite::Write(&[]),
         args: &[
@@ -2361,24 +2424,6 @@ const REWRITE_BASIC_CASE_SPECS: &[CaseSpec] = &[
         id: "write-fail-stdout-print",
         suite: Suite::Write(&[]),
         args: &["-n", "-r", "{fixture}", "-w", "-", "-P"],
-    },
-    CaseSpec {
-        id: "write-fail-zst",
-        suite: Suite::Write(&[]),
-        args: &["-n", "-r", "{fixture}", "-w", "{scratch}.zst"],
-    },
-    CaseSpec {
-        id: "write-fail-zstd",
-        suite: Suite::Write(&[]),
-        args: &[
-            "-n",
-            "-r",
-            "{fixture}",
-            "--compress",
-            "zstd",
-            "-w",
-            "{scratch}",
-        ],
     },
     CaseSpec {
         id: "write-fail-compress-unknown",
@@ -4961,6 +5006,21 @@ const FRAGMENT_TRANSPORTS_CASE_SPECS: &[CaseSpec] = &[
         id: "summary-two-pass",
         suite: Suite::Summary,
         args: &["-n", "-2", "-r", "{fixture}"],
+    },
+];
+
+/// The HTTP request spans both segments, so its protocol extent is the
+/// whole reassembled request, not the fragmented datagram.
+const FRAGMENT_HTTP_SEGMENT_CASE_SPECS: &[CaseSpec] = &[
+    CaseSpec {
+        id: "pdml-http",
+        suite: Suite::PdmlLines(&["http"]),
+        args: &["-n", "-T", "pdml", "-r", "{fixture}"],
+    },
+    CaseSpec {
+        id: "ek-x-extents",
+        suite: Suite::EkExtents(&[("http_raw", 81)]),
+        args: &["-n", "-x", "-T", "ek", "-Y", "http", "-r", "{fixture}"],
     },
 ];
 
@@ -11646,6 +11706,12 @@ static FIXTURES: &[Fixture] = &[
         case_specs: &[REWRITE_TRUNCATED_CASE_SPECS],
     },
     Fixture {
+        name: "field-formulas",
+        extension: "pcapng",
+        builder: build_field_formulas,
+        case_specs: &[FIELD_FORMULAS_CASE_SPECS],
+    },
+    Fixture {
         name: "field-output",
         extension: "pcapng",
         builder: build_field_output,
@@ -11815,6 +11881,12 @@ static FIXTURES: &[Fixture] = &[
         extension: "pcap",
         builder: build_fragment_transports,
         case_specs: &[FRAGMENT_TRANSPORTS_CASE_SPECS],
+    },
+    Fixture {
+        name: "fragment-http-segment",
+        extension: "pcap",
+        builder: build_fragment_http_segment,
+        case_specs: &[FRAGMENT_HTTP_SEGMENT_CASE_SPECS],
     },
     Fixture {
         name: "fragment-tunnel",
@@ -12045,10 +12117,20 @@ static FIXTURES: &[Fixture] = &[
         case_specs: &[DNS_COMPRESSION_CASE_SPECS],
     },
     Fixture {
+        name: "dns-label-text",
+        extension: "pcap",
+        builder: build_dns_label_text,
+        case_specs: &[DNS_LABEL_TEXT_CASE_SPECS, DNS_NAME_LEVEL_CASE_SPECS],
+    },
+    Fixture {
         name: "dns-malformed",
         extension: "pcap",
         builder: build_dns_malformed,
-        case_specs: &[DNS_CASE_SPECS, DNS_MALFORMED_MASK_CASE_SPECS],
+        case_specs: &[
+            DNS_CASE_SPECS,
+            DNS_MALFORMED_MASK_CASE_SPECS,
+            DNS_NAME_LEVEL_CASE_SPECS,
+        ],
     },
     Fixture {
         name: "dns-mdns-llmnr",
@@ -13327,6 +13409,12 @@ static FIXTURES: &[Fixture] = &[
         case_specs: &[STATS_IO_STAT_CASE_SPECS],
     },
     Fixture {
+        name: "stats-io-stat-rounded",
+        extension: "pcap",
+        builder: build_stats_io_stat_rounded,
+        case_specs: &[STATS_IO_STAT_ROUNDED_CASE_SPECS],
+    },
+    Fixture {
         name: "stats-conv",
         extension: "pcap",
         builder: build_stats_conv,
@@ -14284,6 +14372,52 @@ const DNS_QUERY_RESPONSE_MASK_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
     ]),
     args: &["-n", "-T", "pdml", "-c", "1", "-r", "{fixture}"],
 }];
+
+/// The query name length and level statistics, which read a question's
+/// name length and label count.
+const DNS_NAME_LEVEL_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
+    id: "dns-tree",
+    suite: Suite::Stats,
+    args: &["-n", "-q", "-z", "dns,tree", "-r", "{fixture}"],
+}];
+
+/// Name text and name counts for labels that hold a dot or a backslash.
+const DNS_LABEL_TEXT_CASE_SPECS: &[CaseSpec] = &[
+    CaseSpec {
+        id: "summary",
+        suite: Suite::Summary,
+        args: &["-n", "-r", "{fixture}"],
+    },
+    CaseSpec {
+        id: "dns-fields",
+        suite: Suite::Fields,
+        args: &[
+            "-n",
+            "-T",
+            "fields",
+            "-e",
+            "frame.number",
+            "-e",
+            "dns.id",
+            "-e",
+            "dns.qry.name",
+            "-e",
+            "dns.qry.name.len",
+            "-e",
+            "dns.count.labels",
+            "-e",
+            "dns.resp.name",
+            "-e",
+            "dns.soa.mname",
+            "-e",
+            "dns.soa.rname",
+            "-e",
+            "dns.soa.rname.name",
+            "-r",
+            "{fixture}",
+        ],
+    },
+];
 
 /// The DNS flag lines `dns-malformed` compares in its PDML mask case.
 const DNS_MALFORMED_MASK_CASE_SPECS: &[CaseSpec] = &[CaseSpec {
@@ -15840,6 +15974,38 @@ fn build_rewrite_comments() -> Result<Vec<u8>, String> {
     file.to_bytes()
 }
 
+/// Interface names that a spreadsheet would read as formulas, and names
+/// that only resemble them.
+fn build_field_formulas() -> Result<Vec<u8>, String> {
+    let frame = ethernet_ipv4_udp()?;
+    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
+    for (index, name) in [
+        "=1+2",
+        "+plus",
+        "-minus",
+        "@at",
+        "  =spaced",
+        "a=b",
+        "'quoted",
+        "plain",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let interface = file.add_interface(
+            pcapng::Interface::ethernet()
+                .with_name(name)
+                .with_timestamp_resolution(TimestampResolution::Microsecond),
+        )?;
+        file.add_enhanced_packet(pcapng::EnhancedPacket::new(
+            interface,
+            Timestamp::new(TIMESTAMP_SECONDS + index as u64, 0),
+            frame.clone(),
+        ))?;
+    }
+    file.to_bytes()
+}
+
 /// Build three Ethernet/IPv4/UDP frames on interfaces whose names exercise
 /// every field-output escape and quoting rule: the first name carries a
 /// comma, both quote styles, a tab, a backslash and a newline, the second is
@@ -16766,6 +16932,68 @@ fn build_dns_compression() -> Result<Vec<u8>, String> {
             Timestamp::new(TIMESTAMP_SECONDS + index as u64, 0),
             dns_frame(53, 53_000, message)?,
         )?;
+    }
+    file.to_bytes()
+}
+
+/// Labels that hold the octets a presentation-form name uses as syntax.
+///
+/// A label is any octet string (RFC 2181 section 11), so a dot or backslash
+/// inside one is data; RFC 1035 section 5.1 quotes it with a backslash. The
+/// SOA RNAME's first label is a mailbox local part, which keeps its dot
+/// (RFC 1035 section 8). The family's truncated, malformed and padded
+/// variants cut a name inside such a label, follow it with a pointer to
+/// itself, and pad the Ethernet frame.
+fn build_dns_label_text() -> Result<Vec<u8>, String> {
+    let mut messages = Vec::new();
+
+    let mut split = dns_header(0x0060, 0x0100, [1, 0, 0, 0]);
+    split.extend_from_slice(&[3, b'a', b'.', b'b', 1, b'c', 0]);
+    split.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    messages.push(split.clone());
+
+    let mut quoted = dns_header(0x0061, 0x0100, [1, 0, 0, 0]);
+    quoted.extend_from_slice(&[4, b'a', b'\\', b'.', b'b', 0]);
+    quoted.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    messages.push(quoted);
+
+    let mut soa = dns_header(0x0062, 0x8180, [0, 1, 0, 0]);
+    let mut rdata = dns_name("ns1.example.com");
+    rdata.extend_from_slice(&[8, b'j', b'o', b'h', b'n', b'.', b'd', b'o', b'e']);
+    rdata.extend_from_slice(&dns_name("example.com"));
+    for value in [1_u32, 7200, 3600, 1_209_600, 300] {
+        rdata.extend_from_slice(&value.to_be_bytes());
+    }
+    soa.extend_from_slice(&dns_record(&dns_name("example.com"), 6, 1, 60, &rdata));
+    messages.push(soa);
+
+    // Cut inside the label after its dot.
+    let mut cut = dns_header(0x0063, 0x0100, [1, 0, 0, 0]);
+    cut.extend_from_slice(&[3, b'a', b'.']);
+    messages.push(cut);
+
+    // After the first label, a pointer to its own offset (16).
+    let mut looped = dns_header(0x0064, 0x0100, [1, 0, 0, 0]);
+    looped.extend_from_slice(&[3, b'a', b'.', b'b', 0xc0, 0x10, 0x00, 0x01, 0x00, 0x01]);
+    messages.push(looped);
+
+    let mut frames = Vec::new();
+    for message in &messages {
+        frames.push(dns_frame(53_000, 53, message)?);
+    }
+    // Ethernet padding beyond the IPv4 total length.
+    let mut padded = dns_frame(53_000, 53, &split)?;
+    padded.extend_from_slice(&[0, 0, 0, 0]);
+    frames.push(padded);
+
+    // The root name: no labels, zero octets long.
+    let mut root = dns_header(0x0065, 0x0100, [1, 0, 0, 0]);
+    root.extend_from_slice(&[0, 0x00, 0x02, 0x00, 0x01]);
+    frames.push(dns_frame(53_000, 53, &root)?);
+
+    let mut file = pcap::Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
+    for (index, frame) in frames.into_iter().enumerate() {
+        file.push(Timestamp::new(TIMESTAMP_SECONDS + index as u64, 0), frame)?;
     }
     file.to_bytes()
 }
@@ -20305,6 +20533,46 @@ fn build_fragment_transports() -> Result<Vec<u8>, String> {
     link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
 }
 
+/// An HTTP request in two TCP segments, the second sent as two IPv4
+/// fragments (RFC 791 section 3.2): the reassembled request (RFC 9293
+/// section 3.10) is longer than the datagram that completes it.
+fn build_fragment_http_segment() -> Result<Vec<u8>, String> {
+    let head: &[u8] = b"GET /fragmented HTTP/1.1\r\nHost: example.com\r\nUser-Agent: fixture\r\n";
+    let tail: &[u8] = b"Accept: */*\r\n\r\n";
+    let segment = |sequence: u32, payload: &[u8]| {
+        tcp_segment(
+            4,
+            &SOURCE_ADDRESS,
+            &DESTINATION_ADDRESS,
+            TcpFields {
+                source_port: 40000,
+                destination_port: 80,
+                sequence,
+                acknowledgement: 1,
+                flags: 0x18,
+                payload,
+                ..Default::default()
+            },
+        )
+    };
+    let head_length =
+        u32::try_from(head.len()).map_err(|_| "request head does not fit".to_string())?;
+    let second = segment(1_u32.saturating_add(head_length), tail);
+    let frames = vec![
+        ethernet_frame(0x0800, &ipv4_transport(6, &segment(1, head), None)?),
+        // The first fragment carries 24 octets, three 8-octet units.
+        ethernet_frame(
+            0x0800,
+            &ipv4_fragment_protocol(6, 0x7201, 0, true, fragment_slice(&second, 0, 24)?, None)?,
+        ),
+        ethernet_frame(
+            0x0800,
+            &ipv4_fragment_protocol(6, 0x7201, 3, false, fragment_from(&second, 24)?, None)?,
+        ),
+    ];
+    link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
+}
+
 fn build_fragment_tunnel() -> Result<Vec<u8>, String> {
     let segment = udp_fragments4(92, 0x71);
     let mut frames = Vec::new();
@@ -22542,6 +22810,17 @@ fn build_geneve_tunnel() -> Result<Vec<u8>, String> {
     let mut padded = geneve_frame(0x00, 0, 0x6558, 200, &tunnel_ethernet_ipv4_icmp()?)?;
     padded.extend_from_slice(&[0, 0, 0, 0]);
     frames.push(padded);
+
+    // The inner Ethernet header is cut after ten of its fourteen octets.
+    let inner = tunnel_ethernet_ipv4_icmp()?;
+    let cut = inner
+        .get(..10)
+        .ok_or_else(|| "inner Ethernet frame is shorter than ten octets".to_string())?;
+    frames.push(geneve_frame(0x00, 0, 0x6558, 200, cut)?);
+
+    // A Geneve datagram carried inside another one.
+    let nested = geneve_frame(0x00, 0, 0x6558, 201, &inner)?;
+    frames.push(geneve_frame(0x00, 0, 0x6558, 200, &nested)?);
 
     link_pcap(u32::from(LINKTYPE_ETHERNET), &frames)
 }
@@ -28951,6 +29230,22 @@ const DHCP_OPTION_82_CASE_SPECS: &[CaseSpec] = &[
             "-V",
             "-Y",
             ATTESTED_ATT_FRAMES,
+            "-r",
+            "{fixture}",
+        ],
+    },
+    // Frame 3's suboption 7 declares more octets than the option holds, so
+    // its raw value is the invalid-length marker, as in JSON and PDML.
+    CaseSpec {
+        id: "ek-x-raw-short",
+        suite: Suite::EkLayer("dhcp"),
+        args: &[
+            "-n",
+            "-x",
+            "-T",
+            "ek",
+            "-Y",
+            "frame.number == 3",
             "-r",
             "{fixture}",
         ],
@@ -38330,6 +38625,13 @@ const TLS_HANDSHAKE_SPLIT_CASE_SPECS: &[CaseSpec] = &[
         suite: Suite::Psml,
         args: &["-n", "-2", "-T", "psml", "-r", "{fixture}"],
     },
+    // Records reassembled from several segments are longer than the frame
+    // that completes them; each `tls` protocol spans its whole record.
+    CaseSpec {
+        id: "pdml-tls-records",
+        suite: Suite::PdmlLines(&["tls"]),
+        args: &["-n", "-T", "pdml", "-r", "{fixture}"],
+    },
 ];
 
 const BGP_SPLIT_CASE_SPECS: &[CaseSpec] = &[
@@ -39224,6 +39526,53 @@ const STATS_IO_STAT_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "stats-io-stat-load",
+        suite: Suite::Stats,
+        args: &[
+            "-n",
+            "-q",
+            "-z",
+            "io,stat,1,LOAD(frame.time_relative)frame.time_relative",
+            "-r",
+            "{fixture}",
+        ],
+    },
+    // The capture lasts 3 s, so the last 2 s interval spans 1 s and the
+    // last 0.7 s interval 0.2 s; LOAD divides by the time each spans.
+    CaseSpec {
+        id: "stats-io-stat-load-partial",
+        suite: Suite::Stats,
+        args: &[
+            "-n",
+            "-q",
+            "-z",
+            "io,stat,2,LOAD(frame.time_relative)frame.time_relative",
+            "-r",
+            "{fixture}",
+        ],
+    },
+    CaseSpec {
+        id: "stats-io-stat-load-fraction",
+        suite: Suite::Stats,
+        args: &[
+            "-n",
+            "-q",
+            "-z",
+            "io,stat,0.7,LOAD(frame.time_relative)frame.time_relative",
+            "-r",
+            "{fixture}",
+        ],
+    },
+];
+
+const STATS_IO_STAT_ROUNDED_CASE_SPECS: &[CaseSpec] = &[
+    CaseSpec {
+        id: "stats-io-stat-rounded",
+        suite: Suite::Stats,
+        args: &["-n", "-q", "-z", "io,stat,1", "-r", "{fixture}"],
+    },
+    // The last row runs from 3 s to the rounded 4 s, so LOAD divides by 1 s.
+    CaseSpec {
+        id: "stats-io-stat-rounded-load",
         suite: Suite::Stats,
         args: &[
             "-n",
@@ -40637,17 +40986,29 @@ fn build_stats_phs() -> Result<Vec<u8>, String> {
 }
 
 fn build_stats_io_stat() -> Result<Vec<u8>, String> {
+    build_io_stat_frames(3, 0)
+}
+
+/// The same frames, with the last at 3.6 s: a whole-second table rounds the
+/// duration up to 4 s.
+fn build_stats_io_stat_rounded() -> Result<Vec<u8>, String> {
+    build_io_stat_frames(3, 600_000)
+}
+
+/// Five UDP frames at 0, 0.25, 1 and 2.5 s, and the last at `last_seconds`
+/// plus `last_micros`.
+fn build_io_stat_frames(last_seconds: u64, last_micros: u32) -> Result<Vec<u8>, String> {
     let mut file = pcap::Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
-    for (seconds, nanos, size) in [
+    for (seconds, micros, size) in [
         (0_u64, 0_u32, 10_usize),
         (0, 250_000, 20),
         (1, 0, 30),
         (2, 500_000, 40),
-        (3, 0, 50),
+        (last_seconds, last_micros, 50),
     ] {
         let payload = vec![0x40_u8; size];
         let frame = stats_udp4(SOURCE_ADDRESS, DESTINATION_ADDRESS, 1234, 5678, &payload)?;
-        file.push(Timestamp::new(TIMESTAMP_SECONDS + seconds, nanos), frame)?;
+        file.push(Timestamp::new(TIMESTAMP_SECONDS + seconds, micros), frame)?;
     }
     file.to_bytes()
 }

@@ -3,4 +3,5 @@
 * text=auto
 tests/fixtures/** -text
 tests/golden/** -text
+tests/conformance/**/*.stdout -text
 fuzz/corpus/** -text

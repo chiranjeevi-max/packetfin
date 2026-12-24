@@ -59,7 +59,7 @@
     </field>
     <field name="ipv6.flow" showname=".... 0000 0000 0000 0000 0000 = Flow Label: 0x00000" size="3" pos="15" show="0x000000" value="0" unmaskedvalue="000000"/>
     <field name="ipv6.plen" showname="Payload Length: 4" size="2" pos="18" show="4" value="0004"/>
-    <field name="ipv6.nxt" showname="Next Header: No Next Header for IPv6 (59)" size="1" pos="20" show="59" value="3b"/>
+    <field name="ipv6.nxt" showname="Next Header: IPv6-NoNxt (59)" size="1" pos="20" show="59" value="3b"/>
     <field name="ipv6.hlim" showname="Hop Limit: 64" size="1" pos="21" show="64" value="40"/>
     <field name="ipv6.src" showname="Source Address: 2001:db8::1" size="16" pos="22" show="2001:db8::1" value="20010db8000000000000000000000001">
       <field name="ipv6.src_addr_space" showname="Address Space: Global Unicast" size="2" pos="22" show="Global Unicast" value="2001"/>
@@ -175,7 +175,7 @@
     </field>
     <field name="ipv6.flow" showname=".... 0001 0010 0011 0100 0101 = Flow Label: 0x12345" size="3" pos="15" show="0x012345" value="12345" unmaskedvalue="912345"/>
     <field name="ipv6.plen" showname="Payload Length: 0" size="2" pos="18" show="0" value="0000"/>
-    <field name="ipv6.nxt" showname="Next Header: No Next Header for IPv6 (59)" size="1" pos="20" show="59" value="3b"/>
+    <field name="ipv6.nxt" showname="Next Header: IPv6-NoNxt (59)" size="1" pos="20" show="59" value="3b"/>
     <field name="ipv6.hlim" showname="Hop Limit: 255" size="1" pos="21" show="255" value="ff"/>
     <field name="ipv6.src" showname="Source Address: fe80::1" size="16" pos="22" show="fe80::1" value="fe800000000000000000000000000001">
       <field name="ipv6.src_addr_space" showname="Address Space: Link-Local Unicast" size="2" pos="22" show="Link-Local Unicast" value="fe80"/>

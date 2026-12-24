@@ -12,6 +12,11 @@ use std::sync::LazyLock;
 use crate::decode::{self, DecodeContext};
 use crate::tree::Node;
 
+mod bits;
+
+pub use bits::bit_pattern;
+pub(crate) use bits::{add_flag_bit, add_flag_bit_at, add_masked_hex};
+
 /// The type of a field's value.
 ///
 /// The names follow the field types the `-G fields` report prints, so a
@@ -1465,7 +1470,7 @@ pub static IP_FLAGS_RB: FieldDef = FieldDef {
     parent: "ip",
     display: Display::Boolean8,
     bitmask: Some(0x80),
-    blurb: "",
+    blurb: "Reserved bit (must be zero; RFC 791)",
     generated: false,
 };
 
@@ -3264,7 +3269,7 @@ pub static TCP_OPTION_LEN_INVALID: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3663,7 +3668,7 @@ pub static TCP_ANALYSIS_RETRANSMISSION: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3675,7 +3680,7 @@ pub static TCP_ANALYSIS_FAST_RETRANSMISSION: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3687,7 +3692,7 @@ pub static TCP_ANALYSIS_SPURIOUS_RETRANSMISSION: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3699,7 +3704,7 @@ pub static TCP_ANALYSIS_OUT_OF_ORDER: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3711,7 +3716,7 @@ pub static TCP_ANALYSIS_REUSED_PORTS: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3723,7 +3728,7 @@ pub static TCP_ANALYSIS_LOST_SEGMENT: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3735,7 +3740,7 @@ pub static TCP_ANALYSIS_ACK_LOST_SEGMENT: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3747,7 +3752,7 @@ pub static TCP_ANALYSIS_WINDOW_UPDATE: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3759,7 +3764,7 @@ pub static TCP_ANALYSIS_WINDOW_FULL: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3771,7 +3776,7 @@ pub static TCP_ANALYSIS_KEEP_ALIVE: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3783,7 +3788,7 @@ pub static TCP_ANALYSIS_KEEP_ALIVE_ACK: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3795,7 +3800,7 @@ pub static TCP_ANALYSIS_ZERO_WINDOW_PROBE: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3807,7 +3812,7 @@ pub static TCP_ANALYSIS_ZERO_WINDOW: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3819,7 +3824,7 @@ pub static TCP_ANALYSIS_ZERO_WINDOW_PROBE_ACK: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3831,7 +3836,7 @@ pub static TCP_OPTIONS_MSS_ABSENT: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -3843,7 +3848,7 @@ pub static TCP_OPTIONS_SACK_PERM_ABSENT: FieldDef = FieldDef {
     parent: "tcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -4067,7 +4072,7 @@ pub static UDP_TIME_DELTA: FieldDef = FieldDef {
     parent: "udp",
     display: Display::RelativeTime,
     bitmask: None,
-    blurb: "Time delta from previous frame in UDP stream",
+    blurb: "Time delta from previous frame in this UDP stream",
     generated: true,
 };
 
@@ -5034,7 +5039,7 @@ pub static DNS_RETRANSMIT_REQUEST: FieldDef = FieldDef {
     parent: "dns",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -5049,7 +5054,7 @@ pub static DNS_RETRANSMIT_RESPONSE: FieldDef = FieldDef {
     parent: "dns",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -5064,7 +5069,7 @@ pub static DNS_RESPONSE_MISSING: FieldDef = FieldDef {
     parent: "dns",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -6041,6 +6046,30 @@ pub static DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS: FieldDef = FieldDef {
     generated: false,
 };
 
+/// `dhcp.option.agent_information_option.flags.unicast`: RFC 5010 section 3.
+pub static DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS_UNICAST: FieldDef = FieldDef {
+    abbrev: "dhcp.option.agent_information_option.flags.unicast",
+    name: "Unicast flag",
+    field_type: FieldType::Boolean,
+    parent: "dhcp",
+    display: Display::Boolean8,
+    bitmask: Some(0x80),
+    blurb: "Option 82:10 Unicast flag",
+    generated: false,
+};
+
+/// `dhcp.option.agent_information_option.flags.reserved`: RFC 5010 section 3.
+pub static DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS_RESERVED: FieldDef = FieldDef {
+    abbrev: "dhcp.option.agent_information_option.flags.reserved",
+    name: "Reserved flags",
+    field_type: FieldType::Uint8,
+    parent: "dhcp",
+    display: Display::Hex,
+    bitmask: Some(0x7f),
+    blurb: "Option 82:10 Reserved flags",
+    generated: false,
+};
+
 /// `dhcp.option.agent_information_option.server_id_override`.
 pub static DHCP_OPTION_AGENT_INFORMATION_OPTION_SERVER_ID_OVERRIDE: FieldDef = FieldDef {
     abbrev: "dhcp.option.agent_information_option.server_id_override",
@@ -6101,7 +6130,7 @@ pub static DHCP_MISSING_SUBOPT_VALUE: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6113,7 +6142,7 @@ pub static DHCP_MISSING_SUBOPT_LENGTH: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6125,7 +6154,7 @@ pub static DHCP_BAD_LENGTH: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6137,7 +6166,7 @@ pub static DHCP_OPTION_REFER_LAST_OPTION: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6149,7 +6178,7 @@ pub static DHCP_OPTION_OPTION_OVERLOAD_WRONG_FIELD: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6161,7 +6190,7 @@ pub static DHCP_OPTION_OPTION_OVERLOAD_FILE_END_MISSING: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6173,7 +6202,7 @@ pub static DHCP_OPTION_OPTION_OVERLOAD_SNAME_END_MISSING: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6185,7 +6214,7 @@ pub static DHCP_SECS_LE: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6197,7 +6226,7 @@ pub static DHCP_END_OPTION_MISSING: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6209,7 +6238,7 @@ pub static DHCP_CLIENT_ADDRESS_NOT_GIVEN: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6221,7 +6250,7 @@ pub static DHCP_SERVER_NAME_OVERLOADED_BY_DHCP: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6233,7 +6262,7 @@ pub static DHCP_BOOT_FILENAME_OVERLOADED_BY_DHCP: FieldDef = FieldDef {
     parent: "dhcp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6309,6 +6338,8 @@ static DHCP_FIELDS: &[&FieldDef] = &[
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_VI_ENTERPRISE,
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_VI_DATA_LENGTH,
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS,
+    &DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS_UNICAST,
+    &DHCP_OPTION_AGENT_INFORMATION_OPTION_FLAGS_RESERVED,
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_SERVER_ID_OVERRIDE,
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_RELAY_AGENT_ID,
     &DHCP_OPTION_AGENT_INFORMATION_OPTION_ANI_ATT,
@@ -6389,6 +6420,18 @@ pub static DHCPV6_PEERADDR: FieldDef = FieldDef {
     abbrev: "dhcpv6.peeraddr",
     name: "Peer address",
     field_type: FieldType::Ipv6,
+    parent: "dhcpv6",
+    display: Display::None,
+    bitmask: None,
+    blurb: "",
+    generated: false,
+};
+
+/// `dhcpv6.option`: one option, holding its type, length and contents.
+pub static DHCPV6_OPTION: FieldDef = FieldDef {
+    abbrev: "dhcpv6.option",
+    name: "Option",
+    field_type: FieldType::None,
     parent: "dhcpv6",
     display: Display::None,
     bitmask: None,
@@ -6836,7 +6879,19 @@ pub static DHCPV6_OBSOLETED_OPTION: FieldDef = FieldDef {
     parent: "dhcpv6",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
+    generated: false,
+};
+
+/// `dhcpv6.bogus_length`: an option length that runs past the message.
+pub static DHCPV6_BOGUS_LENGTH: FieldDef = FieldDef {
+    abbrev: "dhcpv6.bogus_length",
+    name: "Bogus length",
+    field_type: FieldType::None,
+    parent: "dhcpv6",
+    display: Display::None,
+    bitmask: None,
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6848,7 +6903,7 @@ pub static DHCPV6_MALFORMED_OPTION: FieldDef = FieldDef {
     parent: "dhcpv6",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -6858,6 +6913,7 @@ static DHCPV6_FIELDS: &[&FieldDef] = &[
     &DHCPV6_XID,
     &DHCPV6_LINKADDR,
     &DHCPV6_PEERADDR,
+    &DHCPV6_OPTION,
     &DHCPV6_OPTION_TYPE,
     &DHCPV6_OPTION_LENGTH,
     &DHCPV6_OPTION_TYPE_STR,
@@ -6894,6 +6950,7 @@ static DHCPV6_FIELDS: &[&FieldDef] = &[
     &DHCPV6_IAPREFIX_VALID_LIFETIME,
     &DHCPV6_IAPREFIX_PREF_LEN,
     &DHCPV6_IAPREFIX_PREF_ADDR,
+    &DHCPV6_BOGUS_LENGTH,
     &DHCPV6_MALFORMED_OPTION,
     &DHCPV6_OBSOLETED_OPTION,
 ];
@@ -8586,7 +8643,7 @@ pub static ERSPAN_VERSION_UNKNOWN: FieldDef = FieldDef {
     parent: "erspan",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -8840,7 +8897,7 @@ pub static GENEVE_VERSION_UNKNOWN: FieldDef = FieldDef {
     parent: "geneve",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -8852,7 +8909,7 @@ pub static GENEVE_OPTION_LENGTH_INVALID: FieldDef = FieldDef {
     parent: "geneve",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -9174,7 +9231,7 @@ pub static GRE_CHECKSUM_INCORRECT: FieldDef = FieldDef {
     parent: "gre",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -10781,7 +10838,7 @@ pub static LLDP_INCORRECT_LENGTH: FieldDef = FieldDef {
     parent: "lldp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -10793,7 +10850,7 @@ pub static LLDP_EXCESS_LENGTH: FieldDef = FieldDef {
     parent: "lldp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -10806,7 +10863,7 @@ pub static LLDP_EXCESS_TLV: FieldDef = FieldDef {
     parent: "lldp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -10818,7 +10875,7 @@ pub static LLDP_BAD_TYPE: FieldDef = FieldDef {
     parent: "lldp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -10830,7 +10887,7 @@ pub static LLDP_TLV_DEPRECATED: FieldDef = FieldDef {
     parent: "lldp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11286,7 +11343,7 @@ pub static LACP_WRONG_TLV_TYPE: FieldDef = FieldDef {
     parent: "lacp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11298,7 +11355,7 @@ pub static LACP_WRONG_TLV_LENGTH: FieldDef = FieldDef {
     parent: "lacp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11407,7 +11464,7 @@ pub static MARKER_WRONG_TLV_TYPE: FieldDef = FieldDef {
     parent: "marker",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11419,7 +11476,7 @@ pub static MARKER_WRONG_TLV_LENGTH: FieldDef = FieldDef {
     parent: "marker",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11431,7 +11488,7 @@ pub static MARKER_WRONG_PAD_VALUE: FieldDef = FieldDef {
     parent: "marker",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -11745,7 +11802,7 @@ pub static STP_TYPE_UNKNOWN: FieldDef = FieldDef {
     parent: "stp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -12269,7 +12326,7 @@ pub static BFD_AUTH_LEN_INVALID: FieldDef = FieldDef {
     parent: "bfd",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -12281,7 +12338,7 @@ pub static BFD_AUTH_NO_DATA: FieldDef = FieldDef {
     parent: "bfd",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -12447,7 +12504,7 @@ pub static OSPF_AUTH_CRYPT_SEQ_NBR: FieldDef = FieldDef {
     name: "Auth Crypt Sequence Number",
     field_type: FieldType::Uint32,
     parent: "ospf",
-    display: Display::Decimal,
+    display: Display::Hex,
     bitmask: None,
     blurb: "",
     generated: false,
@@ -13973,7 +14030,7 @@ pub static OSPF_RESERVED_NOT_ZERO: FieldDef = FieldDef {
     parent: "ospf",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -13985,7 +14042,7 @@ pub static OSPF_LSA_INVALID_LENGTH: FieldDef = FieldDef {
     parent: "ospf",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -13997,7 +14054,7 @@ pub static OSPF_LSA_UNKNOWN_TYPE: FieldDef = FieldDef {
     parent: "ospf",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -14201,7 +14258,7 @@ pub static VRRP_CHECKSUM_BAD_EXPERT: FieldDef = FieldDef {
     parent: "vrrp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -15041,7 +15098,7 @@ pub static SYSLOG_MSG_NONCONFORMANT: FieldDef = FieldDef {
     parent: "syslog",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -15940,7 +15997,7 @@ pub static CFLOW_FLOWSET_LENGTH_INVALID: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -15952,7 +16009,7 @@ pub static CFLOW_NO_FLOW_INFORMATION: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -15964,7 +16021,7 @@ pub static CFLOW_IPFIX_SCOPE_NONE: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -15976,7 +16033,7 @@ pub static CFLOW_IPFIX_SCOPE_TOO_MANY: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -15988,7 +16045,7 @@ pub static CFLOW_OPTIONS_TOO_MANY: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16000,7 +16057,7 @@ pub static CFLOW_SCOPES_TOO_MANY: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16012,7 +16069,7 @@ pub static CFLOW_ENTRIES_TOO_MANY: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16024,7 +16081,7 @@ pub static CFLOW_FLOWSETS_IMPOSSIBLE: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16036,7 +16093,7 @@ pub static CFLOW_NO_TEMPLATE_FOUND: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16048,7 +16105,7 @@ pub static CFLOW_UNEXPECTED_SEQUENCE: FieldDef = FieldDef {
     parent: "cflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -16761,7 +16818,7 @@ pub static SNMP_VARBIND_WRONG_TAG: FieldDef = FieldDef {
     parent: "snmp",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -18695,7 +18752,7 @@ pub static SFLOW_INVALID_ADDRESS_TYPE: FieldDef = FieldDef {
     parent: "sflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -18707,7 +18764,7 @@ pub static SFLOW_UNKNOWN_RECORD_FORMAT: FieldDef = FieldDef {
     parent: "sflow",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -19958,7 +20015,7 @@ pub static HTTP_EXCESS_DATA: FieldDef = FieldDef {
     parent: "http",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -21107,7 +21164,7 @@ pub static HTTP2_HEADER_SIZE_EXCEEDED: FieldDef = FieldDef {
     parent: "http2",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -21118,7 +21175,7 @@ pub static HTTP2_HEADER_LINES_EXCEEDED: FieldDef = FieldDef {
     parent: "http2",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -21129,7 +21186,7 @@ pub static HTTP2_BODY_DECOMPRESSION_FAILED: FieldDef = FieldDef {
     parent: "http2",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -21140,7 +21197,7 @@ pub static HTTP2_REASSEMBLY_ERROR: FieldDef = FieldDef {
     parent: "http2",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: true,
 };
 
@@ -21969,7 +22026,7 @@ pub static TLS_RECORD_LENGTH_INVALID: FieldDef = FieldDef {
     parent: "tls",
     display: Display::None,
     bitmask: None,
-    blurb: "",
+    blurb: "Expert_Item",
     generated: false,
 };
 
@@ -23218,6 +23275,23 @@ pub fn field_by_abbrev(abbrev: &str) -> Option<&'static FieldDef> {
     registry().field(abbrev)
 }
 
+/// Whether a field holds an IP protocol number: IPv4 Protocol (RFC 791
+/// section 3.1), IPv6 Next Header in the fixed and extension headers
+/// (RFC 8200 sections 3 and 4) and the protocol of a flow record.
+fn carries_ip_protocol_number(abbrev: &str) -> bool {
+    matches!(
+        abbrev,
+        "ip.proto"
+            | "ipv6.nxt"
+            | "ipv6.hopopts.nxt"
+            | "ipv6.dstopts.nxt"
+            | "ipv6.routing.nxt"
+            | "ipv6.fraghdr.nxt"
+            | "cflow.protocol"
+            | "sflow.ip_protocol"
+    )
+}
+
 /// The display name for an enumerated field value.
 ///
 /// Names are the ones `-V` prints and `-G values` reports. The ARP hardware,
@@ -23225,7 +23299,15 @@ pub fn field_by_abbrev(abbrev: &str) -> Option<&'static FieldDef> {
 /// (ARP) Parameters" registry; the remaining entries match the golden output
 /// for the committed fixtures. Unknown values return `None` and callers render
 /// them numerically.
+///
+/// IPv4 Protocol, IPv6 Next Header and the flow-record protocol fields take
+/// their names from the IANA protocol-number registry (RFC 5237).
 pub fn value_name(abbrev: &str, value: u64) -> Option<&'static str> {
+    if carries_ip_protocol_number(abbrev) {
+        return u8::try_from(value)
+            .ok()
+            .and_then(crate::names::ip_protocol_name);
+    }
     Some(match abbrev {
         "icmp.checksum.status"
         | "icmpv6.checksum.status"
@@ -23531,35 +23613,6 @@ pub fn value_name(abbrev: &str, value: u64) -> Option<&'static str> {
             24 | 28 | 30 => "IPv6",
             _ => return None,
         },
-        "ip.proto" => match value {
-            1 => "ICMP",
-            4 => "IPIP",
-            6 => "TCP",
-            17 => "UDP",
-            41 => "IPv6",
-            47 => "Generic Routing Encapsulation",
-            58 => "ICMPv6",
-            89 => "OSPF IGP",
-            112 => "VRRP",
-            _ => return None,
-        },
-        "ipv6.nxt" | "ipv6.hopopts.nxt" | "ipv6.dstopts.nxt" | "ipv6.routing.nxt"
-        | "ipv6.fraghdr.nxt" => match value {
-            0 => "IPv6 Hop-by-Hop Option",
-            4 => "IPIP",
-            6 => "TCP",
-            17 => "UDP",
-            41 => "IPv6",
-            43 => "Routing Header for IPv6",
-            44 => "Fragment Header for IPv6",
-            47 => "Generic Routing Encapsulation",
-            58 => "ICMPv6",
-            89 => "OSPF IGP",
-            112 => "VRRP",
-            59 => "No Next Header for IPv6",
-            60 => "Destination Options for IPv6",
-            _ => return None,
-        },
         "icmp.type" => match value {
             0 => "Echo (ping) reply",
             3 => "Destination unreachable",
@@ -23759,11 +23812,43 @@ pub fn value_name(abbrev: &str, value: u64) -> Option<&'static str> {
             7 => "Locally assigned",
             _ => return None,
         },
+        // IEEE 802.1AB-2016 sections 8.5.2.3 and 8.5.9.3 carry an IANA
+        // "Address Family Numbers" value in one octet; the names are the
+        // registry's descriptions for 0-31, verbatim. Unassigned numbers
+        // have no name.
         "lldp.network_address.subtype" | "lldp.mgn.address.subtype" => match value {
             0 => "Reserved",
-            1 => "IPv4",
-            2 => "IPv6",
-            6 => "802 (includes all 802 media plus Ethernet)",
+            1 => "IP (IP version 4)",
+            2 => "IP6 (IP version 6)",
+            3 => "NSAP",
+            4 => "HDLC (8-bit multidrop)",
+            5 => "BBN 1822",
+            6 => "802 (includes all 802 media plus Ethernet \"canonical format\")",
+            7 => "E.163",
+            8 => "E.164 (SMDS, Frame Relay, ATM)",
+            9 => "F.69 (Telex)",
+            10 => "X.121 (X.25, Frame Relay)",
+            11 => "IPX",
+            12 => "Appletalk",
+            13 => "Decnet IV",
+            14 => "Banyan Vines",
+            15 => "E.164 with NSAP format subaddress",
+            16 => "DNS (Domain Name System)",
+            17 => "Distinguished Name",
+            18 => "AS Number",
+            19 => "XTP over IP version 4",
+            20 => "XTP over IP version 6",
+            21 => "XTP native mode XTP",
+            22 => "Fibre Channel World-Wide Port Name",
+            23 => "Fibre Channel World-Wide Node Name",
+            24 => "GWID",
+            25 => "AFI for L2VPN information",
+            26 => "MPLS-TP Section Endpoint Identifier",
+            27 => "MPLS-TP LSP Endpoint Identifier",
+            28 => "MPLS-TP Pseudowire Endpoint Identifier",
+            29 => "MT IP: Multi-Topology IP version 4",
+            30 => "MT IPv6: Multi-Topology IP version 6",
+            31 => "BGP SFC",
             _ => return None,
         },
         "lldp.mgn.interface.subtype" => match value {
@@ -23954,14 +24039,6 @@ pub fn value_name(abbrev: &str, value: u64) -> Option<&'static str> {
             2 => "Random sampling mode configured",
             _ => return None,
         },
-        "cflow.protocol" => match value {
-            0 => "IPv6 Hop-by-Hop Option",
-            1 => "ICMP",
-            6 => "TCP",
-            17 => "UDP",
-            58 => "ICMPv6",
-            _ => return None,
-        },
         "sflow_245.agenttype" => match value {
             1 => "IPv4",
             2 => "IPv6",
@@ -24123,6 +24200,8 @@ pub fn true_false_name(abbrev: &str) -> Option<(&'static str, &'static str)> {
             ("Yes", "No")
         }
         "lacp.actor.state.activity" | "lacp.partner.state.activity" => ("Active", "Passive"),
+        "dhcp.flags.bc" => ("Broadcast", "Unicast"),
+        "dhcp.option.agent_information_option.flags.unicast" => ("Unicast", "Broadcast"),
         "lacp.actor.state.timeout" | "lacp.partner.state.timeout" => {
             ("Short Timeout", "Long Timeout")
         }
@@ -24138,6 +24217,53 @@ pub fn true_false_name(abbrev: &str) -> Option<(&'static str, &'static str)> {
         | "lacp.partner.state.distributing" => ("Enabled", "Disabled"),
         "lacp.actor.state.defaulted" | "lacp.partner.state.defaulted" => ("Yes", "No"),
         "lacp.actor.state.expired" | "lacp.partner.state.expired" => ("Yes", "No"),
+        "bfd.flags.h"
+        | "bfd.flags.d"
+        | "bfd.flags.p"
+        | "bfd.flags.f"
+        | "bfd.flags.c"
+        | "bfd.flags.a"
+        | "bfd.flags.m"
+        | "ospf.dbd.r"
+        | "ospf.dbd.i"
+        | "ospf.dbd.m"
+        | "ospf.v2.options.dn"
+        | "ospf.v2.options.o"
+        | "ospf.v3.options.at"
+        | "ospf.v3.options.l"
+        | "ospf.v3.options.af"
+        | "ospf.v3.options.dc"
+        | "ospf.v3.options.r"
+        | "ospf.v3.options.n"
+        | "ospf.v3.options.mc"
+        | "ospf.v3.options.e"
+        | "ospf.v3.options.v6"
+        | "ospf.v3.prefix.options.p"
+        | "ospf.v3.prefix.options.mc"
+        | "ospf.v3.prefix.options.la"
+        | "ospf.v3.prefix.options.nu" => ("Set", "Not set"),
+        "ospf.dbd.ms"
+        | "ospf.v2.options.mt"
+        | "ospf.v2.router.lsa.flags.h"
+        | "ospf.v2.router.lsa.flags.s"
+        | "ospf.v2.router.lsa.flags.n"
+        | "ospf.v2.router.lsa.flags.w"
+        | "ospf.v2.router.lsa.flags.v"
+        | "ospf.v2.router.lsa.flags.e"
+        | "ospf.v2.router.lsa.flags.b"
+        | "ospf.v3.router.lsa.flags.w"
+        | "ospf.v3.router.lsa.flags.v"
+        | "ospf.v3.router.lsa.flags.e"
+        | "ospf.v3.router.lsa.flags.b" => ("Yes", "No"),
+        "ospf.v2.options.dc" | "ospf.v2.options.n" => ("Supported", "Not supported"),
+        "ospf.v2.options.l" | "ospf.v3.as.external.flags.t" => ("Present", "Not Present"),
+        "ospf.v2.options.mc" | "ospf.v2.options.e" => ("Capable", "Not capable"),
+        "ospf.v3.as.external.flags.e" => ("Type 2", "Type 1"),
+        "ospf.v3.as.external.flags.f" => ("Present", "Absent"),
+        "cflow.tcpflags.urg" | "cflow.tcpflags.ack" | "cflow.tcpflags.psh"
+        | "cflow.tcpflags.rst" | "cflow.tcpflags.syn" | "cflow.tcpflags.fin" => {
+            ("Used", "Not used")
+        }
         "stp.flags.tcack"
         | "stp.flags.agreement"
         | "stp.flags.forwarding"

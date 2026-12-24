@@ -3,6 +3,7 @@
 <structure>
 <section>No.</section>
 <section>Time</section>
+<section>Delta</section>
 <section>Source</section>
 <section>Destination</section>
 <section>Protocol</section>
@@ -13,6 +14,7 @@
 <packet>
 <section>1</section>
 <section>0.000000</section>
+<section></section>
 <section>2001:db8::1</section>
 <section>2001:db8::2</section>
 <section>IPv6</section>
@@ -22,6 +24,7 @@
 
 <packet>
 <section>2</section>
+<section>0.000001</section>
 <section>0.000001</section>
 <section>fe80::1</section>
 <section>ff02::1</section>
@@ -33,6 +36,7 @@
 <packet>
 <section>3</section>
 <section>0.000002</section>
+<section>0.000001</section>
 <section>::</section>
 <section>::1</section>
 <section>IPv6</section>

@@ -127,5 +127,35 @@
         ]
       }
     }
+  },
+  {
+    "_index": "packets-2023-11-14",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "geneve.vni": [
+          "0x0000c8"
+        ],
+        "geneve.proto_type": [
+          "0x6558"
+        ]
+      }
+    }
+  },
+  {
+    "_index": "packets-2023-11-14",
+    "_score": null,
+    "_source": {
+      "layers": {
+        "geneve.vni": [
+          "0x0000c8",
+          "0x0000c9"
+        ],
+        "geneve.proto_type": [
+          "0x6558",
+          "0x6558"
+        ]
+      }
+    }
   }
 ]

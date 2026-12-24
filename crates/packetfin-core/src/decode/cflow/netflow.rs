@@ -19,7 +19,7 @@ use super::ie::{self, Element, Scope, TimeScale};
 use crate::capture::{Timestamp, absolute_time_text, relative_time_text};
 use crate::decode::DecodeContext;
 use crate::decode::bytes::{read_ipv4, read_ipv6, read_u16_be, read_u32_be};
-use crate::fields;
+use crate::fields::{self, add_flag_bit, add_masked_hex};
 use crate::state::{
     ExporterAddress, MAX_TEMPLATE_FIELDS, SequenceKey, SequenceState, TemplateEntry, TemplateField,
     TemplateKey, TemplateKind,
@@ -1294,7 +1294,7 @@ fn add_ipfix_field_description_scoped(
         Range::new(range.offset, 2),
         Value::Boolean(enterprise.is_some()),
     );
-    let pattern = bit_pattern(0x8000, raw_type, 16);
+    let pattern = fields::CFLOW_TEMPLATE_IPFIX_PEN_PROVIDED.bit_pattern(u64::from(raw_type));
     pen_field.showname = Some(format!(
         "{pattern} = Pen provided: {}",
         if enterprise.is_some() { "Yes" } else { "No" }
@@ -1313,7 +1313,7 @@ fn add_ipfix_field_description_scoped(
         Range::new(range.offset, 2),
         Value::Uint16(element),
     );
-    let type_pattern = bit_pattern(0x7fff, raw_type, 16);
+    let type_pattern = type_def.bit_pattern(u64::from(raw_type));
     let type_text = if let Some(pen) = enterprise {
         if pen == 9 {
             format!("Unknown ({element})")
@@ -1340,25 +1340,6 @@ fn add_ipfix_field_description_scoped(
         );
         pen_field.showname = Some(format!("PEN: {} ({pen})", ie::enterprise_name(pen)));
     }
-}
-
-/// Render a 16-bit bit-field pattern in groups of four bits.
-fn bit_pattern(mask: u16, value: u16, width: u32) -> String {
-    let mut pattern = String::with_capacity(21);
-    for bit in (0..width).rev() {
-        let bit_mask = 1_u16 << bit;
-        if mask & bit_mask == 0 {
-            pattern.push('.');
-        } else if value & bit_mask != 0 {
-            pattern.push('1');
-        } else {
-            pattern.push('0');
-        }
-        if bit % 4 == 0 && bit != 0 {
-            pattern.push(' ');
-        }
-    }
-    pattern
 }
 
 /// Add any trailing bytes shorter than a template record as padding.
@@ -1963,70 +1944,21 @@ fn add_known_value(
     }
 }
 
-/// Add the TCP flag children for a one-octet control field.
+/// Add the TCP flag children of a one-octet control field: the two
+/// reserved bits, then URG through FIN ([RFC 9293 section
+/// 3.1](https://www.rfc-editor.org/rfc/rfc9293#section-3.1)).
 fn add_flag_children(parent: &mut Field, value: u8, range: Range) {
-    let flags = [
-        (
-            &fields::CFLOW_TCPFLAGS_RESERVED,
-            (value & 0xc0) >> 6,
-            "Reserved",
-            true,
-            0xc0_u16,
-        ),
-        (
-            &fields::CFLOW_TCPFLAGS_URG,
-            (value & 0x20) >> 5,
-            "URG",
-            false,
-            0x20,
-        ),
-        (
-            &fields::CFLOW_TCPFLAGS_ACK,
-            (value & 0x10) >> 4,
-            "ACK",
-            false,
-            0x10,
-        ),
-        (
-            &fields::CFLOW_TCPFLAGS_PSH,
-            (value & 0x08) >> 3,
-            "PSH",
-            false,
-            0x08,
-        ),
-        (
-            &fields::CFLOW_TCPFLAGS_RST,
-            (value & 0x04) >> 2,
-            "RST",
-            false,
-            0x04,
-        ),
-        (
-            &fields::CFLOW_TCPFLAGS_SYN,
-            (value & 0x02) >> 1,
-            "SYN",
-            false,
-            0x02,
-        ),
-        (
-            &fields::CFLOW_TCPFLAGS_FIN,
-            value & 0x01,
-            "FIN",
-            false,
-            0x01,
-        ),
-    ];
-    for (def, bits, name, reserved, mask) in flags {
-        let pattern = bit_pattern(mask, u16::from(value), 8);
-        let (field, label) = if reserved {
-            let field = parent.add_field(def, range, Value::Uint8(bits));
-            (field, format!("{pattern} = {name}: 0x{bits:x}"))
-        } else {
-            let field = parent.add_field(def, range, Value::Boolean(bits != 0));
-            let used = if bits != 0 { "Used" } else { "Not used" };
-            (field, format!("{pattern} = {name}: {used}"))
-        };
-        field.showname = Some(label);
+    let word = u64::from(value);
+    add_masked_hex(parent, &fields::CFLOW_TCPFLAGS_RESERVED, range, word);
+    for definition in [
+        &fields::CFLOW_TCPFLAGS_URG,
+        &fields::CFLOW_TCPFLAGS_ACK,
+        &fields::CFLOW_TCPFLAGS_PSH,
+        &fields::CFLOW_TCPFLAGS_RST,
+        &fields::CFLOW_TCPFLAGS_SYN,
+        &fields::CFLOW_TCPFLAGS_FIN,
+    ] {
+        add_flag_bit(parent, definition, range, word);
     }
 }
 

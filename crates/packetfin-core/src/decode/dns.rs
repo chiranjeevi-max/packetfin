@@ -404,7 +404,7 @@ fn parse_record(
             && let [a, b, c, d] = address
             && learned.len() < MAX_LEARNED_ADDRESSES
         {
-            learned.push((IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d)), name.text.clone()));
+            learned.push((IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d)), name.text()));
         }
     } else if learn
         && rclass == CLASS_IN
@@ -415,14 +415,14 @@ fn parse_record(
         && let Some(address) = data.get(rdata_start..rdata_end)
         && let Ok(bytes) = <[u8; 16]>::try_from(address)
     {
-        learned.push((IpAddr::V6(Ipv6Addr::from(bytes)), name.text.clone()));
+        learned.push((IpAddr::V6(Ipv6Addr::from(bytes)), name.text()));
     }
 
     if rtype == TYPE_OPT {
         node.add_field(
             &fields::DNS_RESP_NAME,
             Range::new(base + offset, name.consumed.saturating_sub(offset)),
-            Value::String(name.text.clone()),
+            Value::String(name.text()),
         );
         node.add_field(
             &fields::DNS_RESP_TYPE,
@@ -487,7 +487,7 @@ fn parse_record(
         node.add_field(
             &fields::DNS_RESP_NAME,
             Range::new(base + offset, name.consumed.saturating_sub(offset)),
-            Value::String(name.text.clone()),
+            Value::String(name.text()),
         );
     }
     node.add_field(
@@ -541,29 +541,25 @@ fn parse_record(
 
 fn add_srv_owner(node: &mut Node, base: usize, offset: usize, name: &ParsedName) {
     let range = Range::new(base + offset, name.consumed.saturating_sub(offset));
-    let use_instance =
-        name.labels.len() >= 3 && name.labels.get(2).is_some_and(|l| l.starts_with('_'));
+    let labels = name.escaped_labels();
+    let use_instance = labels.len() >= 3 && labels.get(2).is_some_and(|l| l.starts_with('_'));
     let (instance, service, proto, rest) = if use_instance {
         (
-            name.labels.first(),
-            name.labels.get(1),
-            name.labels.get(2),
-            name.labels.get(3..).unwrap_or(&[]),
+            labels.first(),
+            labels.get(1),
+            labels.get(2),
+            labels.get(3..).unwrap_or(&[]),
         )
     } else {
         (
             None,
-            name.labels.first(),
-            name.labels.get(1),
-            name.labels.get(2..).unwrap_or(&[]),
+            labels.first(),
+            labels.get(1),
+            labels.get(2..).unwrap_or(&[]),
         )
     };
-    if name.labels.is_empty() {
-        node.add_field(
-            &fields::DNS_SRV_SERVICE,
-            range,
-            Value::String(name.text.clone()),
-        );
+    if labels.is_empty() {
+        node.add_field(&fields::DNS_SRV_SERVICE, range, Value::String(name.text()));
         return;
     }
     if let Some(instance) = instance {
@@ -643,7 +639,7 @@ fn parse_rdata(
                 _ => &fields::DNS_PTR_DOMAIN_NAME,
             };
             let name_range = Range::new(base + start, name.consumed.saturating_sub(start));
-            node.add_field(field, name_range, Value::String(name.text));
+            node.add_field(field, name_range, Value::String(name.text()));
             Ok(())
         }
         TYPE_MX => {
@@ -663,7 +659,7 @@ fn parse_rdata(
                     base + start.saturating_add(2),
                     name.consumed.saturating_sub(start.saturating_add(2)),
                 ),
-                Value::String(name.text),
+                Value::String(name.text()),
             );
             Ok(())
         }
@@ -672,30 +668,22 @@ fn parse_rdata(
             node.add_field(
                 &fields::DNS_SOA_MNAME,
                 Range::new(base + start, mname.consumed.saturating_sub(start)),
-                Value::String(mname.text),
+                Value::String(mname.text()),
             );
             let rname = read_name(data, mname.consumed, available_end)?;
             let rname_range = Range::new(
                 base + mname.consumed,
                 rname.consumed.saturating_sub(mname.consumed),
             );
-            let mailbox = if rname.labels.len() >= 2 {
-                let mut mailbox = rname.labels.first().cloned().unwrap_or_default();
-                mailbox.push('@');
-                mailbox.push_str(&rname.labels.get(1..).unwrap_or(&[]).join("."));
-                mailbox
-            } else {
-                rname.text.clone()
-            };
             node.add_field(
                 &fields::DNS_SOA_RNAME_NAME,
                 rname_range,
-                Value::String(mailbox),
+                Value::String(rname.mailbox()),
             );
             node.add_field(
                 &fields::DNS_SOA_RNAME,
                 rname_range,
-                Value::String(rname.text),
+                Value::String(rname.text()),
             );
             let numbers = rname.consumed;
             for (index, field) in [
@@ -767,7 +755,7 @@ fn parse_rdata(
             node.add_field(
                 &fields::DNS_SRV_TARGET,
                 Range::new(base + fixed_end, target.consumed.saturating_sub(fixed_end)),
-                Value::String(target.text),
+                Value::String(target.text()),
             );
             Ok(())
         }
@@ -841,72 +829,116 @@ fn parse_options(
 
 /// A name decoded from the message.
 struct ParsedName {
-    /// Display form, with control octets escaped.
-    text: String,
-    /// Escaped labels, used for SRV owner decomposition.
-    labels: Vec<String>,
-    /// Length of the raw, unescaped name text.
-    raw_length: usize,
-    /// Label count, derived from the raw text.
-    label_count: u16,
+    labels: Labels,
     /// Offset just after the name's first, uncompressed part.
     consumed: usize,
 }
 
-/// Render one label, escaping control octets as C-style escapes.
+/// The labels of a decoded name, or the placeholder shown for a name that
+/// could not be read: one whose pointers loop ([RFC 1035 section
+/// 4.1.4](https://www.rfc-editor.org/rfc/rfc1035#section-4.1.4)) or one past
+/// the 255-octet limit of section 3.1. A placeholder is not a name, so it has
+/// no length and no label count.
+enum Labels {
+    Read(Vec<Vec<u8>>),
+    Placeholder(&'static str),
+}
+
+impl ParsedName {
+    /// The name as text: the labels escaped by [`escape_label`] and joined
+    /// by dots, `<Root>` for the root name.
+    fn text(&self) -> String {
+        match &self.labels {
+            Labels::Placeholder(text) => (*text).to_string(),
+            Labels::Read(labels) if labels.is_empty() => "<Root>".to_string(),
+            Labels::Read(_) => self.escaped_labels().join("."),
+        }
+    }
+
+    /// Each label in presentation form; none for the root or a placeholder.
+    fn escaped_labels(&self) -> Vec<String> {
+        match &self.labels {
+            Labels::Read(labels) => labels.iter().map(|label| escape_label(label)).collect(),
+            Labels::Placeholder(_) => Vec::new(),
+        }
+    }
+
+    /// The name's length in wire octets, counting one dot between labels,
+    /// and its label count; `None` for a placeholder.
+    fn counts(&self) -> Option<(usize, u16)> {
+        let Labels::Read(labels) = &self.labels else {
+            return None;
+        };
+        let octets = labels
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
+            .saturating_add(labels.len().saturating_sub(1));
+        Some((octets, u16::try_from(labels.len()).unwrap_or(u16::MAX)))
+    }
+
+    /// The name read as a mailbox ([RFC 1035 section
+    /// 8](https://www.rfc-editor.org/rfc/rfc1035#section-8)), as an SOA
+    /// RNAME encodes one: the first label is the local part, whose dots
+    /// belong to the address, and the rest is the domain. A name of fewer
+    /// than two labels has no domain and reads as itself.
+    fn mailbox(&self) -> String {
+        let Labels::Read(labels) = &self.labels else {
+            return self.text();
+        };
+        let [local, domain @ ..] = labels.as_slice() else {
+            return self.text();
+        };
+        if domain.is_empty() {
+            return self.text();
+        }
+        let mut mailbox = String::new();
+        for character in String::from_utf8_lossy(local).chars() {
+            push_label_char(&mut mailbox, character);
+        }
+        mailbox.push('@');
+        let domain: Vec<String> = domain.iter().map(|label| escape_label(label)).collect();
+        mailbox.push_str(&domain.join("."));
+        mailbox
+    }
+}
+
+/// Render one label as name text.
+///
+/// A dot or backslash inside the label is quoted with a backslash, as in
+/// the presentation form of RFC 1035 section 5.1, so the one-label name
+/// `a.b` reads `a\.b` and never looks like the two labels `a` and `b`.
+/// Control octets become C-style escapes, not that section's decimal
+/// `\DDD`.
 fn escape_label(label: &[u8]) -> String {
     // Decode the whole label first so multi-octet UTF-8 characters survive,
     // then escape the ASCII controls in the decoded text.
     let decoded = String::from_utf8_lossy(label);
     let mut text = String::with_capacity(decoded.len());
     for character in decoded.chars() {
-        match character {
-            '\u{0a}' => text.push_str("\\n"),
-            '\u{09}' => text.push_str("\\t"),
-            '\u{0d}' => text.push_str("\\r"),
-            '\u{07}' => text.push_str("\\a"),
-            '\u{08}' => text.push_str("\\b"),
-            '\u{0b}' => text.push_str("\\v"),
-            '\u{0c}' => text.push_str("\\f"),
-            character if (character as u32) < 0x20 || character == '\u{7f}' => {
-                let _ = write!(text, "\\{:03o}", character as u32);
-            }
-            character => text.push(character),
+        if matches!(character, '.' | '\\') {
+            text.push('\\');
         }
+        push_label_char(&mut text, character);
     }
     text
 }
 
-fn label_count_for(raw_length: usize, dots: usize) -> u16 {
-    let count = dots.saturating_add(usize::from(raw_length > 1));
-    u16::try_from(count).unwrap_or(u16::MAX)
-}
-
-fn build_name(labels: &[Vec<u8>], consumed: usize) -> ParsedName {
-    let mut raw = Vec::new();
-    for (index, label) in labels.iter().enumerate() {
-        if index > 0 {
-            raw.push(b'.');
+/// Append one character of label text, a control character as its C-style
+/// escape.
+fn push_label_char(text: &mut String, character: char) {
+    match character {
+        '\u{0a}' => text.push_str("\\n"),
+        '\u{09}' => text.push_str("\\t"),
+        '\u{0d}' => text.push_str("\\r"),
+        '\u{07}' => text.push_str("\\a"),
+        '\u{08}' => text.push_str("\\b"),
+        '\u{0b}' => text.push_str("\\v"),
+        '\u{0c}' => text.push_str("\\f"),
+        character if (character as u32) < 0x20 || character == '\u{7f}' => {
+            let _ = write!(text, "\\{:03o}", character as u32);
         }
-        raw.extend_from_slice(label);
-    }
-    let dots = raw.iter().filter(|byte| **byte == b'.').count();
-    if labels.is_empty() {
-        return ParsedName {
-            text: "<Root>".to_string(),
-            labels: Vec::new(),
-            raw_length: "<Root>".len(),
-            label_count: 1,
-            consumed,
-        };
-    }
-    let escaped: Vec<String> = labels.iter().map(|label| escape_label(label)).collect();
-    ParsedName {
-        text: escaped.join("."),
-        labels: escaped,
-        raw_length: raw.len(),
-        label_count: label_count_for(raw.len(), dots),
-        consumed,
+        character => text.push(character),
     }
 }
 
@@ -931,10 +963,14 @@ fn read_name(data: &[u8], start: usize, bound: usize) -> Result<ParsedName, ()> 
             if !jumped {
                 consumed = position.saturating_add(1);
             }
-            if too_long {
-                return Ok(placeholder_name("<Name too long>", consumed));
-            }
-            return Ok(build_name(&labels, consumed));
+            return Ok(ParsedName {
+                labels: if too_long {
+                    Labels::Placeholder("<Name too long>")
+                } else {
+                    Labels::Read(labels)
+                },
+                consumed,
+            });
         }
         match marker & 0xc0 {
             0x00 => {
@@ -973,10 +1009,10 @@ fn read_name(data: &[u8], start: usize, bound: usize) -> Result<ParsedName, ()> 
                 }
                 jumps = jumps.saturating_add(1);
                 if jumps > MAX_POINTER_JUMPS {
-                    return Ok(placeholder_name(
-                        "<Name contains a pointer that loops>",
+                    return Ok(ParsedName {
+                        labels: Labels::Placeholder("<Name contains a pointer that loops>"),
                         consumed,
-                    ));
+                    });
                 }
                 position = target;
                 limit = data.len();
@@ -986,45 +1022,24 @@ fn read_name(data: &[u8], start: usize, bound: usize) -> Result<ParsedName, ()> 
     }
 }
 
-fn placeholder_name(text: &str, consumed: usize) -> ParsedName {
-    ParsedName {
-        text: text.to_string(),
-        labels: Vec::new(),
-        raw_length: text.len(),
-        label_count: label_count_for(text.len(), 0),
-        consumed,
-    }
-}
-
 /// Add a name and, for questions, its name-length and label-count
-/// companion fields. A placeholder name reports one label.
+/// companion fields. A placeholder for a name that could not be read has
+/// neither, so no filter on them matches it.
 fn add_name_fields(node: &mut Node, base: usize, offset: usize, name: &ParsedName, question: bool) {
     let range = Range::new(base + offset, name.consumed.saturating_sub(offset));
-    node.add_field(
-        &fields::DNS_QRY_NAME,
-        range,
-        Value::String(name.text.clone()),
-    );
+    node.add_field(&fields::DNS_QRY_NAME, range, Value::String(name.text()));
     if !question {
         return;
     }
-    // Both companion values come from the raw name text before escaping, so
-    // a one-octet name contributes neither.
-    let length = if name.raw_length > 1 {
-        name.raw_length
-    } else {
-        0
+    let Some((length, labels)) = name.counts() else {
+        return;
     };
     node.add_field(
         &fields::DNS_QRY_NAME_LEN,
         range,
         Value::Uint16(u16::try_from(length).unwrap_or(u16::MAX)),
     );
-    node.add_field(
-        &fields::DNS_COUNT_LABELS,
-        range,
-        Value::Uint16(name.label_count),
-    );
+    node.add_field(&fields::DNS_COUNT_LABELS, range, Value::Uint16(labels));
 }
 
 /// The Display-filter value name for a DNS RR type.

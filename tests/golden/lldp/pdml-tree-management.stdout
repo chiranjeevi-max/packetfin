@@ -38,7 +38,7 @@
       <field name="lldp.tlv.type" showname="0001 000. .... .... = TLV Type: Management Address (8)" size="2" pos="34" show="8" value="8" unmaskedvalue="100e"/>
       <field name="lldp.tlv.len" showname=".... ...0 0000 1110 = TLV Length: 14" size="2" pos="34" show="14" value="E" unmaskedvalue="100e"/>
       <field name="lldp.mgn.address.len" showname="Address String Length: 5" size="1" pos="36" show="5" value="05"/>
-      <field name="lldp.mgn.address.subtype" showname="Address Subtype: IPv4 (1)" size="1" pos="37" show="1" value="01"/>
+      <field name="lldp.mgn.address.subtype" showname="Address Subtype: IP (IP version 4) (1)" size="1" pos="37" show="1" value="01"/>
       <field name="lldp.mgn.addr.ip4" showname="Management Address: 192.0.2.1" size="4" pos="38" show="192.0.2.1" value="c0000201"/>
       <field name="lldp.mgn.interface.subtype" showname="Interface Subtype: ifIndex (2)" size="1" pos="42" show="2" value="02"/>
       <field name="lldp.mgn.interface.number" showname="Interface Number: 7" size="4" pos="43" show="7" value="00000007"/>

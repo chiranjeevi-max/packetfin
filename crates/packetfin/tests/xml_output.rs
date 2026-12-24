@@ -101,8 +101,11 @@ fn golden_xml_cases_match() -> Result<(), String> {
 }
 
 /// Cases that compare only the PDML lines of the fields they name.
+///
+/// A case with a reviewed entry under `tests/conformance/` must differ from
+/// its golden in the named lines, and only there.
 #[test]
-fn pdml_named_field_lines_match_golden_lines() {
+fn pdml_named_field_lines_match_golden_lines() -> Result<(), String> {
     let mut compared = 0_usize;
     let cases = golden::cases_of(|suite| match suite {
         Suite::PdmlLines(names) => Some(names),
@@ -117,16 +120,38 @@ fn pdml_named_field_lines_match_golden_lines() {
             fixture.name,
             case.id
         );
+        if golden::is_reviewed(fixture.name, case.id) {
+            let normalization = case.suite.normalization();
+            let golden = normalization.apply(&golden::load(fixture.name, case.id)?.stdout);
+            let golden = String::from_utf8_lossy(&golden);
+            let reviewed = normalization.apply(stored.as_bytes());
+            let reviewed = String::from_utf8_lossy(&reviewed);
+            assert_ne!(
+                named_lines(&golden, names),
+                named_lines(&reviewed, names),
+                "{}/{}: the golden agrees on the named lines, so the reviewed entry is redundant",
+                fixture.name,
+                case.id
+            );
+            assert_eq!(
+                other_lines(&golden, names),
+                other_lines(&reviewed, names),
+                "{}/{}: a reviewed entry changes only the named lines",
+                fixture.name,
+                case.id
+            );
+        }
         compared += 1;
     }
     assert!(compared > 0, "no PDML named-line case was compared");
+    Ok(())
 }
 
 /// Run one owned case and return its stdout with the stored stdout.
 fn golden_case(fixture: &Fixture, case: &GoldenCase) -> (String, String) {
     let args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
     let run = run(&args);
-    let expected = match golden::load(fixture.name, case.id) {
+    let expected = match golden::load_expected(fixture.name, case.id) {
         Ok(expected) => expected,
         Err(message) => {
             eprintln!("{message}");
@@ -150,9 +175,18 @@ fn attribute(line: &str, name: &str) -> Option<String> {
 
 fn named_lines(text: &str, names: &[&str]) -> Vec<String> {
     text.lines()
-        .filter(|line| attribute(line, "name").is_some_and(|name| names.contains(&name.as_str())))
+        .filter(|line| is_named(line, names))
         .map(|line| line.trim_start().to_string())
         .collect()
+}
+
+/// The lines a named-line comparison leaves out, as they are.
+fn other_lines<'a>(text: &'a str, names: &[&str]) -> Vec<&'a str> {
+    text.lines().filter(|line| !is_named(line, names)).collect()
+}
+
+fn is_named(line: &str, names: &[&str]) -> bool {
+    attribute(line, "name").is_some_and(|name| names.contains(&name.as_str()))
 }
 
 #[test]

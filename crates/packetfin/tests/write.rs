@@ -1399,6 +1399,59 @@ fn output_descriptor_alias_cannot_overwrite_the_input() {
 }
 
 #[test]
+fn redirected_capture_stdout_cannot_overwrite_the_input() -> std::io::Result<()> {
+    let directory = scratch("stdout-alias");
+    fs::create_dir_all(&directory)?;
+    let original = fs::read(golden::fixtures_dir().join("rewrite-basic.pcap"))?;
+    let path = write_capture(&directory, "in.pcap", &original);
+    for flags in [None, Some("-2")] {
+        let run = Command::new(BIN)
+            .args(flags)
+            .args(["-c", "1", "-r"])
+            .arg(&path)
+            .args(["-w", "-"])
+            .stdout(fs::File::options().append(true).open(&path)?)
+            .output()?;
+        assert_eq!(run.status.code(), Some(1));
+        assert_eq!(fs::read(&path)?, original);
+    }
+    fs::remove_dir_all(directory)
+}
+
+#[cfg(unix)]
+#[test]
+fn writing_to_a_descriptor_starts_at_the_beginning() -> std::io::Result<()> {
+    use std::io::Seek;
+
+    let directory = scratch("output-offset");
+    fs::create_dir_all(&directory)?;
+    let path = directory.join("out.pcapng");
+    let mut file = fs::File::create(&path)?;
+    file.write_all(&[0u8; 4096])?;
+    file.seek(std::io::SeekFrom::Start(48))?;
+    let input = golden::fixtures_dir().join("rewrite-basic.pcap");
+    let run = Command::new(BIN)
+        .arg("-r")
+        .arg(&input)
+        .args(["-w", "/dev/fd/0"])
+        .stdin(file)
+        .output()?;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let expected = Command::new(BIN)
+        .arg("-r")
+        .arg(input)
+        .args(["-w", "-"])
+        .output()?;
+    assert!(expected.status.success());
+    assert_eq!(fs::read(path)?, expected.stdout);
+    fs::remove_dir_all(directory)
+}
+
+#[test]
 fn stdin_redirect_refuses_to_overwrite_its_input() {
     // `-r -` names standard input by a sentinel that does not exist on disk,
     // so the identity check looked up a file called `-` and found nothing.

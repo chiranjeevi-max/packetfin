@@ -13,7 +13,7 @@ use packetfin_core::{
 use crate::capture_output::{
     CaptureOutput, ObjectExports, PacketSink, PassTls, SessionKeys, finish_writer, load_keylog,
 };
-use crate::session::WriterSession;
+use crate::session::{WriterSession, duplicate_stdio};
 use crate::{CaptureOptions, capture_exit_code, diagnostic};
 
 /// Sized so a short capture read is served from the buffer without growing
@@ -347,26 +347,19 @@ fn open_input(read_file: &Path) -> io::Result<File> {
     if read_file != Path::new("-") {
         return File::open(read_file);
     }
+    let file = duplicate_stdio(io::stdin())?;
     #[cfg(unix)]
     {
-        use std::os::fd::AsFd;
         use std::os::unix::fs::FileTypeExt;
 
-        let file = File::from(io::stdin().as_fd().try_clone_to_owned()?);
         let kind = file.metadata()?.file_type();
         if kind.is_char_device() || kind.is_block_device() || kind.is_socket() {
             return Err(io::Error::other(
                 "standard input is a special file; use a pipe or a regular file",
             ));
         }
-        Ok(file)
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsHandle;
-
-        io::stdin().as_handle().try_clone_to_owned().map(File::from)
-    }
+    Ok(file)
 }
 
 /// Check that the two-pass input names a regular file.

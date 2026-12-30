@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions as FsOpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -56,7 +56,7 @@ pub struct WriterSession {
     ring_duration: Option<std::time::Duration>,
     ring_files: Option<u64>,
     stop_after_files: Option<u64>,
-    writer: Option<CaptureWriter<Destination>>,
+    writer: Option<CaptureWriter<File>>,
     current: Option<PathBuf>,
     sequence: u64,
     packets_in_file: u64,
@@ -144,7 +144,8 @@ impl WriterSession {
             interfaces: interfaces.to_vec(),
         };
         if file == Path::new("-") {
-            session.writer = Some(session.make_writer(Destination::Stdout(io::stdout())));
+            let stdout = create_output(&file, live, input)?;
+            session.writer = Some(session.make_writer(stdout));
             session.open_live_writer()?;
         } else {
             let first = if ring.rotates() {
@@ -268,7 +269,7 @@ impl WriterSession {
         Ok(())
     }
 
-    fn make_writer(&self, destination: Destination) -> CaptureWriter<Destination> {
+    fn make_writer(&self, destination: File) -> CaptureWriter<File> {
         CaptureWriter::new(
             destination,
             WriterOptions {
@@ -283,7 +284,7 @@ impl WriterSession {
     /// Open `path` as the current output file.
     fn open(&mut self, path: &Path, input: Option<&File>) -> Result<(), WriteFailure> {
         let file = create_output(path, self.live, input)?;
-        self.writer = Some(self.make_writer(Destination::File(file)));
+        self.writer = Some(self.make_writer(file));
         self.current = Some(path.to_path_buf());
         self.packets_in_file = 0;
         self.opened_at = Instant::now();
@@ -454,6 +455,7 @@ fn create_output(path: &Path, live: bool, input: Option<&File>) -> Result<File, 
         let status = if live { 1 } else { 9 };
         WriteFailure::new(status, format!("cannot create {}: {error}", path.display()))
     };
+    let stdout = path == Path::new("-");
     let mut options = FsOpenOptions::new();
     options.write(true).create(true).truncate(input.is_none());
     #[cfg(unix)]
@@ -461,7 +463,12 @@ fn create_output(path: &Path, live: bool, input: Option<&File>) -> Result<File, 
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let file = options.open(path).map_err(failure)?;
+    let mut file = if stdout {
+        duplicate_stdio(io::stdout())
+    } else {
+        options.open(path)
+    }
+    .map_err(failure)?;
     // Check and truncate the very handle the writer will use. Either path
     // can be replaced between a metadata lookup and an open.
     if let Some(input) = input
@@ -473,10 +480,14 @@ fn create_output(path: &Path, live: bool, input: Option<&File>) -> Result<File, 
                 "the input and output name the same file; refusing to overwrite the capture it is reading",
             ));
         }
-        file.set_len(0).map_err(failure)?;
+        if !stdout {
+            // Opening /dev/fd/N can inherit a nonzero file offset.
+            file.rewind().map_err(failure)?;
+            file.set_len(0).map_err(failure)?;
+        }
     }
     #[cfg(unix)]
-    if live && file.metadata().map_err(failure)?.is_file() {
+    if live && !stdout && file.metadata().map_err(failure)?.is_file() {
         use std::os::unix::fs::PermissionsExt as _;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .map_err(failure)?;
@@ -507,26 +518,14 @@ fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
     )))
 }
 
-/// One output destination: a file or standard output.
-enum Destination {
-    File(File),
-    Stdout(io::Stdout),
+#[cfg(unix)]
+pub(crate) fn duplicate_stdio(stream: impl std::os::fd::AsFd) -> io::Result<File> {
+    stream.as_fd().try_clone_to_owned().map(File::from)
 }
 
-impl Write for Destination {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::File(file) => file.write(buffer),
-            Self::Stdout(stdout) => stdout.write(buffer),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::File(file) => file.flush(),
-            Self::Stdout(stdout) => stdout.flush(),
-        }
-    }
+#[cfg(windows)]
+pub(crate) fn duplicate_stdio(stream: impl std::os::windows::io::AsHandle) -> io::Result<File> {
+    stream.as_handle().try_clone_to_owned().map(File::from)
 }
 
 /// Build a ring member name: `stem_00001_YYYYmmddHHMMSS.ext`.

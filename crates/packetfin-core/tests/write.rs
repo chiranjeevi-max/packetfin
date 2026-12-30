@@ -432,6 +432,38 @@ fn large_simple_packets_round_trip_with_an_unlimited_snapshot() -> Result<(), St
 }
 
 #[test]
+fn full_enhanced_packet_leaves_room_for_the_option_terminator() -> Result<(), String> {
+    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
+    file.add_interface(pcapng::Interface {
+        snap_len: 0,
+        ..pcapng::Interface::ethernet()
+    })?;
+    for length in [MAX_FRAME_SIZE - 8, MAX_FRAME_SIZE - 4] {
+        let mut input = file.to_bytes()?;
+        let total = u32::try_from(length + 40).map_err(|e| e.to_string())?;
+        let captured = total - 40;
+        for word in [6, total, 0, 0, 0, captured, captured] {
+            input.extend_from_slice(&word.to_le_bytes());
+        }
+        input.resize(input.len() + length, 0xaa);
+        input.extend_from_slice(&[1, 0, 4, 0, b'e', b'd', b'g', b'e']);
+        input.extend_from_slice(&total.to_le_bytes());
+        if length + 8 > MAX_FRAME_SIZE {
+            assert!(frames(&input).is_err());
+            continue;
+        }
+        let output = rewrite(&input, OutputFormat::PcapNg)?;
+        let packets = frames(&output)?;
+        let [packet] = packets.as_slice() else {
+            return Err("expected one enhanced packet".to_string());
+        };
+        assert_eq!(packet.captured.len(), length);
+        assert_eq!(packet.comments, ["edge"]);
+    }
+    Ok(())
+}
+
+#[test]
 fn timestamp_conversion_truncates_microseconds_and_scales_nanoseconds() -> Result<(), String> {
     let mut file = pcapng::PcapNg::new(ByteOrder::Little);
     let interface = file.add_interface(

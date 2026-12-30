@@ -238,11 +238,12 @@ fn parse_byte_order(byte_order: [u8; 4]) -> Result<Endian, CaptureError> {
 }
 
 /// Allow a full frame plus the fixed block fields (draft-ietf-opsawg-pcapng
-/// sections 4.3 and 4.4). Options share the payload budget.
+/// sections 4.3 and 4.4). Options share the payload budget except for the
+/// end marker that a writer must supply even if the reader saw none (§3.5).
 pub(super) fn block_limit(block_type: u32) -> usize {
     match block_type {
         SPB_TYPE => MAX_FRAME_SIZE + 16,
-        EPB_TYPE => MAX_FRAME_SIZE + 32,
+        EPB_TYPE => MAX_FRAME_SIZE + 32 + 4,
         _ => MAX_FRAME_SIZE,
     }
 }
@@ -443,6 +444,15 @@ fn parse_enhanced_packet(
     let original_len = cursor.u32(endian)?;
     let captured = take_packet_data(&mut cursor, captured_length)?;
     let raw = parse_options(&mut cursor, endian)?;
+    if body.len() > MAX_FRAME_SIZE + 20 {
+        let options_len = raw
+            .iter()
+            .map(|(_, v)| 4 + v.len().next_multiple_of(4))
+            .sum::<usize>();
+        if captured.len().next_multiple_of(4) + options_len > MAX_FRAME_SIZE {
+            return Err(CaptureError::LimitExceeded("pcapng block length"));
+        }
+    }
     packet_frame(
         state,
         interface_id,

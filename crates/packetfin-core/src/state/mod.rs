@@ -591,7 +591,7 @@ impl SessionState {
         self.sequences.get_with(&mut self.budget, key).copied()
     }
 
-    /// Remember the last sequence number and frame for one exporter stream.
+    /// Update the sequence expectation for one exporter stream.
     pub(crate) fn store_sequence(&mut self, key: SequenceKey, state: SequenceState) {
         self.put(key, state);
     }
@@ -945,7 +945,7 @@ mod tests {
             domain: 0,
         };
         let state = SequenceState {
-            expected: 1,
+            expected: Some(1),
             previous_frame: 1,
         };
         session.state.store_sequence(key, state);

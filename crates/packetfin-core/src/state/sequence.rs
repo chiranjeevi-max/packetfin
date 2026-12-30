@@ -1,11 +1,8 @@
 //! NetFlow v9 and IPFIX flow-sequence expectations.
 //!
-//! One expectation is kept per exporter stream. The stored value is the
-//! previous datagram's sequence number (not its successor), the frame number
-//! records where that value was established, and only a datagram that carried
-//! a decoded data set is checked. Template sets update the expectation without
-//! reporting a mismatch. See RFC 3954 section 5.1 and RFC 7011 section 3.1
-//! for the header sequence field.
+//! An accepted template starts tracking its exporter stream. A stream whose
+//! last IPFIX record count was unknown stays tracked so the next countable
+//! message can establish a new expectation without a template refresh.
 
 use super::budget::StateValue;
 use super::template::ExporterAddress;
@@ -23,11 +20,11 @@ pub(crate) struct SequenceKey {
     pub domain: u32,
 }
 
-/// Last sequence number and frame retained for an exporter stream.
+/// Sequence analysis for an established exporter stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SequenceState {
-    /// Sequence number of the previous datagram for this stream.
-    pub expected: u32,
+    /// Expected sequence number of the next datagram, when known.
+    pub expected: Option<u32>,
     /// Frame that established `expected`.
     pub previous_frame: u64,
 }
@@ -58,14 +55,14 @@ mod tests {
         state.store_sequence(
             key(7),
             SequenceState {
-                expected: 1,
+                expected: Some(1),
                 previous_frame: 1,
             },
         );
         assert_eq!(
             state.lookup_sequence(&key(7)),
             Some(SequenceState {
-                expected: 1,
+                expected: Some(1),
                 previous_frame: 1
             })
         );
@@ -81,21 +78,21 @@ mod tests {
         state.store_sequence(
             key(7),
             SequenceState {
-                expected: 1,
+                expected: Some(1),
                 previous_frame: 1,
             },
         );
         state.store_sequence(
             key(7),
             SequenceState {
-                expected: 2,
+                expected: Some(2),
                 previous_frame: 2,
             },
         );
         assert_eq!(
             state.lookup_sequence(&key(7)),
             Some(SequenceState {
-                expected: 2,
+                expected: Some(2),
                 previous_frame: 2
             })
         );

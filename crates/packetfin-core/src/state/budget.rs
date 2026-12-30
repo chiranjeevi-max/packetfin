@@ -488,7 +488,7 @@ mod tests {
 
     fn sequence(expected: u32) -> SequenceState {
         SequenceState {
-            expected,
+            expected: Some(expected),
             previous_frame: 1,
         }
     }

@@ -1,9 +1,7 @@
 //! Bounded cache of NetFlow v9 and IPFIX templates.
 //!
-//! A template applies to one exporter stream: the exporter's address, source
-//! port, transport protocol, observation domain (source ID for v9) and
-//! template ID. A template defined by another address, port or domain never
-//! applies. See RFC 3954 section 5.1 and RFC 7011 section 8.1.
+//! Template IDs belong to the same stream as the sequence counter
+//! (RFC 3954 section 5.1 and RFC 7011 sections 2 and 8.1).
 //!
 //! The cache keeps at most 4096 templates and 8 MiB of metadata. Both limits
 //! are independent of the session budget: the session ledger still accounts
@@ -13,6 +11,7 @@
 
 use std::mem::size_of;
 
+use super::SequenceKey;
 use super::budget::{Budget, StateStore, StateValue};
 
 /// Most templates the cache retains.
@@ -28,31 +27,11 @@ pub(crate) const MAX_TEMPLATE_BYTES: usize = 8 * 1024 * 1024;
 /// from multiplying the per-record decoding work.
 pub(crate) const MAX_TEMPLATE_FIELDS: usize = 60;
 
-/// One exporter's network address.
-///
-/// v9 and IPFIX run over IPv4 or IPv6; a datagram without a decoded network
-/// layer still gets a stream key so its templates work within the frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ExporterAddress {
-    /// IPv4 exporter address.
-    V4([u8; 4]),
-    /// IPv6 exporter address.
-    V6([u8; 16]),
-    /// No network layer supplied an address.
-    Unknown,
-}
-
 /// Cache key for one template definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TemplateKey {
-    /// Exporter address.
-    pub exporter: ExporterAddress,
-    /// Exporter source port.
-    pub port: u16,
-    /// Transport protocol number (17 for UDP).
-    pub transport: u8,
-    /// Observation domain ID, or the v9 source ID.
-    pub domain: u32,
+    /// Stream that advertised the template.
+    pub stream: SequenceKey,
     /// Template ID.
     pub template_id: u16,
 }
@@ -159,10 +138,7 @@ mod tests {
 
     fn key(id: u16) -> TemplateKey {
         TemplateKey {
-            exporter: ExporterAddress::V4([192, 0, 2, 1]),
-            port: 2055,
-            transport: 17,
-            domain: 7,
+            stream: crate::state::sequence::sequence_key(7),
             template_id: id,
         }
     }
@@ -191,13 +167,13 @@ mod tests {
         assert_eq!(state.lookup_template(&key(256)), Some(entry(1, 2)));
         assert_eq!(state.lookup_template(&key(257)), None);
         let mut other = key(256);
-        other.port = 40001;
+        other.stream.port = 40001;
         assert_eq!(state.lookup_template(&other), None);
         other = key(256);
-        other.domain = 8;
+        other.stream.domain = 8;
         assert_eq!(state.lookup_template(&other), None);
         other = key(256);
-        other.exporter = ExporterAddress::V4([192, 0, 2, 9]);
+        other.stream.exporter = Some([192, 0, 2, 9].into());
         assert_eq!(state.lookup_template(&other), None);
     }
 

@@ -60,7 +60,7 @@ pub(crate) use snmp::{SnmpTransaction, SnmpTransactionKey};
 use stream::{DnsConversation, HttpConversation, TlsConversation, TlsHandshake};
 pub(crate) use stream::{DnsRequestOutcome, DnsResponseOutcome, HttpRequestInfo, elapsed_nanos};
 pub(crate) use template::{
-    ExporterAddress, MAX_TEMPLATE_FIELDS, TemplateEntry, TemplateField, TemplateKey, TemplateKind,
+    MAX_TEMPLATE_FIELDS, TemplateEntry, TemplateField, TemplateKey, TemplateKind,
 };
 
 /// Packetfin's default state budget: 256 MiB, a ledger separate from
@@ -938,12 +938,7 @@ mod tests {
     #[test]
     fn a_drop_before_a_frame_becomes_a_warning_on_that_frame() {
         let mut session = DecodeSession::with_budget(DecodeOptions::default(), 1);
-        let key = SequenceKey {
-            exporter: ExporterAddress::V4([192, 0, 2, 1]),
-            port: 2055,
-            transport: 17,
-            domain: 0,
-        };
+        let key = sequence::sequence_key(0);
         let state = SequenceState {
             expected: Some(1),
             previous_frame: 1,

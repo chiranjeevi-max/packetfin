@@ -77,11 +77,7 @@ impl<W: Write> Writer<W> {
     }
 
     pub(crate) fn write_packet(&mut self, record: &PacketRecord<'_>) -> Result<(), WriteError> {
-        if record.captured.len() > MAX_PACKET_SIZE {
-            return Err(WriteError::PacketTooLarge {
-                length: record.captured.len(),
-            });
-        }
+        let captured_len = record.captured_len(MAX_PACKET_SIZE)?;
         let known = usize::try_from(record.interface).is_ok_and(|index| index < self.interfaces);
         if !known {
             return Err(WriteError::InvalidInterface(record.interface));
@@ -98,10 +94,6 @@ impl<W: Write> Writer<W> {
             .get_mut(4..8)
             .ok_or(WriteError::InvalidBlock("pcap record header"))?
             .copy_from_slice(&fraction.to_le_bytes());
-        let captured_len =
-            u32::try_from(record.captured.len()).map_err(|_| WriteError::PacketTooLarge {
-                length: record.captured.len(),
-            })?;
         header
             .get_mut(8..12)
             .ok_or(WriteError::InvalidBlock("pcap record header"))?

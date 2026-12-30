@@ -23,12 +23,8 @@ use crate::capture::{CaptureEvent, Frame, InterfaceInfo, PacketOptions, Resoluti
 
 pub use sink::Compression;
 
-/// Largest captured frame the writer stores, in bytes.
-///
-/// The value is libpcap's maximum snapshot length; a reader built on that
-/// limit treats a larger frame as damaged. Packetfin's reader accepts up to
-/// [`crate::capture::MAX_FRAME_SIZE`] for robustness, but the writer never
-/// stores a frame above this limit.
+/// Classic pcap output keeps libpcap's snapshot limit. Pcapng uses
+/// [`crate::capture::MAX_FRAME_SIZE`] for both reading and writing.
 pub const MAX_PACKET_SIZE: usize = 262_144;
 
 /// Capture file format to write.
@@ -80,6 +76,17 @@ pub struct PacketRecord<'a> {
     pub options: &'a PacketOptions,
 }
 
+impl PacketRecord<'_> {
+    fn captured_len(&self, maximum: usize) -> Result<u32, WriteError> {
+        let length = self.captured.len();
+        let error = WriteError::PacketTooLarge { length, maximum };
+        if length > maximum {
+            return Err(error);
+        }
+        u32::try_from(length).map_err(|_| error)
+    }
+}
+
 /// Why a capture could not be written.
 ///
 /// [`Self::Incompatible`] covers failures discovered before the output is
@@ -98,10 +105,12 @@ pub enum WriteError {
     /// The capture stopped being representable after output began; earlier
     /// bytes remain in the sink.
     IncompatibleLater(&'static str),
-    /// A captured frame is larger than [`MAX_PACKET_SIZE`].
+    /// A captured frame exceeds the output format's limit.
     PacketTooLarge {
         /// Captured length that was rejected.
         length: usize,
+        /// Maximum captured length for this format.
+        maximum: usize,
     },
     /// A timestamp does not fit the target format's seconds field.
     TimestampOutOfRange,
@@ -145,9 +154,9 @@ impl fmt::Display for WriteError {
                     "the capture became unwritable after output began: {reason}"
                 )
             }
-            Self::PacketTooLarge { length } => write!(
+            Self::PacketTooLarge { length, maximum } => write!(
                 formatter,
-                "captured frame is {length} bytes; the maximum is {MAX_PACKET_SIZE}"
+                "captured frame is {length} bytes; the maximum is {maximum}"
             ),
             Self::TimestampOutOfRange => {
                 write!(formatter, "timestamp does not fit the output format")

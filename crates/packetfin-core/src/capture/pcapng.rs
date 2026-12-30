@@ -165,7 +165,7 @@ pub(crate) fn next_event<R: Read>(
         }
 
         let total_len = state.endian.u32(length_bytes);
-        validate_block_len(total_len)?;
+        validate_block_len(block_type, total_len)?;
         let body_len = block_body_len(total_len)?;
 
         match block_type {
@@ -237,10 +237,20 @@ fn parse_byte_order(byte_order: [u8; 4]) -> Result<Endian, CaptureError> {
     }
 }
 
-fn validate_block_len(total_len: u32) -> Result<(), CaptureError> {
+/// Allow a full frame plus the fixed block fields (draft-ietf-opsawg-pcapng
+/// sections 4.3 and 4.4). Options share the payload budget.
+pub(super) fn block_limit(block_type: u32) -> usize {
+    match block_type {
+        SPB_TYPE => MAX_FRAME_SIZE + 16,
+        EPB_TYPE => MAX_FRAME_SIZE + 32,
+        _ => MAX_FRAME_SIZE,
+    }
+}
+
+fn validate_block_len(block_type: u32, total_len: u32) -> Result<(), CaptureError> {
     let total = usize::try_from(total_len)
         .map_err(|_| CaptureError::LimitExceeded("pcapng block length"))?;
-    if total > MAX_FRAME_SIZE {
+    if total > block_limit(block_type) {
         return Err(CaptureError::LimitExceeded("pcapng block length"));
     }
     if total < 12 {
@@ -257,7 +267,7 @@ fn validate_block_len(total_len: u32) -> Result<(), CaptureError> {
 }
 
 fn validate_section_length(total_len: u32) -> Result<(), CaptureError> {
-    validate_block_len(total_len)?;
+    validate_block_len(SHB_TYPE, total_len)?;
     if total_len < MIN_SECTION_LENGTH {
         return Err(CaptureError::Malformed(format!(
             "pcapng section header block is {total_len} bytes; at least {MIN_SECTION_LENGTH} are required"

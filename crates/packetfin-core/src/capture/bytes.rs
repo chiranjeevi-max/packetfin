@@ -118,8 +118,7 @@ pub(crate) fn read_full_or_eof<R: Read>(
 
 /// Read `len` bytes into a vector allocated at the declared size.
 ///
-/// The caller validates `len` against [`super::MAX_FRAME_SIZE`] before this
-/// call, so one exact allocation replaces the former chunked growth and copy.
+/// The caller validates the frame or block length before allocating.
 pub(crate) fn read_bounded<R: Read>(reader: &mut R, len: usize) -> Result<Vec<u8>, CaptureError> {
     read_bounded_with(reader, len, |reader, buffer| read_exact(reader, buffer))
 }

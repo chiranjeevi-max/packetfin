@@ -717,7 +717,7 @@ fn timestamp_beyond_pcap_seconds_exits_fifteen_with_a_header_only_file() {
 }
 
 #[test]
-fn oversized_frame_exits_fifteen() {
+fn oversized_classic_pcap_frame_exits_fifteen() {
     let directory = scratch("oversize");
     must(fs::create_dir_all(&directory), "scratch directory");
     let mut file = pcapng::PcapNg::new(ByteOrder::Little);
@@ -738,11 +738,13 @@ fn oversized_frame_exits_fifteen() {
         "oversize.pcapng",
         &must(file.to_bytes(), "build pcapng"),
     );
-    let output = directory.join("out.pcapng");
+    let output = directory.join("out.pcap");
     let run = invoke(&[
         "-n",
         "-r",
         must_some(input.to_str(), "utf-8 path"),
+        "-F",
+        "pcap",
         "-w",
         must_some(output.to_str(), "utf-8 path"),
     ]);

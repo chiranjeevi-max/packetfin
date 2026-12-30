@@ -6,8 +6,9 @@ use std::io::{self, BufWriter, Read, Write};
 
 use packetfin_core::capture::{
     CaptureEvent, CaptureReader, CaptureWriter, Compression, Frame, InterfaceInfo, InterfaceOption,
-    MAX_PACKET_SIZE, OutputFormat, PacketOption, PacketOptions, PacketRecord, Resolution,
-    SectionInfo, SectionOption, Timestamp, TimestampResolution, WriteError, WriterOptions,
+    MAX_FRAME_SIZE, MAX_PACKET_SIZE, OutputFormat, PacketOption, PacketOptions, PacketRecord,
+    Resolution, SectionInfo, SectionOption, Timestamp, TimestampResolution, WriteError,
+    WriterOptions,
 };
 use packetfin_testkit::pcapng;
 use packetfin_testkit::{
@@ -410,6 +411,27 @@ fn obsolete_packets_gain_a_drop_count_and_simple_packets_stay_simple() -> Result
 }
 
 #[test]
+fn large_simple_packets_round_trip_with_an_unlimited_snapshot() -> Result<(), String> {
+    for length in [MAX_PACKET_SIZE + 1, 1 << 20, MAX_FRAME_SIZE] {
+        let mut file = pcapng::PcapNg::new(ByteOrder::Little);
+        file.add_interface(pcapng::Interface {
+            snap_len: 0,
+            ..pcapng::Interface::ethernet()
+        })?;
+        file.add_simple_packet(pcapng::SimplePacket::new(vec![0xaa; length]))?;
+        let output = rewrite(&file.to_bytes()?, OutputFormat::PcapNg)?;
+        let packets = frames(&output)?;
+        let [packet] = packets.as_slice() else {
+            return Err("expected one simple packet".to_string());
+        };
+        assert_eq!(packet.timestamp, None);
+        assert_eq!(packet.captured.len(), length);
+        assert!(packet.captured.iter().all(|byte| *byte == 0xaa));
+    }
+    Ok(())
+}
+
+#[test]
 fn timestamp_conversion_truncates_microseconds_and_scales_nanoseconds() -> Result<(), String> {
     let mut file = pcapng::PcapNg::new(ByteOrder::Little);
     let interface = file.add_interface(
@@ -488,7 +510,7 @@ fn a_second_that_does_not_fit_pcap_is_rejected_after_the_header() -> Result<(), 
 
 #[test]
 fn an_oversized_packet_is_rejected_before_it_is_encoded() -> Result<(), String> {
-    let data = vec![0_u8; MAX_PACKET_SIZE + 1];
+    let data = vec![0_u8; MAX_FRAME_SIZE + 1];
     let options = PacketOptions::default();
     let mut out = Vec::new();
     let error = {
@@ -513,12 +535,14 @@ fn an_oversized_packet_is_rejected_before_it_is_encoded() -> Result<(), String> 
                 timestamp_units: Some(1_000_000),
                 interface: 0,
                 captured: &data,
-                original_len: MAX_PACKET_SIZE as u32 + 1,
+                original_len: u32::try_from(data.len()).map_err(|error| error.to_string())?,
                 options: &options,
             })
             .err()
     };
-    assert!(matches!(error, Some(WriteError::PacketTooLarge { .. })));
+    assert!(
+        matches!(error, Some(WriteError::PacketTooLarge { length, maximum: MAX_FRAME_SIZE }) if length == data.len())
+    );
     Ok(())
 }
 

@@ -1362,6 +1362,42 @@ fn single_pass_refuses_to_overwrite_its_input() {
     let _ = fs::remove_dir_all(&directory);
 }
 
+#[cfg(unix)]
+#[test]
+fn output_descriptor_alias_cannot_overwrite_the_input() {
+    let directory = scratch("descriptor-alias");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let original = must(
+        fs::read(golden::fixtures_dir().join("rewrite-basic.pcap")),
+        "read fixture",
+    );
+    let path = write_capture(&directory, "in.pcap", &original);
+    for flags in [None, Some("-2")] {
+        let alias = must(
+            fs::File::options().read(true).write(true).open(&path),
+            "open alias",
+        );
+        let run = must(
+            Command::new(BIN)
+                .args(flags)
+                .arg("-r")
+                .arg(&path)
+                .args(["-w", "/dev/fd/0"])
+                .stdin(alias)
+                .output(),
+            "run",
+        );
+        assert_eq!(
+            run.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(must(fs::read(&path), "read input"), original);
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
 #[test]
 fn stdin_redirect_refuses_to_overwrite_its_input() {
     // `-r -` names standard input by a sentinel that does not exist on disk,

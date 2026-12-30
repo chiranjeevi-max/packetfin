@@ -1,7 +1,7 @@
 //! File input, two-pass selection, and capture output.
 
 use std::fs::File;
-use std::io::{self, BufReader, Seek};
+use std::io::{self, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,7 +31,7 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
     {
         return status;
     }
-    let mut file = match open_input(read_file) {
+    let (mut file, start) = match open_input(read_file, options.write.two_pass) {
         Ok(file) => file,
         Err(error) => {
             diagnostic(&format!("cannot open {}: {error}", read_file.display()));
@@ -66,25 +66,25 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
     } = match first_pass(options, reader, &keylog) {
         Ok(recording) => recording,
         Err(status) => {
-            finish_incomplete_replay(&mut writer_session, &file);
+            finish_incomplete_replay(&mut writer_session, &file, start);
             return status;
         }
     };
-    // Reopening by name could pick up a replacement file or a descriptor
-    // whose offset is still at the end of the recording pass.
-    if let Err(error) = file.rewind() {
+    // Replay the same handle from its original position. Opening /dev/fd/N
+    // can inherit an offset inside the file.
+    if let Err(error) = file.seek(SeekFrom::Start(start)) {
         diagnostic(&format!(
             "cannot rewind {} for the second pass: {error}",
             read_file.display()
         ));
-        finish_incomplete_replay(&mut writer_session, &file);
+        finish_incomplete_replay(&mut writer_session, &file, start);
         return 3;
     }
     let reader = match capture_reader(&file) {
         Ok(reader) => reader,
         Err(error) => {
             diagnostic(&error.to_string());
-            finish_incomplete_replay(&mut writer_session, &file);
+            finish_incomplete_replay(&mut writer_session, &file, start);
             return capture_exit_code(&error);
         }
     };
@@ -110,9 +110,9 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
 /// input revealed before the failure. An input that cannot be read again
 /// leaves the output with what it already has. The caller reports the
 /// original failure.
-fn finish_incomplete_replay(writer: &mut Option<WriterSession>, mut file: &File) {
+fn finish_incomplete_replay(writer: &mut Option<WriterSession>, mut file: &File, start: u64) {
     if let Some(session) = writer.as_mut()
-        && file.rewind().is_ok()
+        && file.seek(SeekFrom::Start(start)).is_ok()
         && let Ok(mut reader) = capture_reader(file)
     {
         while let Ok(Some(event)) = reader.next_event() {
@@ -343,9 +343,11 @@ fn drive_frames<S: PacketSink>(
 }
 
 /// Keep one handle for both the capture reader and the output identity check.
-fn open_input(read_file: &Path) -> io::Result<File> {
+fn open_input(read_file: &Path, two_pass: bool) -> io::Result<(File, u64)> {
     if read_file != Path::new("-") {
-        return File::open(read_file);
+        let mut file = File::open(read_file)?;
+        let start = if two_pass { file.stream_position()? } else { 0 };
+        return Ok((file, start));
     }
     let file = duplicate_stdio(io::stdin())?;
     #[cfg(unix)]
@@ -359,7 +361,7 @@ fn open_input(read_file: &Path) -> io::Result<File> {
             ));
         }
     }
-    Ok(file)
+    Ok((file, 0))
 }
 
 /// Check that the two-pass input names a regular file.

@@ -1195,6 +1195,44 @@ fn two_pass_reads_a_regular_file_through_dev_stdin() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn two_pass_replays_from_the_initial_offset() -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+
+    // /dev/fd/0 inherits the offset on macOS and opens at zero on Linux.
+    // Embed one capture as the only packet of another so both are readable.
+    let directory = scratch("input-offset");
+    fs::create_dir_all(&directory)?;
+    let inner = fs::read(golden::fixtures_dir().join("rewrite-basic.pcap"))?;
+    let inner_len = i64::try_from(inner.len()).map_err(std::io::Error::other)?;
+    let mut outer = pcap::Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
+    outer
+        .push(Timestamp::new(1, 0), inner)
+        .map_err(std::io::Error::other)?;
+    let bytes = outer.to_bytes().map_err(std::io::Error::other)?;
+    let path = write_capture(&directory, "nested.pcap", &bytes);
+    let read = |flag: Option<&str>| -> std::io::Result<Vec<u8>> {
+        let mut file = fs::File::open(&path)?;
+        file.seek(SeekFrom::End(-inner_len))?;
+        let run = Command::new(BIN)
+            .args(flag)
+            .args(["-n", "-r", "/dev/fd/0", "-w", "-"])
+            .stdin(file)
+            .output()?;
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        Ok(run.stdout)
+    };
+    let single = read(None)?;
+    assert!(!single.is_empty());
+    assert_eq!(read(Some("-2"))?, single);
+    fs::remove_dir_all(directory)
+}
+
 #[test]
 fn two_pass_preserves_metadata_seen_before_a_pass_one_error() {
     let directory = scratch("metadata-error");

@@ -543,6 +543,31 @@ mod tests {
     }
 
     #[test]
+    fn expiry_handles_clock_extremes_and_missing_timestamps() {
+        let time = |seconds, nanos| Some(Timestamp { seconds, nanos });
+        let earliest = time(i64::MIN, 0);
+        let latest = time(i64::MAX, 999_999_999);
+        for (start, end, expired) in [
+            (earliest, latest, true),
+            (latest, earliest, false),
+            (None, latest, false),
+            (earliest, None, false),
+            (time(-1, 999_999_999), time(59, 999_999_999), false),
+            (time(-1, 999_999_999), time(60, 0), true),
+        ] {
+            let mut buffer = FragmentBuffer::default();
+            let mut first = part(0, &[1; 8], 8, 1, true);
+            first.timestamp = start;
+            assert!(matches!(
+                buffer.insert(first, MAX_IPV4_DATAGRAM),
+                FragmentOutcome::Buffered
+            ));
+            buffer.expire(end);
+            assert_eq!(buffer.is_empty(), expired, "{start:?} to {end:?}");
+        }
+    }
+
+    #[test]
     fn a_fractional_second_past_the_timeout_is_stale() {
         // 60.9 seconds and 60 seconds plus one nanosecond are both past the
         // 60-second timeout although the whole-second difference is 60.

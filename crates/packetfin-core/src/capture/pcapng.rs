@@ -11,13 +11,13 @@ use super::{
     TimestampResolution,
 };
 
-const SHB_TYPE: u32 = 0x0a0d_0d0a;
-const IDB_TYPE: u32 = 0x0000_0001;
+pub(super) const SHB_TYPE: u32 = 0x0a0d_0d0a;
+pub(super) const IDB_TYPE: u32 = 0x0000_0001;
 const OPB_TYPE: u32 = 0x0000_0002;
-const SPB_TYPE: u32 = 0x0000_0003;
-const NRB_TYPE: u32 = 0x0000_0004;
+pub(super) const SPB_TYPE: u32 = 0x0000_0003;
+pub(super) const NRB_TYPE: u32 = 0x0000_0004;
 const ISB_TYPE: u32 = 0x0000_0005;
-const EPB_TYPE: u32 = 0x0000_0006;
+pub(super) const EPB_TYPE: u32 = 0x0000_0006;
 
 const BYTE_ORDER_LE: [u8; 4] = [0x4d, 0x3c, 0x2b, 0x1a];
 const BYTE_ORDER_BE: [u8; 4] = [0x1a, 0x2b, 0x3c, 0x4d];
@@ -174,29 +174,24 @@ pub(crate) fn next_event<R: Read>(
                 let info = parse_interface_description(&body, state)?;
                 return Ok(Some(RawEvent::Event(CaptureEvent::Interface(info))));
             }
-            EPB_TYPE => {
-                let body = read_block(reader, body_len, total_len, state.endian)?;
-                return Ok(Some(RawEvent::Frame(parse_enhanced_packet(
-                    &body,
-                    state,
-                    source_offset,
-                )?)));
-            }
-            OPB_TYPE => {
-                let body = read_block(reader, body_len, total_len, state.endian)?;
-                return Ok(Some(RawEvent::Frame(parse_obsolete_packet(
-                    &body,
-                    state,
-                    source_offset,
-                )?)));
-            }
-            SPB_TYPE => {
-                let body = read_block(reader, body_len, total_len, state.endian)?;
-                return Ok(Some(RawEvent::Frame(parse_simple_packet(
-                    &body,
-                    state,
-                    source_offset,
-                )?)));
+            EPB_TYPE | OPB_TYPE | SPB_TYPE => {
+                // Read the fixed fields separately so the frame can own the
+                // payload allocation (draft-ietf-opsawg-pcapng §§4.3–4.4).
+                let mut header = [0; 20];
+                let header_len = if block_type == SPB_TYPE {
+                    4
+                } else {
+                    header.len()
+                };
+                let (fields, _) = header.split_at_mut(header_len.min(body_len));
+                bytes::read_exact(reader, fields)?;
+                let data = read_block(reader, body_len - fields.len(), total_len, state.endian)?;
+                let frame = if block_type == SPB_TYPE {
+                    parse_simple_packet(fields, data, state, source_offset)?
+                } else {
+                    parse_packet(block_type, fields, data, state, source_offset)?
+                };
+                return Ok(Some(RawEvent::Frame(frame)));
             }
             NRB_TYPE => {
                 let mut body = read_block(reader, body_len, total_len, state.endian)?;
@@ -430,83 +425,83 @@ fn parse_interface_description(
     Ok(info)
 }
 
-fn parse_enhanced_packet(
-    body: &[u8],
+fn parse_packet(
+    block_type: u32,
+    fields: &[u8],
+    mut data: Vec<u8>,
     state: &State,
     source_offset: u64,
 ) -> Result<FrameData, CaptureError> {
     let endian = state.endian;
-    let mut cursor = Cursor::new(body);
-    let interface_id = cursor.u32(endian)?;
+    let mut cursor = Cursor::new(fields);
+    let (interface_id, drop_count) = if block_type == OPB_TYPE {
+        (u32::from(cursor.u16(endian)?), Some(cursor.u16(endian)?))
+    } else {
+        (cursor.u32(endian)?, None)
+    };
     let high = cursor.u32(endian)?;
     let low = cursor.u32(endian)?;
-    let captured_length = cursor.u32(endian)?;
+    let captured_len = usize::try_from(cursor.u32(endian)?)
+        .map_err(|_| CaptureError::LimitExceeded("frame captured length"))?;
     let original_len = cursor.u32(endian)?;
-    let captured = take_packet_data(&mut cursor, captured_length)?;
+    if captured_len > MAX_FRAME_SIZE {
+        return Err(CaptureError::LimitExceeded("frame captured length"));
+    }
+    let padded = align4(captured_len)?;
+    let mut cursor = Cursor::new(&data);
+    cursor.skip(padded)?;
     let raw = parse_options(&mut cursor, endian)?;
-    if body.len() > MAX_FRAME_SIZE + 20 {
+    if data.len() > MAX_FRAME_SIZE {
         let options_len = raw
             .iter()
             .map(|(_, v)| 4 + v.len().next_multiple_of(4))
             .sum::<usize>();
-        if captured.len().next_multiple_of(4) + options_len > MAX_FRAME_SIZE {
+        if padded + options_len > MAX_FRAME_SIZE {
             return Err(CaptureError::LimitExceeded("pcapng block length"));
         }
     }
-    packet_frame(
-        state,
-        interface_id,
-        (u64::from(high) << 32) | u64::from(low),
-        captured,
-        original_len,
-        packet_options(&raw, endian),
-        source_offset,
-    )
-}
-
-fn parse_obsolete_packet(
-    body: &[u8],
-    state: &State,
-    source_offset: u64,
-) -> Result<FrameData, CaptureError> {
-    let endian = state.endian;
-    let mut cursor = Cursor::new(body);
-    let interface_id = u32::from(cursor.u16(endian)?);
-    let drop_count = cursor.u16(endian)?;
-    let high = cursor.u32(endian)?;
-    let low = cursor.u32(endian)?;
-    let captured_length = cursor.u32(endian)?;
-    let original_len = cursor.u32(endian)?;
-    let captured = take_packet_data(&mut cursor, captured_length)?;
-    let raw = parse_options(&mut cursor, endian)?;
     let mut options = packet_options(&raw, endian);
+    let has_options = data.len() > padded;
+    data.truncate(captured_len);
+    if has_options {
+        data.shrink_to_fit();
+    }
     // An obsolete block's 16-bit counter becomes epb_dropcount only when the
     // block did not already carry an explicit option; OPB options use the
     // enhanced option table.
-    if options.drop_count().is_none() {
+    if let Some(drop_count) = drop_count
+        && options.drop_count().is_none()
+    {
         options
             .options
             .push(PacketOption::DropCount(u64::from(drop_count)));
     }
-    packet_frame(
-        state,
-        interface_id,
-        (u64::from(high) << 32) | u64::from(low),
-        captured,
+    let interface = state.interface(interface_id)?;
+    let timestamp_units = (u64::from(high) << 32) | u64::from(low);
+    let timestamp = decode_timestamp(timestamp_units, interface.resolution, interface.offset)?;
+    Ok(FrameData {
+        timestamp: Some(timestamp),
+        timestamp_precision: interface.resolution.precision(),
+        captured: data,
         original_len,
-        options,
+        link_type: interface.link_type,
+        interface_id,
+        global_interface: state.global_base.saturating_add(interface_id),
+        timestamp_units: Some(timestamp_units),
         source_offset,
-    )
+        interface_name: interface.name.clone(),
+        section_number: Some(state.section_number),
+        options,
+    })
 }
 
 fn parse_simple_packet(
-    body: &[u8],
+    fields: &[u8],
+    mut data: Vec<u8>,
     state: &State,
     source_offset: u64,
 ) -> Result<FrameData, CaptureError> {
-    let endian = state.endian;
-    let mut cursor = Cursor::new(body);
-    let original_len = cursor.u32(endian)?;
+    let original_len = Cursor::new(fields).u32(state.endian)?;
     let interface = state.interface(0)?;
 
     let captured_limit = if interface.snap_len == 0 {
@@ -520,23 +515,22 @@ fn parse_simple_packet(
     let captured_length = usize::try_from(captured_limit)
         .map_err(|_| CaptureError::LimitExceeded("frame captured length"))?;
     let padded = align4(captured_length)?;
-    if cursor.remaining() < padded {
+    if data.len() < padded {
         return Err(CaptureError::Malformed(
             "pcapng simple packet block is shorter than its declared captured length".to_string(),
         ));
     }
-    let captured = cursor.take(captured_length)?.to_vec();
-    cursor.skip(padded.saturating_sub(captured_length))?;
-    if cursor.remaining() != 0 {
+    if data.len() > padded {
         return Err(CaptureError::Malformed(
             "pcapng simple packet block has trailing bytes".to_string(),
         ));
     }
 
+    data.truncate(captured_length);
     Ok(FrameData {
         timestamp: None,
         timestamp_precision: interface.resolution.precision(),
-        captured,
+        captured: data,
         original_len,
         link_type: interface.link_type,
         interface_id: 0,
@@ -547,48 +541,6 @@ fn parse_simple_packet(
         section_number: Some(state.section_number),
         options: PacketOptions::default(),
     })
-}
-
-fn packet_frame(
-    state: &State,
-    interface_id: u32,
-    timestamp_units: u64,
-    captured: Vec<u8>,
-    original_len: u32,
-    options: PacketOptions,
-    source_offset: u64,
-) -> Result<FrameData, CaptureError> {
-    let interface = state.interface(interface_id)?;
-    let timestamp = decode_timestamp(timestamp_units, interface.resolution, interface.offset)?;
-    Ok(FrameData {
-        timestamp: Some(timestamp),
-        timestamp_precision: interface.resolution.precision(),
-        captured,
-        original_len,
-        link_type: interface.link_type,
-        interface_id,
-        global_interface: state.global_base.saturating_add(interface_id),
-        timestamp_units: Some(timestamp_units),
-        source_offset,
-        interface_name: interface.name.clone(),
-        section_number: Some(state.section_number),
-        options,
-    })
-}
-
-fn take_packet_data(
-    cursor: &mut Cursor<'_>,
-    captured_length: u32,
-) -> Result<Vec<u8>, CaptureError> {
-    if u64::from(captured_length) > MAX_FRAME_SIZE as u64 {
-        return Err(CaptureError::LimitExceeded("frame captured length"));
-    }
-    let captured_len = usize::try_from(captured_length)
-        .map_err(|_| CaptureError::LimitExceeded("frame captured length"))?;
-    let padded = align4(captured_len)?;
-    let captured = cursor.take(captured_len)?.to_vec();
-    cursor.skip(padded.saturating_sub(captured_len))?;
-    Ok(captured)
 }
 
 /// Validate a name resolution block body and normalise its headers to

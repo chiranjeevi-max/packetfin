@@ -74,13 +74,13 @@ impl StateValue for Ipv4Sequence {
 }
 
 impl SessionState {
-    pub(crate) fn lookup_sequence(&mut self, key: &SequenceKey) -> Option<SequenceState> {
+    pub(crate) fn lookup_sequence(&mut self, key: &SequenceKey) -> Option<&mut SequenceState> {
         match key.ipv4() {
             Some(key) => self
                 .ipv4_sequences
-                .get_with(&mut self.budget, &key)
-                .map(|entry| entry.0),
-            None => self.sequences.get_with(&mut self.budget, key).copied(),
+                .get_mut_with(&mut self.budget, &key)
+                .map(|entry| &mut entry.0),
+            None => self.sequences.get_mut_with(&mut self.budget, key),
         }
     }
 
@@ -108,6 +108,7 @@ pub(super) fn sequence_key(domain: u32) -> SequenceKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::budget::StateStore;
 
     #[test]
     fn ipv4_and_ipv6_sequences_share_the_eviction_budget() {
@@ -125,15 +126,15 @@ mod tests {
         let wide_charge = state.used();
         state.store_sequence(v4, value);
         assert!(state.used() > wide_charge && state.used() < 2 * wide_charge);
-        assert_eq!(state.lookup_sequence(&v6), Some(value));
-        assert_eq!(state.lookup_sequence(&v4), Some(value));
+        assert_eq!(state.lookup_sequence(&v6).copied(), Some(value));
+        assert_eq!(state.lookup_sequence(&v4).copied(), Some(value));
 
         let mut state = SessionState::new(wide_charge);
         state.store_sequence(v6, value);
         state.store_sequence(v4, value);
         assert!(state.take_evicted());
         assert_eq!(state.lookup_sequence(&v6), None);
-        assert_eq!(state.lookup_sequence(&v4), Some(value));
+        assert_eq!(state.lookup_sequence(&v4).copied(), Some(value));
         state.store_sequence(v6, value);
         assert_eq!(state.lookup_sequence(&v4), None);
         assert_eq!(state.used(), wide_charge);
@@ -150,7 +151,7 @@ mod tests {
             },
         );
         assert_eq!(
-            state.lookup_sequence(&sequence_key(7)),
+            state.lookup_sequence(&sequence_key(7)).copied(),
             Some(SequenceState {
                 expected: Some(1),
                 previous_frame: 1
@@ -163,28 +164,26 @@ mod tests {
     }
 
     #[test]
-    fn an_update_replaces_the_expectation() {
-        let mut state = SessionState::new(1 << 20);
-        state.store_sequence(
-            sequence_key(7),
-            SequenceState {
-                expected: Some(1),
-                previous_frame: 1,
-            },
-        );
-        state.store_sequence(
-            sequence_key(7),
-            SequenceState {
-                expected: Some(2),
-                previous_frame: 2,
-            },
-        );
-        assert_eq!(
-            state.lookup_sequence(&sequence_key(7)),
-            Some(SequenceState {
-                expected: Some(2),
-                previous_frame: 2
-            })
-        );
+    fn an_update_preserves_charge_and_refreshes_recency() -> Result<(), &'static str> {
+        let first = SequenceState {
+            expected: Some(1),
+            previous_frame: 1,
+        };
+        let next = SequenceState {
+            expected: None,
+            previous_frame: 2,
+        };
+        let mut state = SessionState::new(2 * StateStore::charge_for(&first));
+        state.store_sequence(sequence_key(1), first);
+        state.store_sequence(sequence_key(2), first);
+        let current = state
+            .lookup_sequence(&sequence_key(1))
+            .ok_or("missing stream")?;
+        *current = next;
+        assert_eq!(state.used(), state.limit());
+        state.store_sequence(sequence_key(3), first);
+        assert_eq!(state.lookup_sequence(&sequence_key(1)).copied(), Some(next));
+        assert_eq!(state.lookup_sequence(&sequence_key(2)), None);
+        Ok(())
     }
 }

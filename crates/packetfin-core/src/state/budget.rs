@@ -258,10 +258,16 @@ impl<V: Retained> StateStore<V> {
     /// Returns `None` while state is suspended, leaving the recency order
     /// untouched.
     pub(super) fn get_with(&mut self, budget: &mut Budget, key: &V::Key) -> Option<&V> {
+        self.get_mut_with(budget, key).map(|value| &*value)
+    }
+
+    /// Borrow a retained value without changing its charge. As with
+    /// `get_with`, suspended state is invisible.
+    pub(super) fn get_mut_with(&mut self, budget: &mut Budget, key: &V::Key) -> Option<&mut V> {
         if budget.suspended {
             return None;
         }
-        self.restamp(budget, key).map(|entry| &entry.value)
+        self.restamp(budget, key).map(|entry| &mut entry.value)
     }
 
     /// Borrow a retained conversation and mark it most recently used, even

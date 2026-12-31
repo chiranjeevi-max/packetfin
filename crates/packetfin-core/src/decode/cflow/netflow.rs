@@ -2242,13 +2242,28 @@ fn finish_sequence(
     if state.malformed && !state.saw_data_set {
         return;
     }
-    let key = message.stream;
-    let previous = context.state.lookup_sequence(&key);
-    if previous.is_none() && !state.accepted_template {
+    // NetFlow v9 counts packets (RFC 3954 section 5.1). IPFIX counts
+    // records (RFC 7011 section 3.1), so a missing template prevents only
+    // the next comparison. The current header was still checkable.
+    let increment = if message.stream.version == 9 {
+        Some(1)
+    } else {
+        state
+            .ipfix_records
+            .and_then(|count| u32::try_from(count).ok())
+    };
+    let next = SequenceState {
+        expected: increment.map(|n| message.sequence.wrapping_add(n)),
+        previous_frame: message.frame,
+    };
+    let Some(current) = context.state.lookup_sequence(&message.stream) else {
+        if state.accepted_template {
+            context.state.store_sequence(message.stream, next);
+        }
         return;
-    }
-    if let Some(previous) = previous
-        && let Some(expected) = previous.expected
+    };
+    let previous = std::mem::replace(current, next);
+    if let Some(expected) = previous.expected
         && expected != message.sequence
         && !context.quoted
     {
@@ -2293,23 +2308,6 @@ fn finish_sequence(
             previous.previous_frame
         ));
     }
-    // NetFlow v9 counts packets (RFC 3954 section 5.1). IPFIX counts
-    // records (RFC 7011 section 3.1), so a missing template prevents only
-    // the next comparison. The current header was still checkable.
-    let increment = if message.stream.version == 9 {
-        Some(1)
-    } else {
-        state
-            .ipfix_records
-            .and_then(|count| u32::try_from(count).ok())
-    };
-    context.state.store_sequence(
-        key,
-        SequenceState {
-            expected: increment.map(|n| message.sequence.wrapping_add(n)),
-            previous_frame: message.frame,
-        },
-    );
 }
 
 #[cfg(test)]

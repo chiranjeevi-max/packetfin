@@ -273,6 +273,7 @@ pub struct SessionState {
     templates: StateStore<TemplateEntry>,
     /// Flow export sequence expectations.
     sequences: StateStore<SequenceState>,
+    ipv4_sequences: StateStore<sequence::Ipv4Sequence>,
     /// DNS transaction state for UDP-family messages, bounded by the ledger.
     dns: StateStore<DnsTransaction>,
     /// Pending SNMP requests, bounded by the same ledger.
@@ -330,6 +331,7 @@ impl SessionState {
             fragments: StateStore::default(),
             templates: StateStore::default(),
             sequences: StateStore::default(),
+            ipv4_sequences: StateStore::default(),
             dns: StateStore::default(),
             snmp: StateStore::default(),
             dns_tcp: StateStore::default(),
@@ -584,16 +586,6 @@ impl SessionState {
     /// Remove a withdrawn template.
     pub(crate) fn remove_template(&mut self, key: &TemplateKey) -> bool {
         self.templates.take_with(&mut self.budget, key).is_some()
-    }
-
-    /// Return the sequence expectation state for one exporter stream.
-    pub(crate) fn lookup_sequence(&mut self, key: &SequenceKey) -> Option<SequenceState> {
-        self.sequences.get_with(&mut self.budget, key).copied()
-    }
-
-    /// Update the sequence expectation for one exporter stream.
-    pub(crate) fn store_sequence(&mut self, key: SequenceKey, state: SequenceState) {
-        self.put(key, state);
     }
 }
 

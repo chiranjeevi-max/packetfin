@@ -4,25 +4,49 @@
 //! last IPFIX record count was unknown stays tracked so the next countable
 //! message can establish a new expectation without a template refresh.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
+use super::SessionState;
 use super::budget::StateValue;
 
 /// Key for one exporter's sequence stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SequenceKey {
+pub(crate) struct SequenceKey<A = IpAddr> {
     /// NetFlow v9 or IPFIX.
     pub version: u8,
     /// Exporter address, if the network layer is available.
-    pub exporter: Option<IpAddr>,
+    pub exporter: Option<A>,
     /// IPFIX transport sessions include the collecting endpoint (RFC 7011 §2).
-    pub collector: Option<(IpAddr, u16)>,
+    pub collector: Option<(A, u16)>,
     /// Exporter source port.
     pub port: u16,
     /// Transport protocol number (17 for UDP).
     pub transport: u8,
     /// Observation domain ID, or the v9 source ID.
     pub domain: u32,
+}
+
+impl SequenceKey {
+    // Each retained key occurs in both the hash table and its eviction
+    // index. Keep IPv4 streams from reserving two IPv6 addresses each.
+    fn ipv4(self) -> Option<SequenceKey<Ipv4Addr>> {
+        let IpAddr::V4(exporter) = self.exporter? else {
+            return None;
+        };
+        let collector = match self.collector {
+            Some((IpAddr::V4(addr), port)) => Some((addr, port)),
+            Some((IpAddr::V6(_), _)) => return None,
+            None => None,
+        };
+        Some(SequenceKey {
+            exporter: Some(exporter),
+            collector,
+            version: self.version,
+            port: self.port,
+            transport: self.transport,
+            domain: self.domain,
+        })
+    }
 }
 
 /// Sequence analysis for an established exporter stream.
@@ -40,11 +64,40 @@ impl StateValue for SequenceState {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct Ipv4Sequence(SequenceState);
+
+impl StateValue for Ipv4Sequence {
+    fn state_bytes(&self) -> usize {
+        self.0.state_bytes()
+    }
+}
+
+impl SessionState {
+    pub(crate) fn lookup_sequence(&mut self, key: &SequenceKey) -> Option<SequenceState> {
+        match key.ipv4() {
+            Some(key) => self
+                .ipv4_sequences
+                .get_with(&mut self.budget, &key)
+                .map(|entry| entry.0),
+            None => self.sequences.get_with(&mut self.budget, key).copied(),
+        }
+    }
+
+    pub(crate) fn store_sequence(&mut self, key: SequenceKey, state: SequenceState) {
+        match key.ipv4() {
+            Some(key) => self.put(key, Ipv4Sequence(state)),
+            None => self.put(key, state),
+        };
+    }
+}
+
 #[cfg(test)]
+// Budget tests insert these keys directly into the full-width table.
 pub(super) fn sequence_key(domain: u32) -> SequenceKey {
     SequenceKey {
         version: 9,
-        exporter: Some([192, 0, 2, 1].into()),
+        exporter: Some(std::net::Ipv6Addr::LOCALHOST.into()),
         collector: None,
         port: 2055,
         transport: 17,
@@ -55,7 +108,36 @@ pub(super) fn sequence_key(domain: u32) -> SequenceKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::SessionState;
+
+    #[test]
+    fn ipv4_and_ipv6_sequences_share_the_eviction_budget() {
+        let v6 = sequence_key(7);
+        let v4 = SequenceKey {
+            exporter: Some([192, 0, 2, 1].into()),
+            ..v6
+        };
+        let value = SequenceState {
+            expected: Some(1),
+            previous_frame: 1,
+        };
+        let mut state = SessionState::new(1 << 20);
+        state.store_sequence(v6, value);
+        let wide_charge = state.used();
+        state.store_sequence(v4, value);
+        assert!(state.used() > wide_charge && state.used() < 2 * wide_charge);
+        assert_eq!(state.lookup_sequence(&v6), Some(value));
+        assert_eq!(state.lookup_sequence(&v4), Some(value));
+
+        let mut state = SessionState::new(wide_charge);
+        state.store_sequence(v6, value);
+        state.store_sequence(v4, value);
+        assert!(state.take_evicted());
+        assert_eq!(state.lookup_sequence(&v6), None);
+        assert_eq!(state.lookup_sequence(&v4), Some(value));
+        state.store_sequence(v6, value);
+        assert_eq!(state.lookup_sequence(&v4), None);
+        assert_eq!(state.used(), wide_charge);
+    }
 
     #[test]
     fn expectations_are_per_domain_and_stream() {

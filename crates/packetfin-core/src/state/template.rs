@@ -111,19 +111,19 @@ pub(super) fn make_room(
         return false;
     }
     let charge = StateStore::<TemplateEntry>::charge_for(entry);
-    if charge > MAX_TEMPLATE_BYTES {
+    let Some(available) = MAX_TEMPLATE_BYTES.checked_sub(charge) else {
         // Unreachable while MAX_TEMPLATE_FIELDS bounds the vector, but keep
         // the hard limit independent of that constant.
         return false;
-    }
-    if !templates.contains_key(key) {
-        while templates.len() >= MAX_TEMPLATES {
-            if !templates.evict_oldest(budget) {
-                break;
-            }
+    };
+    while templates.len() >= MAX_TEMPLATES && !templates.contains_key(key) {
+        if !templates.evict_oldest(budget) {
+            break;
         }
     }
-    while templates.used().saturating_add(charge) > MAX_TEMPLATE_BYTES {
+    // The session charge includes every template. Only sum the table
+    // when the whole session could exceed the metadata cap.
+    while budget.used() > available && templates.used() > available {
         if !templates.evict_oldest(budget) {
             break;
         }
@@ -194,6 +194,8 @@ mod tests {
             state.store_template(key(id), entry(u64::from(id), 1));
         }
         assert_eq!(state.templates.len(), MAX_TEMPLATES);
+        state.store_template(key(1), entry(9_998, 1));
+        assert_eq!(state.templates.len(), MAX_TEMPLATES);
         state.store_template(key(MAX_TEMPLATES as u16), entry(9_999, 1));
         assert_eq!(state.templates.len(), MAX_TEMPLATES);
         assert_eq!(state.lookup_template(&key(0)), None);
@@ -219,6 +221,22 @@ mod tests {
         assert_eq!(state.templates.len(), MAX_TEMPLATES);
         assert!(state.templates.used() <= MAX_TEMPLATE_BYTES);
         assert_eq!(state.lookup_template(&key(0)), None);
+    }
+
+    #[test]
+    fn the_metadata_cap_evicts_before_the_entry_limit() {
+        let mut state = SessionState::new(2 * MAX_TEMPLATE_BYTES);
+        // Exercise the independent byte cap with spare vector capacity.
+        let fields = MAX_TEMPLATE_BYTES / 2 / size_of::<TemplateField>();
+        for id in [256, 257] {
+            let mut template = entry(1, 1);
+            template.fields.reserve_exact(fields);
+            state.store_template(key(id), template);
+        }
+        assert_eq!(state.lookup_template(&key(256)), None);
+        assert!(state.lookup_template(&key(257)).is_some());
+        assert!(state.used() <= MAX_TEMPLATE_BYTES);
+        assert!(!state.take_evicted());
     }
 
     #[test]

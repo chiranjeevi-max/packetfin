@@ -31,6 +31,13 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
     {
         return status;
     }
+    #[cfg(unix)]
+    if let Some(output) = &options.write.file
+        && same_fifo(read_file, output)
+    {
+        diagnostic(crate::session::SAME_FILE);
+        return 1;
+    }
     let (mut file, start) = match open_input(read_file, options.write.two_pass) {
         Ok(file) => file,
         Err(error) => {
@@ -336,6 +343,41 @@ fn drive_frames<S: PacketSink>(
     }
 
     output.finish().err().unwrap_or(0)
+}
+
+/// Opening a FIFO can block before the handle check in `create_output`.
+#[cfg(unix)]
+fn same_fifo(input: &Path, output: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    fn identity(path: &Path, output: bool) -> Option<(u64, u64)> {
+        let path = if path == Path::new("-") {
+            Path::new(if output { "/dev/stdout" } else { "/dev/stdin" })
+        } else {
+            path
+        };
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata_is_fifo(&metadata) {
+            return None;
+        }
+        // macOS stat(2) reports the descriptor filesystem's device number.
+        // Opening /dev/fd/N duplicates the descriptor without waiting on a peer.
+        #[cfg(target_os = "macos")]
+        if let Ok(fd) = path.canonicalize()
+            && fd.parent() == Some(Path::new("/dev/fd"))
+        {
+            let file = File::options()
+                .read(!output)
+                .write(output)
+                .open(path)
+                .ok()?;
+            let metadata = file.metadata().ok()?;
+            return Some((metadata.dev(), metadata.ino()));
+        }
+        Some((metadata.dev(), metadata.ino()))
+    }
+
+    identity(input, false).is_some_and(|id| identity(output, true) == Some(id))
 }
 
 /// Keep one handle for both the capture reader and the output identity check.

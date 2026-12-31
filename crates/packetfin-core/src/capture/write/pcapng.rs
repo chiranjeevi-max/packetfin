@@ -116,6 +116,10 @@ impl<W: Write> Writer<W> {
         .map(u32::to_le_bytes);
         let mut options = Vec::new();
         options::push_packet(&mut options, &record.options.options)?;
+        let space = MAX_FRAME_SIZE - record.captured.len().next_multiple_of(4) + 4;
+        if options.len() > space && record.options.drop_count().is_none() {
+            return Err(WriteError::InvalidBlock("a pcapng block is too large"));
+        }
         write_block(
             &mut self.out,
             EPB_TYPE,

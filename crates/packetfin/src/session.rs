@@ -27,6 +27,9 @@ use packetfin_core::{
 
 use crate::cli::{CREATOR, WriteOptions};
 
+pub(super) const SAME_FILE: &str =
+    "the input and output name the same file; refusing to overwrite the capture it is reading";
+
 /// A writer failure with the exit status the read path must return.
 #[derive(Debug)]
 pub struct WriteFailure {
@@ -469,10 +472,7 @@ fn create_output(path: &Path, live: bool, input: Option<&File>) -> Result<File, 
         && let Some(output) = file_identity(&file).map_err(failure)?
     {
         if file_identity(input).map_err(failure)? == Some(output) {
-            return Err(WriteFailure::new(
-                1,
-                "the input and output name the same file; refusing to overwrite the capture it is reading",
-            ));
+            return Err(WriteFailure::new(1, SAME_FILE));
         }
         if !stdout {
             // Opening /dev/fd/N can inherit a nonzero file offset.

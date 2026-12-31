@@ -42,6 +42,7 @@ const OPT_EPB_DROPCOUNT: u16 = 4;
 const OPT_EPB_PACKETID: u16 = 5;
 const OPT_EPB_QUEUE: u16 = 6;
 const OPT_EPB_VERDICT: u16 = 7;
+const DROP_COUNT_SIZE: usize = 4 + 8;
 
 const MIN_SECTION_LENGTH: u32 = 28;
 const MAX_OPTION_ENTRIES: usize = 4096;
@@ -232,13 +233,14 @@ fn parse_byte_order(byte_order: [u8; 4]) -> Result<Endian, CaptureError> {
     }
 }
 
-/// Allow a full frame plus the fixed block fields (draft-ietf-opsawg-pcapng
-/// sections 4.3 and 4.4). Options share the payload budget except for the
-/// end marker that a writer must supply even if the reader saw none (§3.5).
+/// Allow the fixed fields and an option terminator (draft-ietf-opsawg-pcapng
+/// §§3.5, 4.3–4.4). Rewriting an obsolete block (Appendix A) moves its
+/// fixed drop counter into an enhanced packet option.
 pub(super) fn block_limit(block_type: u32) -> usize {
     match block_type {
         SPB_TYPE => MAX_FRAME_SIZE + 16,
-        EPB_TYPE => MAX_FRAME_SIZE + 32 + 4,
+        OPB_TYPE => MAX_FRAME_SIZE + 32 + 4,
+        EPB_TYPE => MAX_FRAME_SIZE + 32 + 4 + DROP_COUNT_SIZE,
         _ => MAX_FRAME_SIZE,
     }
 }
@@ -319,7 +321,7 @@ fn parse_section(body: &[u8], endian: Endian, number: u32) -> Result<SectionInfo
         )));
     }
     let _section_length = cursor.i64(endian)?;
-    let raw = parse_options(&mut cursor, endian)?;
+    let raw = parse_options(&mut cursor, endian, SHB_TYPE)?;
     let mut options = Vec::new();
     for &(code, value) in &raw {
         let option = match code {
@@ -343,7 +345,7 @@ fn parse_interface_description(
     let link_type = u32::from(cursor.u16(endian)?);
     let _reserved = cursor.u16(endian)?;
     let snap_len = cursor.u32(endian)?;
-    let raw = parse_options(&mut cursor, endian)?;
+    let raw = parse_options(&mut cursor, endian, IDB_TYPE)?;
 
     let mut resolution = TimestampResolution::default();
     let mut offset = 0_i64;
@@ -450,17 +452,23 @@ fn parse_packet(
     let padded = align4(captured_len)?;
     let mut cursor = Cursor::new(&data);
     cursor.skip(padded)?;
-    let raw = parse_options(&mut cursor, endian)?;
-    if data.len() > MAX_FRAME_SIZE {
-        let options_len = raw
+    let raw = parse_options(&mut cursor, endian, block_type)?;
+    let options_len = raw
+        .iter()
+        .map(|(_, v)| 4 + v.len().next_multiple_of(4))
+        .sum::<usize>();
+    let mut budget = MAX_FRAME_SIZE - padded;
+    if block_type == EPB_TYPE
+        && raw
             .iter()
-            .map(|(_, v)| 4 + v.len().next_multiple_of(4))
-            .sum::<usize>();
-        if padded + options_len > MAX_FRAME_SIZE {
-            return Err(CaptureError::LimitExceeded("pcapng block length"));
-        }
+            .any(|(code, value)| *code == OPT_EPB_DROPCOUNT && value.len() == 8)
+    {
+        budget += DROP_COUNT_SIZE;
     }
-    let mut options = packet_options(&raw, endian);
+    let spare = budget
+        .checked_sub(options_len)
+        .ok_or(CaptureError::LimitExceeded("pcapng block length"))?;
+    let mut options = packet_options(&raw, endian, spare);
     let has_options = data.len() > padded;
     data.truncate(captured_len);
     if has_options {
@@ -738,15 +746,17 @@ fn parse_interface_statistics(body: &[u8], endian: Endian) -> Result<(), Capture
     let _interface_id = cursor.u32(endian)?;
     let _high = cursor.u32(endian)?;
     let _low = cursor.u32(endian)?;
-    parse_options(&mut cursor, endian)?;
+    parse_options(&mut cursor, endian, ISB_TYPE)?;
     Ok(())
 }
 
 fn parse_options<'a>(
     cursor: &mut Cursor<'a>,
     endian: Endian,
+    block_type: u32,
 ) -> Result<Vec<(u16, &'a [u8])>, CaptureError> {
     let mut options = Vec::new();
+    let mut limit = MAX_OPTION_ENTRIES;
     while cursor.remaining() >= 4 {
         let code = cursor.u16(endian)?;
         let length = cursor.u16(endian)?;
@@ -758,7 +768,12 @@ fn parse_options<'a>(
             }
             return Ok(options);
         }
-        if options.len() >= MAX_OPTION_ENTRIES {
+        // An obsolete block can already have the maximum number of options
+        // before its fixed counter becomes an epb_dropcount (Appendix A).
+        if block_type == EPB_TYPE && code == OPT_EPB_DROPCOUNT && length == 8 {
+            limit = MAX_OPTION_ENTRIES + 1;
+        }
+        if options.len() >= limit {
             return Err(CaptureError::LimitExceeded("pcapng options per block"));
         }
         let value_len = usize::from(length);
@@ -780,11 +795,11 @@ fn parse_options<'a>(
 /// Obsolete packet blocks use the enhanced option table too, so both block
 /// kinds share this decoder. Options with a length the field cannot hold are
 /// ignored rather than failing the block.
-fn packet_options(options: &[(u16, &[u8])], endian: Endian) -> PacketOptions {
+fn packet_options(options: &[(u16, &[u8])], endian: Endian, mut spare: usize) -> PacketOptions {
     let mut decoded = PacketOptions::default();
     for &(code, value) in options {
         let option = match code {
-            OPT_COMMENT => PacketOption::Comment(lossy_string(value)),
+            OPT_COMMENT => PacketOption::Comment(packet_comment(value, &mut spare)),
             OPT_EPB_FLAGS if value.len() == 4 => {
                 let bytes: [u8; 4] = match value.try_into() {
                     Ok(bytes) => bytes,
@@ -820,6 +835,25 @@ fn packet_options(options: &[(u16, &[u8])], endian: Endian) -> PacketOptions {
         decoded.options.push(option);
     }
     decoded
+}
+
+/// U+FFFD takes three bytes. When that expansion would make a packet
+/// impossible to rewrite, use one ASCII byte per invalid sequence instead.
+fn packet_comment(value: &[u8], spare: &mut usize) -> String {
+    let mut text = lossy_string(value);
+    let growth = text.len().next_multiple_of(4) - value.len().next_multiple_of(4);
+    if growth <= *spare {
+        *spare -= growth;
+        return text;
+    }
+    text.clear();
+    for chunk in value.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push('?');
+        }
+    }
+    text
 }
 
 fn lossy_string(value: &[u8]) -> String {

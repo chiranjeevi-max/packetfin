@@ -10,7 +10,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use packetfin_core::{CaptureEvent, CaptureReader};
+use packetfin_core::{CaptureEvent, CaptureReader, MAX_FRAME_SIZE};
 use packetfin_testkit::fixtures::GoldenCase;
 use packetfin_testkit::golden::{self, Suite};
 use packetfin_testkit::{ByteOrder, Timestamp, TimestampResolution, pcap, pcapng};
@@ -752,6 +752,47 @@ fn oversized_classic_pcap_frame_exits_fifteen() {
     let _ = fs::remove_dir_all(&directory);
 }
 
+#[test]
+fn full_size_obsolete_packet_rewrites_as_pcapng() -> Result<(), String> {
+    let directory = scratch("full-opb");
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let mut file = pcapng::PcapNg::new(ByteOrder::Big);
+    let interface = file.add_interface(pcapng::Interface {
+        snap_len: 0,
+        ..pcapng::Interface::ethernet()
+    })?;
+    file.add_obsolete_packet(
+        pcapng::ObsoletePacket::new(interface, Timestamp::new(1, 0), vec![0xaa; MAX_FRAME_SIZE])
+            .with_drop_count(7),
+    )?;
+    let input = write_capture(&directory, "full.pcapng", &file.to_bytes()?);
+    drop(file);
+    let output = directory.join("out.pcapng");
+    let run = invoke(&[
+        "-n",
+        "-r",
+        input.to_str().ok_or("input path")?,
+        "-w",
+        output.to_str().ok_or("output path")?,
+    ]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let mut reader = must(
+        CaptureReader::new(must(fs::File::open(output), "open output")),
+        "read output",
+    );
+    let frame = must(reader.next_frame(), "read packet").ok_or("missing packet")?;
+    assert_eq!(frame.captured.len(), MAX_FRAME_SIZE);
+    assert!(frame.captured.iter().all(|byte| *byte == 0xaa));
+    assert_eq!(frame.options.drop_count(), Some(7));
+    assert!(must(reader.next_frame(), "read trailer").is_none());
+    drop(reader);
+    fs::remove_dir_all(directory).map_err(|error| error.to_string())
+}
+
 fn pcapng_block(block_type: u32, body: &[u8]) -> Vec<u8> {
     let total = u32::try_from(body.len() + 12).unwrap_or(u32::MAX);
     let mut block = Vec::with_capacity(body.len() + 12);
@@ -845,11 +886,12 @@ fn pcapng_partial_epb() -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn run_with_timeout(args: &[&str], timeout: std::time::Duration) -> Run {
+fn run_with_timeout(args: &[&str], stdin: Stdio) -> Run {
+    let timeout = std::time::Duration::from_secs(5);
     let mut child = match Command::new(BIN)
         .args(args)
         .current_dir(golden::repo_root())
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1115,6 +1157,32 @@ fn compressed_sources_use_decompressed_source_offsets() {
 
 #[cfg(unix)]
 #[test]
+fn single_pass_rejects_fifo_aliases_before_reading() {
+    let directory = scratch("fifo-alias");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let fifo = directory.join("capture.fifo");
+    assert!(must(Command::new("mkfifo").arg(&fifo).status(), "mkfifo").success());
+    let alias = directory.join("output");
+    must(std::os::unix::fs::symlink(&fifo, &alias), "link FIFO");
+    let target = must_some(alias.to_str(), "alias");
+    let check = |input: &str, stdin| {
+        let run = run_with_timeout(&["-n", "-r", input, "-w", target], stdin);
+        assert_eq!(run.status.code(), Some(1), "{input}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("same file"));
+    };
+    check(must_some(fifo.to_str(), "FIFO"), Stdio::null());
+    for input in ["-", "/dev/stdin", "/dev/fd/0"] {
+        let pipe = must(
+            fs::File::options().read(true).write(true).open(&fifo),
+            "open FIFO",
+        );
+        check(input, pipe.into());
+    }
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
 fn two_pass_rejects_non_regular_and_fifo_inputs() {
     let directory = scratch("two-pass-special");
     must(fs::create_dir_all(&directory), "scratch directory");
@@ -1142,7 +1210,7 @@ fn two_pass_rejects_non_regular_and_fifo_inputs() {
             "-w",
             output_text,
         ],
-        std::time::Duration::from_secs(5),
+        Stdio::null(),
     );
     assert_eq!(
         run.status.code(),
@@ -1163,7 +1231,7 @@ fn two_pass_rejects_non_regular_and_fifo_inputs() {
             "-e",
             "frame.number",
         ],
-        std::time::Duration::from_secs(5),
+        Stdio::null(),
     );
     assert_eq!(run.status.code(), Some(3));
     let _ = fs::remove_dir_all(&directory);

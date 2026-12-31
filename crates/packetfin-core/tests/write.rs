@@ -432,13 +432,36 @@ fn large_simple_packets_round_trip_with_an_unlimited_snapshot() -> Result<(), St
 }
 
 #[test]
+fn a_converted_drop_count_fits_after_a_full_option_list() -> Result<(), String> {
+    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
+    let interface = file.add_interface(pcapng::Interface::ethernet())?;
+    let mut packet = pcapng::ObsoletePacket::new(interface, BuilderTimestamp::new(1, 0), [0; 4])
+        .with_drop_count(7);
+    for _ in 0..4096 {
+        packet = packet.with_raw_option(1, b"x");
+    }
+    file.add_obsolete_packet(packet)?;
+    let output = rewrite(&file.to_bytes()?, OutputFormat::PcapNg)?;
+    let packets = frames(&output)?;
+    let frame = packets.first().ok_or("missing packet")?;
+    assert_eq!(frame.comments.len(), 4096);
+    assert_eq!(frame.options.drop_count(), Some(7));
+    Ok(())
+}
+
+#[test]
 fn full_enhanced_packet_leaves_room_for_the_option_terminator() -> Result<(), String> {
     let mut file = pcapng::PcapNg::new(ByteOrder::Little);
     file.add_interface(pcapng::Interface {
         snap_len: 0,
         ..pcapng::Interface::ethernet()
     })?;
-    for length in [MAX_FRAME_SIZE - 8, MAX_FRAME_SIZE - 4] {
+    for (length, comment, expected) in [
+        (MAX_FRAME_SIZE - 8, *b"edge", "edge"),
+        (MAX_FRAME_SIZE - 16, [0xff; 4], "����"),
+        (MAX_FRAME_SIZE - 8, [0xff; 4], "????"),
+        (MAX_FRAME_SIZE - 4, *b"edge", ""),
+    ] {
         let mut input = file.to_bytes()?;
         let total = u32::try_from(length + 40).map_err(|e| e.to_string())?;
         let captured = total - 40;
@@ -446,7 +469,8 @@ fn full_enhanced_packet_leaves_room_for_the_option_terminator() -> Result<(), St
             input.extend_from_slice(&word.to_le_bytes());
         }
         input.resize(input.len() + length, 0xaa);
-        input.extend_from_slice(&[1, 0, 4, 0, b'e', b'd', b'g', b'e']);
+        input.extend_from_slice(&[1, 0, 4, 0]);
+        input.extend_from_slice(&comment);
         input.extend_from_slice(&total.to_le_bytes());
         if length + 8 > MAX_FRAME_SIZE {
             assert!(frames(&input).is_err());
@@ -458,7 +482,7 @@ fn full_enhanced_packet_leaves_room_for_the_option_terminator() -> Result<(), St
             return Err("expected one enhanced packet".to_string());
         };
         assert_eq!(packet.captured.len(), length);
-        assert_eq!(packet.comments, ["edge"]);
+        assert_eq!(packet.comments, [expected]);
     }
     Ok(())
 }

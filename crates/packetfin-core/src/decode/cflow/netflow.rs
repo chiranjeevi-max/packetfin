@@ -264,7 +264,14 @@ pub(super) fn parse_ipfix(
         None,
         &mut state,
     );
-    if state.saw_data_set && usize::from(declared) != data.len() {
+    // A complete datagram containing only templates contributes zero records
+    // even with a bad Length. A capture cut after a template can hide a Data
+    // Set, as can a cut at the message header (RFC 7011 §§3.1, 3.3).
+    if usize::from(declared) != data.len()
+        && (state.saw_data_set
+            || !state.accepted_template
+            || context.frame_reported_length > base.saturating_add(data.len()))
+    {
         state.ipfix_records = None;
     }
     finish_sequence(context, node, base, &message, &state);
@@ -503,7 +510,7 @@ fn parse_sets(
     }
     // A short or overlong Data Set stops the loop before its records
     // can be counted. Template Sets never contribute to the sequence.
-    if read_u16_be(data, offset).is_some_and(|id| id >= FIRST_DATA_SET) {
+    if offset < data.len() && read_u16_be(data, offset).is_none_or(|id| id >= FIRST_DATA_SET) {
         state.ipfix_records = None;
     }
 }
@@ -2692,20 +2699,43 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_ending_between_data_sets_has_no_next_expectation() {
-        let mut session = DecodeSession::new(DecodeOptions::default());
-        let mut decode = |number, payload: &[u8]| {
-            session.decode(&frame(number, [192, 0, 2, 1], 40_000, payload))
-        };
+    fn a_truncated_ipfix_message_has_no_next_expectation() {
         let data = || data_set(256, &[vec![10, 0, 0, 1]]);
-        decode(1, &ipfix_message(10, 42, &[ipfix_template(256, &[(8, 4)])]));
-        let mut truncated = ipfix_message(10, 42, &[data(), data()]);
-        truncated.truncate(IPFIX_HEADER_LENGTH + data().len());
-        assert_eq!(template_frame(&decode(2, &truncated)), Some(1));
-        assert_eq!(
-            expected_sequence(&decode(3, &ipfix_message(12, 42, &[data()]))),
-            None
-        );
+        let message = ipfix_message(12, 42, &[data(), data()]);
+        for end in IPFIX_HEADER_LENGTH..message.len() {
+            let mut session = DecodeSession::new(DecodeOptions::default());
+            let mut decode = |number, payload: &[u8]| {
+                session.decode(&frame(number, [192, 0, 2, 1], 40_000, payload))
+            };
+            decode(1, &ipfix_message(10, 42, &[ipfix_template(256, &[(8, 4)])]));
+            let truncated = decode(2, message.get(..end).unwrap_or_default());
+            assert_eq!(expected_sequence(&truncated), Some(10), "cut at {end}");
+            if end >= IPFIX_HEADER_LENGTH + data().len() {
+                assert_eq!(template_frame(&truncated), Some(1));
+            }
+            let next = decode(3, &ipfix_message(14, 42, &[data()]));
+            assert_eq!(expected_sequence(&next), None, "cut at {end}");
+            let gap = decode(4, &ipfix_message(16, 42, &[data()]));
+            assert_eq!(expected_sequence(&gap), Some(15), "cut at {end}");
+        }
+    }
+
+    #[test]
+    fn a_capture_cut_after_a_template_can_hide_a_data_set() {
+        let mut session = DecodeSession::new(DecodeOptions::default());
+        let data = data_set(256, &[vec![10, 0, 0, 1]]);
+        let payload = ipfix_message(10, 42, &[ipfix_template(256, &[(8, 4)]), data.clone()]);
+        let mut cut = frame(1, [192, 0, 2, 1], 40_000, &payload);
+        cut.captured.truncate(cut.captured.len() - data.len());
+        session.decode(&cut);
+        let next = session.decode(&frame(
+            2,
+            [192, 0, 2, 1],
+            40_000,
+            &ipfix_message(11, 42, &[data]),
+        ));
+        assert_eq!(template_frame(&next), Some(1));
+        assert_eq!(expected_sequence(&next), None);
     }
 
     #[test]

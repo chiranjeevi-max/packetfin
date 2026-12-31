@@ -149,6 +149,7 @@ fn first_pass(
     let mut session_keys = SessionKeys::attach(&mut session, options.tls);
     let mut selection = RenumberMap::default();
     let mut noticed_truncation = false;
+    let packet_limit = options.packet_count.unwrap_or(u64::MAX);
     loop {
         match reader.next_event() {
             Ok(Some(CaptureEvent::Frame(mut frame))) => {
@@ -176,10 +177,7 @@ fn first_pass(
                     // or past the -c limit; rejected frames never stop it,
                     // so links are still recorded for a frame that will not
                     // be displayed.
-                    if options
-                        .packet_count
-                        .is_some_and(|limit| file_number >= limit)
-                    {
+                    if file_number >= packet_limit {
                         break;
                     }
                 } else {
@@ -271,10 +269,8 @@ fn drive_frames<S: PacketSink>(
     // The selected count for -a packets also requires a display-filter match.
     let mut dissected_packets = 0_u64;
     let mut display_matches = 0_u64;
-    while options
-        .packet_count
-        .is_none_or(|limit| dissected_packets < limit)
-    {
+    let packet_limit = options.packet_count.unwrap_or(u64::MAX);
+    while dissected_packets < packet_limit {
         let event = match reader.next_event() {
             Ok(Some(event)) => event,
             Ok(None) => break,

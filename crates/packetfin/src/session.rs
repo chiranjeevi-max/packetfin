@@ -53,7 +53,7 @@ pub struct WriterSession {
     comments: Vec<String>,
     ring_packets: Option<u64>,
     ring_filesize: Option<u64>,
-    ring_duration: Option<std::time::Duration>,
+    ring_duration: std::time::Duration,
     ring_files: Option<u64>,
     stop_after_files: Option<u64>,
     writer: Option<CaptureWriter<File>>,
@@ -123,9 +123,8 @@ impl WriterSession {
             comments: write.comments.clone(),
             ring_packets: ring.packets,
             ring_filesize: ring.filesize,
-            // `-b duration:0` is accepted but never rotates, so a zero
-            // duration is inert rather than immediate.
-            ring_duration: ring.duration.filter(|duration| !duration.is_zero()),
+            // A zero duration disables timed rotation.
+            ring_duration: ring.duration.unwrap_or_default(),
             ring_files: ring.files,
             stop_after_files: write.autostop.files,
             writer: None,
@@ -360,12 +359,7 @@ impl WriterSession {
         {
             return true;
         }
-        if let Some(duration) = self.ring_duration
-            && self.opened_at.elapsed() >= duration
-        {
-            return true;
-        }
-        false
+        !self.ring_duration.is_zero() && self.opened_at.elapsed() >= self.ring_duration
     }
 
     fn rotate(&mut self, eager: bool) -> Result<(), WriteFailure> {

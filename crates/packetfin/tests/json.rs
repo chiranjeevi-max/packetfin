@@ -278,6 +278,13 @@ fn extension_and_quote_raw_extents_exclude_transport() {
     let extended = String::from_utf8_lossy(&extended.stdout);
     assert!(extended.contains("          14,\n          48,\n          0,\n          1,"));
 
+    // Destination options follow, and aren't part of the hop-by-hop header.
+    let chained = compact_jsonraw("ipv6-ext-headers", 1);
+    assert!(
+        chained.contains("\"ipv6.hopopts_raw\":[\"3c0000000102aabb\",54,8,0,1,0]"),
+        "{chained}"
+    );
+
     let quote = run(&[
         OsString::from("-n"),
         OsString::from("-T"),
@@ -294,16 +301,7 @@ fn extension_and_quote_raw_extents_exclude_transport() {
     let quote = String::from_utf8_lossy(&quote.stdout);
     assert!(quote.contains("          34,\n          64,\n          0,\n          1,"));
     assert!(quote.contains("            42,\n            48,\n            0,\n            1,"));
-}
-
-#[test]
-fn json_lists_every_quoted_layer() {
-    let run = run(&fixture_json_args(
-        fixture("icmp-quote-ipv6-ext"),
-        &["-j", "icmp", "-c", "1"],
-    ));
-    // The ICMP layer quotes IPv6 first, then UDP.
-    assert!(String::from_utf8_lossy(&run.stdout).contains("\"udp\": {"));
+    assert!(quote.contains("            90,\n            8,\n            0,\n            1,"));
 }
 
 #[test]

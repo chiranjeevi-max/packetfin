@@ -253,7 +253,9 @@ fn ipv6_uses_canonical_compression() {
 
 #[test]
 fn unknown_ethertype_decodes_ethernet_fields_and_columns() {
-    let packet = decode_frame(&captured_frame(7, ethernet_frame(0x1234, &[0xab, 0xcd])));
+    let mut frame = captured_frame(7, ethernet_frame(0x1234, &[0xab, 0xcd]));
+    frame.interface_name = Some("eth0".to_string());
+    let packet = decode_frame(&frame);
     assert!(!packet.malformed);
     assert_eq!(packet.protocol_stack, vec!["eth"]);
     assert_eq!(packet.columns.number, Some(7));
@@ -267,12 +269,16 @@ fn unknown_ethertype_decodes_ethernet_fields_and_columns() {
     assert_eq!(packet.columns.protocol.as_deref(), Some("0x1234"));
     assert_eq!(packet.columns.info.as_deref(), Some("Ethernet II"));
 
-    let frame_number = frame_field(&packet.tree.frame, "frame.number");
-    assert!(frame_number.is_some());
-    if let Some(field) = frame_number {
-        assert_eq!(field.value, Value::Uint32(7));
-        assert_eq!(field.range, Range::new(0, 0));
-        assert!(field.generated);
+    for (abbrev, value) in [
+        ("frame.number", Value::Uint32(7)),
+        ("frame.interface_name", Value::String("eth0".to_string())),
+    ] {
+        let field = frame_field(&packet.tree.frame, abbrev);
+        assert_eq!(
+            field.map(|field| (&field.value, field.range, field.generated)),
+            Some((&value, Range::new(0, 0), true)),
+            "{abbrev}"
+        );
     }
     assert_eq!(
         frame_field(&packet.tree.frame, "frame.time_epoch").map(|field| &field.value),
@@ -537,16 +543,19 @@ fn ipv4_prefix() -> Vec<u8> {
 
 #[test]
 fn snap_header_fields_have_exact_ranges() {
-    let mut llc = vec![0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
-    llc.extend_from_slice(&ipv4_prefix());
-    let packet = decode_frame(&link_frame(1, ethernet_8023(28, &llc)));
-    for (abbrev, offset, length) in [
-        ("eth.len", 12, 2),
-        ("llc.dsap", 14, 1),
-        ("llc.ssap", 15, 1),
-        ("llc.control", 16, 1),
-        ("llc.oui", 17, 3),
-        ("llc.type", 20, 2),
+    // Both length fields declare 28 bytes; the padding after them isn't LLC.
+    let plain = decode_frame(&link_frame(1, ethernet_frame(28, &padded_snap())));
+    let mut body = tag(tci(5, false, 100), 28);
+    body.extend_from_slice(&padded_snap());
+    let tagged = decode_frame(&link_frame(1, ethernet_frame(0x8100, &body)));
+    for (packet, abbrev, offset, length) in [
+        (&plain, "eth.len", 12, 2),
+        (&tagged, "vlan.priority", 14, 2),
+        (&plain, "llc.dsap", 14, 1),
+        (&plain, "llc.ssap", 15, 1),
+        (&plain, "llc.control", 16, 1),
+        (&plain, "llc.oui", 17, 3),
+        (&plain, "llc.type", 20, 2),
     ] {
         let field = packet
             .tree
@@ -557,6 +566,11 @@ fn snap_header_fields_have_exact_ranges() {
             Some(Range::new(offset, length)),
             "{abbrev}"
         );
+    }
+    for (packet, offset) in [(&plain, 14), (&tagged, 18)] {
+        assert!(!packet.malformed);
+        let llc = child_node(&packet.tree.frame, "llc");
+        assert_eq!(llc.map(|llc| llc.range), Some(Range::new(offset, 28)));
     }
 }
 
@@ -820,6 +834,24 @@ fn provider_inner_value_is_always_an_ethertype() {
                 .and_then(|eth| eth.child("ieee8021ad"))
                 .and_then(|provider| provider.child("vlan"))
                 .is_none()
+        );
+    }
+}
+
+#[test]
+fn provider_tags_pass_on_their_whole_payload() {
+    let mut inner = tag(tci(3, false, 30), 0x0800);
+    inner.extend_from_slice(&ipv4_prefix());
+    let single = tag(tci(1, false, 10), 0x8100);
+    let mut double = tag(tci(1, false, 10), 0x88a8);
+    double.extend_from_slice(&tag(tci(2, true, 20), 0x8100));
+    for mut body in [single, double] {
+        body.extend_from_slice(&inner);
+        let packet = decode_frame(&link_frame(1, ethernet_frame(0x88a8, &body)));
+        assert!(!packet.malformed);
+        assert_eq!(
+            packet.protocol_stack,
+            vec!["eth", "ieee8021ad", "vlan", "ip"]
         );
     }
 }
@@ -1193,7 +1225,7 @@ fn dhcp_agent_suboptions_hide_only_handled_values() {
     let mut agent = Vec::new();
     agent.extend_from_slice(&[1, 2, 0xaa, 0xbb]);
     agent.extend_from_slice(&[0, 1, 0xcc]);
-    agent.extend_from_slice(&[3, 1, 0xdd]);
+    agent.extend_from_slice(&[13, 2, 0, 0xdd]);
     agent.extend_from_slice(&[14, 1, 0xee]);
     let mut main = dhcp_option_bytes(53, &[1]);
     main.extend_from_slice(&dhcp_option_bytes(82, &agent));

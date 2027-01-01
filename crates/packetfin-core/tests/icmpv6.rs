@@ -4,7 +4,7 @@
 //! recursion limit.
 
 use packetfin_core::capture::{Frame, Timestamp};
-use packetfin_core::decode::{MAX_DECODE_DEPTH, decode_frame};
+use packetfin_core::decode::{MAX_DECODE_DEPTH, NetworkContext, decode_frame};
 use packetfin_core::tree::{Group, Value};
 
 const DESTINATION_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
@@ -824,6 +824,15 @@ fn quoted_ipv6_prefix_shorter_than_its_payload_length_keeps_transport_fields() {
     assert!(!packet.malformed);
     assert_eq!(u32_values(&packet, "udp.srcport"), vec![1234]);
     assert_eq!(u32_values(&packet, "udp.dstport"), vec![4321]);
+    // The context stays with the outer packet, not the quoted one.
+    assert!(matches!(
+        packet.network,
+        Some(NetworkContext::Ipv6 {
+            source: SOURCE,
+            next_header: 58,
+            ..
+        })
+    ));
 }
 
 fn jumbogram(message: &[u8]) -> Vec<u8> {

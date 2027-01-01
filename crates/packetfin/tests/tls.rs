@@ -553,7 +553,8 @@ fn export_truncates_an_existing_file() {
     let capture = fixture("tls12-gcm.pcap");
     let keylog = fixture("tls12-gcm-keys.log");
     let exported = directory.join("keys.log");
-    fs::write(&exported, b"PRESET\n").expect("preseed");
+    // Longer than the exported keys, so a leftover would show.
+    fs::write(&exported, "PRESET\n".repeat(100)).expect("preseed");
     let args: Vec<OsString> = [
         "-n",
         "-r",
@@ -664,6 +665,32 @@ fn export_refuses_to_overwrite_the_capture() {
         assert!(stderr.contains("same file"), "{stderr}");
         assert!(fs::read(&capture).expect("capture") == original);
         assert!(!written.exists(), "refuse before creating other output");
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn export_checks_the_file_it_truncates() {
+    let directory = temp_path("export-late-alias");
+    let capture = directory.join("in.pcap");
+    let original = fs::read(fixture("tls12-gcm.pcap")).expect("fixture");
+    fs::write(&capture, &original).expect("capture");
+    // This path names the capture only once the run has created `objects`.
+    let objects = directory.join("objects");
+    let keys = objects.join("../in.pcap");
+    for two_pass in [None, Some("-2")] {
+        let output = Command::new(BIN)
+            .args(two_pass)
+            .args([OsStr::new("-r"), capture.as_os_str()])
+            .args(["--export-objects", &format!("http,{}", objects.display())])
+            .args([OsStr::new("--export-tls-session-keys"), keys.as_os_str()])
+            .output()
+            .expect("run packetfin");
+        let (_, stderr) = text(&output);
+        assert!(stderr.contains("same file"), "{two_pass:?}: {stderr}");
+        assert!(fs::read(&capture).expect("capture") == original);
+        fs::remove_dir(&objects).expect("directory made by the run");
     }
     let _ = fs::remove_dir_all(&directory);
 }

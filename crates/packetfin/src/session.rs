@@ -466,19 +466,10 @@ fn create_output(path: &Path, live: bool, input: Option<&File>) -> Result<File, 
         options.open(path)
     }
     .map_err(failure)?;
-    // Check and truncate the very handle the writer will use. Either path
-    // can be replaced between a metadata lookup and an open.
     if let Some(input) = input
-        && let Some(output) = file_identity(&file).map_err(failure)?
+        && !claim_output(&mut file, input, !stdout).map_err(failure)?
     {
-        if file_identity(input).map_err(failure)? == Some(output) {
-            return Err(WriteFailure::new(1, SAME_FILE));
-        }
-        if !stdout {
-            // Opening /dev/fd/N can inherit a nonzero file offset.
-            file.rewind().map_err(failure)?;
-            file.set_len(0).map_err(failure)?;
-        }
+        return Err(WriteFailure::new(1, SAME_FILE));
     }
     #[cfg(unix)]
     if live && !stdout && file.metadata().map_err(failure)?.is_file() {
@@ -487,6 +478,25 @@ fn create_output(path: &Path, live: bool, input: Option<&File>) -> Result<File, 
             .map_err(failure)?;
     }
     Ok(file)
+}
+
+/// Take `output` for writing, or return `false` if it is the open `input`.
+///
+/// Check and truncate the very handle the output will use. Either path can
+/// be replaced between a metadata lookup and an open.
+pub(crate) fn claim_output(output: &mut File, input: &File, truncate: bool) -> io::Result<bool> {
+    let Some(identity) = file_identity(output)? else {
+        return Ok(true);
+    };
+    if file_identity(input)? == Some(identity) {
+        return Ok(false);
+    }
+    if truncate {
+        // Opening /dev/fd/N can inherit a nonzero file offset.
+        output.rewind()?;
+        output.set_len(0)?;
+    }
+    Ok(true)
 }
 
 #[cfg(unix)]

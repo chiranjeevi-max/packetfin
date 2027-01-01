@@ -198,7 +198,7 @@ fn drive_live<S: PacketSink>(
     let mut output = match CaptureOutput::start(
         options,
         Some(session),
-        PassTls::Full,
+        PassTls::Full { input: None },
         ObjectExports::create(options.exports),
         writer_session,
         sink,

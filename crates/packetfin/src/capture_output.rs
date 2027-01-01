@@ -13,7 +13,7 @@ use packetfin_core::{
 use zeroize::Zeroize;
 
 use crate::cli::{ExportObjects, ExportProtocol, Input, TlsOptions};
-use crate::session::{WriteFailure, WriterSession};
+use crate::session::{SAME_FILE, WriteFailure, WriterSession, claim_output};
 use crate::{CaptureOptions, diagnostic, export};
 
 /// Format decoded packets and report which ones reached stdout.
@@ -67,9 +67,10 @@ pub(super) struct CaptureOutput<'a, S> {
 }
 
 /// The TLS key material an output pass decodes with.
-pub(super) enum PassTls {
-    /// Load the key log, and export the session keys this pass learns.
-    Full,
+pub(super) enum PassTls<'a> {
+    /// Load the key log, and export the session keys this pass learns to a
+    /// file other than the capture it reads.
+    Full { input: Option<&'a File> },
     /// Decode with a key log another pass loaded; that pass, which saw every
     /// frame, exports the session keys.
     Shared(Arc<KeyLog>),
@@ -79,16 +80,16 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
     pub(super) fn start(
         options: &'a CaptureOptions<'a>,
         mut session: Option<DecodeSession>,
-        tls: PassTls,
+        tls: PassTls<'_>,
         objects: ObjectExports,
         capture: Option<WriterSession>,
         sink: S,
     ) -> Result<Self, i32> {
         objects.attach(session.as_mut());
         let tls_keys = session.as_mut().and_then(|session| match tls {
-            PassTls::Full => {
+            PassTls::Full { input } => {
                 session.set_keylog(load_keylog(options.tls));
-                SessionKeys::attach(session, options.tls)
+                SessionKeys::attach(session, options.tls, input)
             }
             PassTls::Shared(keylog) => {
                 session.set_keylog(keylog);
@@ -391,8 +392,12 @@ pub(super) struct SessionKeys(File);
 
 impl SessionKeys {
     /// Open the file, truncating it, and have `session` collect the keys.
-    pub(super) fn attach(session: &mut DecodeSession, tls: &TlsOptions) -> Option<Self> {
-        let file = open_tls_key_file(tls.export_session_keys.as_deref()?)?;
+    pub(super) fn attach(
+        session: &mut DecodeSession,
+        tls: &TlsOptions,
+        input: Option<&File>,
+    ) -> Option<Self> {
+        let file = open_tls_key_file(tls.export_session_keys.as_deref()?, input)?;
         session.set_tls_key_export(true);
         Some(Self(file))
     }
@@ -440,19 +445,28 @@ impl ObjectExports {
     }
 }
 
-/// Open `--export-tls-session-keys` output, truncating an existing file.
-fn open_tls_key_file(path: &Path) -> Option<File> {
+/// Open `--export-tls-session-keys` output, truncating an existing file
+/// unless it is the capture being read.
+fn open_tls_key_file(path: &Path, input: Option<&File>) -> Option<File> {
     #[cfg(unix)]
     let symlink =
         std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create(true).truncate(input.is_none());
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    match options.open(path) {
+    let opened = options.open(path).and_then(|mut file| {
+        if let Some(input) = input
+            && !claim_output(&mut file, input, true)?
+        {
+            return Err(io::Error::other(SAME_FILE));
+        }
+        Ok(file)
+    });
+    match opened {
         Ok(file) => {
             #[cfg(unix)]
             if !symlink {

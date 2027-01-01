@@ -845,11 +845,11 @@ fn pcapng_partial_epb() -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn run_with_timeout(args: &[&str], stdin: Stdio) -> Run {
+fn run_with_timeout(args: &[&str], cwd: &Path, stdin: Stdio) -> Run {
     let timeout = std::time::Duration::from_secs(5);
     let mut child = match Command::new(BIN)
         .args(args)
-        .current_dir(golden::repo_root())
+        .current_dir(cwd)
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1121,7 +1121,7 @@ fn single_pass_rejects_fifo_aliases_before_reading() {
     must(fs::create_dir_all(&directory), "scratch directory");
     let fifo = directory.join("capture.fifo");
     assert!(must(Command::new("mkfifo").arg(&fifo).status(), "mkfifo").success());
-    let alias = directory.join("output");
+    let alias = directory.join("-");
     must(std::os::unix::fs::symlink(&fifo, &alias), "link FIFO");
     let input = must_some(fifo.to_str(), "FIFO");
     let output = must_some(alias.to_str(), "alias");
@@ -1129,12 +1129,13 @@ fn single_pass_rejects_fifo_aliases_before_reading() {
         fs::File::options().read(true).write(true).open(&fifo),
         "open FIFO",
     );
-    for (input, option, stdin) in [
-        (input, "-w", Stdio::null()),
-        (input, "--export-tls-session-keys", Stdio::null()),
-        ("-", "-w", pipe.into()),
+    for (input, option, output, stdin) in [
+        (input, "-w", output, Stdio::null()),
+        // Only -r and -w read `-` as a stream.
+        (input, "--export-tls-session-keys", "-", Stdio::null()),
+        ("-", "-w", output, pipe.into()),
     ] {
-        let run = run_with_timeout(&["-n", "-r", input, option, output], stdin);
+        let run = run_with_timeout(&["-n", "-r", input, option, output], &directory, stdin);
         assert_eq!(run.status.code(), Some(1), "{input} {option}");
         assert!(String::from_utf8_lossy(&run.stderr).contains("same file"));
     }
@@ -1170,6 +1171,7 @@ fn two_pass_rejects_non_regular_and_fifo_inputs() {
             "-w",
             output_text,
         ],
+        &directory,
         Stdio::null(),
     );
     assert_eq!(
@@ -1191,6 +1193,7 @@ fn two_pass_rejects_non_regular_and_fifo_inputs() {
             "-e",
             "frame.number",
         ],
+        &directory,
         Stdio::null(),
     );
     assert_eq!(run.status.code(), Some(3));

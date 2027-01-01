@@ -32,13 +32,18 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
         return status;
     }
     #[cfg(unix)]
-    if [&options.write.file, &options.tls.export_session_keys]
-        .into_iter()
-        .flatten()
-        .any(|output| same_fifo(read_file, output))
     {
-        diagnostic(SAME_FILE);
-        return 1;
+        // Only -r and -w read `-` as a stream.
+        let keys = options.tls.export_session_keys.as_ref();
+        let keys = keys.map(|path| Path::new(".").join(path));
+        if [options.write.file.as_ref(), keys.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|output| same_fifo(read_file, output))
+        {
+            diagnostic(SAME_FILE);
+            return 1;
+        }
     }
     let (mut file, start) = match open_input(read_file, options.write.two_pass) {
         Ok(file) => file,
@@ -47,6 +52,7 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
             return 3;
         }
     };
+    // Refuse before creating any other output; `claim_output` checks again.
     if let Some(keys) = &options.tls.export_session_keys
         && names_input(keys, &file)
     {
@@ -69,7 +75,13 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
     };
 
     if !options.write.two_pass {
-        return drive_frames(options, reader, writer_session, sink, FilePass::Single);
+        return drive_frames(
+            options,
+            reader,
+            writer_session,
+            sink,
+            FilePass::Single(&file),
+        );
     }
 
     // The recording pass may write session keys into an export directory.
@@ -78,7 +90,7 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
     let RecordedPass {
         selection,
         annotations,
-    } = match first_pass(options, reader, &keylog) {
+    } = match first_pass(options, &file, reader, &keylog) {
         Ok(recording) => recording,
         Err(status) => {
             finish_incomplete_replay(&mut writer_session, &file, start);
@@ -151,6 +163,7 @@ struct RecordedPass {
 /// and this pass, which decodes every frame, exports the TLS session keys.
 fn first_pass(
     options: &CaptureOptions<'_>,
+    input: &File,
     mut reader: CaptureReader<BufReader<&File>>,
     keylog: &Arc<KeyLog>,
 ) -> Result<RecordedPass, i32> {
@@ -161,7 +174,7 @@ fn first_pass(
         PassMode::First,
     );
     session.set_keylog(Arc::clone(keylog));
-    let mut session_keys = SessionKeys::attach(&mut session, options.tls);
+    let mut session_keys = SessionKeys::attach(&mut session, options.tls, Some(input));
     let mut selection = RenumberMap::default();
     let mut noticed_truncation = false;
     let packet_limit = options.packet_count.unwrap_or(u64::MAX);
@@ -221,7 +234,7 @@ fn first_pass(
 }
 
 enum FilePass<'a> {
-    Single,
+    Single(&'a File),
     Replay {
         selection: &'a RenumberMap,
         annotations: AnnotationStore,
@@ -239,13 +252,13 @@ fn drive_frames<S: PacketSink>(
     pass: FilePass<'_>,
 ) -> i32 {
     let (session, tls, objects, selection) = match pass {
-        FilePass::Single => (
+        FilePass::Single(input) => (
             Some(DecodeSession::with_pass(
                 options.decode_options.clone(),
                 options.state_budget,
                 PassMode::One,
             )),
-            PassTls::Full,
+            PassTls::Full { input: Some(input) },
             ObjectExports::create(options.exports),
             None,
         ),
@@ -353,7 +366,7 @@ fn drive_frames<S: PacketSink>(
     output.finish().err().unwrap_or(0)
 }
 
-/// Opening a FIFO can block before the handle check in `create_output`.
+/// Opening a FIFO can block before the handle check in `claim_output`.
 #[cfg(unix)]
 fn same_fifo(input: &Path, output: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;

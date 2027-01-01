@@ -3,9 +3,8 @@
 //!
 //! The read loop forwards metadata events and selected frames here. All
 //! format and sink choices were resolved by the command-line parser; this
-//! module creates files, names ring members, enforces the files limit and
-//! maps writer failures to read-mode exit statuses
-//! (9 before any output byte, 15 afterwards).
+//! module names ring members, enforces the files limit and maps writer
+//! failures to exit statuses.
 //!
 //! Autostop conditions that depend on the read stream (`-a packets`,
 //! read-mode `-a filesize`) stay in the driver, which sees frame offsets and
@@ -14,8 +13,8 @@
 //! uncompressed bytes it holds.
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions as FsOpenOptions};
-use std::io::{self, Seek, Write};
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -26,9 +25,7 @@ use packetfin_core::{
 };
 
 use crate::cli::{CREATOR, WriteOptions};
-
-pub(super) const SAME_FILE: &str =
-    "the input and output name the same file; refusing to overwrite the capture it is reading";
+use crate::output_file::{OutputFile, SAME_FILE};
 
 /// A writer failure with the exit status the read path must return.
 #[derive(Debug)]
@@ -160,17 +157,8 @@ impl WriterSession {
             session.open(&first, input)?;
         }
         if let Some(path) = &ring.printname {
-            let status = if session.live { 1 } else { 9 };
-            let file = match File::create(path) {
-                Ok(file) => file,
-                Err(error) => {
-                    return Err(WriteFailure::new(
-                        status,
-                        format!("cannot create {}: {error}", path.display()),
-                    ));
-                }
-            };
-            session.printname = Some(file);
+            let log = File::create(path).map_err(|error| cannot_create(path, live, &error))?;
+            session.printname = Some(log);
             if let Some(current) = session.current.clone() {
                 session.record_printname(&current)?;
             }
@@ -416,196 +404,25 @@ impl WriterSession {
     }
 }
 
-/// A capture output, left as it was by a run that writes nothing.
-///
-/// The output is opened before the first record is read, and only the records
-/// show whether its format can hold the capture.
-struct OutputFile {
-    file: File,
-    /// Truncate the file before the first write.
-    truncate: bool,
-    /// The file this run created, to remove if the run writes nothing.
-    created: Option<PathBuf>,
-}
-
-impl OutputFile {
-    fn write_with(
-        &mut self,
-        write: impl FnOnce(&mut File) -> io::Result<usize>,
-    ) -> io::Result<usize> {
-        if self.truncate {
-            truncate(&mut self.file)?;
-            self.truncate = false;
-        }
-        let written = write(&mut self.file)?;
-        self.created = None;
-        Ok(written)
-    }
-}
-
-impl Write for OutputFile {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.write_with(|file| file.write(bytes))
-    }
-
-    fn write_vectored(&mut self, slices: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        self.write_with(|file| file.write_vectored(slices))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-impl Drop for OutputFile {
-    fn drop(&mut self) {
-        // Someone else may have written to the file, moved it or replaced it.
-        if let Some(path) = &self.created
-            && self
-                .file
-                .metadata()
-                .is_ok_and(|metadata| metadata.len() == 0)
-            && let (Ok(Some(own)), Ok(Some(named))) =
-                (file_identity(&self.file), path_identity(path))
-            && own == named
-        {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// Create an output file, with live captures restricted to their owner.
-///
-/// The mode is requested at creation so no window exposes a new live capture
-/// at the umask default. A later chmod is limited to regular files: devices
-/// such as `/dev/null` and FIFOs must keep their own permissions.
+/// Open an output, and refuse the capture being read.
 fn create_output(
     path: &Path,
     live: bool,
     input: Option<&File>,
 ) -> Result<OutputFile, WriteFailure> {
-    let failure = |error: io::Error| {
-        let status = if live { 1 } else { 9 };
-        WriteFailure::new(status, format!("cannot create {}: {error}", path.display()))
-    };
-    let stdout = path == Path::new("-");
-    let mut options = FsOpenOptions::new();
-    options.write(true).truncate(false);
-    #[cfg(unix)]
-    if live {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let (file, new) = if stdout {
-        duplicate_stdio(io::stdout()).map(|file| (file, false))
-    } else {
-        open_or_create(path, &mut options)
-    }
-    .map_err(failure)?;
-    let output = OutputFile {
-        file,
-        truncate: !stdout,
-        created: new.then(|| path.to_path_buf()),
-    };
-    let file = &output.file;
+    let failure = |error| cannot_create(path, live, &error);
+    let output = OutputFile::open(path, live).map_err(failure)?;
     if let Some(input) = input
-        && same_file(file, input).map_err(failure)?
+        && output.is(input).map_err(failure)?
     {
         return Err(WriteFailure::new(1, SAME_FILE));
-    }
-    #[cfg(unix)]
-    if live && !stdout && file.metadata().map_err(failure)?.is_file() {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(failure)?;
     }
     Ok(output)
 }
 
-/// Open `path`, and tell whether that created the file.
-///
-/// Only an exclusive open proves it. That fails on a link, so a file created
-/// through a link counts as someone else's.
-fn open_or_create(path: &Path, options: &mut FsOpenOptions) -> io::Result<(File, bool)> {
-    if let Ok(file) = options.create_new(true).open(path) {
-        return Ok((file, true));
-    }
-    let file = options.create_new(false).create(true).open(path)?;
-    Ok((file, false))
-}
-
-/// Whether two handles are open on the same regular file.
-///
-/// Compare handles, not paths: a path can be replaced between a metadata
-/// lookup and an open.
-pub(crate) fn same_file(first: &File, second: &File) -> io::Result<bool> {
-    let identity = file_identity(first)?;
-    Ok(identity.is_some() && identity == file_identity(second)?)
-}
-
-/// Truncate a regular file through its open handle.
-pub(crate) fn truncate(file: &mut File) -> io::Result<()> {
-    if file_identity(file)?.is_some() {
-        // Opening /dev/fd/N can inherit a nonzero file offset.
-        file.rewind()?;
-        file.set_len(0)?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
-    file.metadata().map(|metadata| identity(&metadata))
-}
-
-/// Look the file up without opening it: a FIFO would wait for a writer, and
-/// the file may not be readable. A link is not the file it names.
-#[cfg(unix)]
-fn path_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
-    std::fs::symlink_metadata(path).map(|metadata| identity(&metadata))
-}
-
-#[cfg(unix)]
-fn identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-
-    metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
-}
-
-#[cfg(windows)]
-pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
-    use winapi_util::file;
-
-    let kind = file::typ(file)?;
-    if kind.is_pipe() || kind.is_char() {
-        return Ok(None);
-    }
-    let info = file::information(file)?;
-    Ok(Some((info.volume_serial_number(), info.file_index())))
-}
-
-#[cfg(windows)]
-fn path_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-    // Open a link itself. Ask for no access: the file may not be readable.
-    let file = File::options()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    file_identity(&file)
-}
-
-#[cfg(unix)]
-pub(crate) fn duplicate_stdio(stream: impl std::os::fd::AsFd) -> io::Result<File> {
-    stream.as_fd().try_clone_to_owned().map(File::from)
-}
-
-#[cfg(windows)]
-pub(crate) fn duplicate_stdio(stream: impl std::os::windows::io::AsHandle) -> io::Result<File> {
-    stream.as_handle().try_clone_to_owned().map(File::from)
+fn cannot_create(path: &Path, live: bool, error: &io::Error) -> WriteFailure {
+    let status = if live { 1 } else { 9 };
+    WriteFailure::new(status, format!("cannot create {}: {error}", path.display()))
 }
 
 /// Build a ring member name: `stem_00001_YYYYmmddHHMMSS.ext`.
@@ -712,8 +529,6 @@ mod tests {
     use packetfin_core::capture::{CaptureEvent, CaptureReader, InterfaceInfo};
     use packetfin_core::{Frame, OutputFormat, Resolution};
     use std::fs;
-    #[cfg(unix)]
-    use std::io::Write as _;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -874,82 +689,6 @@ mod tests {
             let _ = fs::remove_dir_all(&directory);
         }
         Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn only_an_untouched_new_output_is_removed() -> Result<(), String> {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let directory = scratch("removal");
-        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-        let create = |name| {
-            super::create_output(&directory.join(name), false, None)
-                .map_err(|failure| failure.message)
-        };
-        let write = |name, bytes: &[u8]| {
-            fs::write(directory.join(name), bytes).map_err(|error| error.to_string())
-        };
-        let rename = |from, to| {
-            fs::rename(directory.join(from), directory.join(to)).map_err(|error| error.to_string())
-        };
-        let link = |target, name| {
-            std::os::unix::fs::symlink(target, directory.join(name))
-                .map_err(|error| error.to_string())
-        };
-        let untouched = create("untouched")?;
-        // A strict umask can leave the owner without read permission.
-        let unreadable = create("unreadable")?;
-        let write_only = fs::Permissions::from_mode(0o200);
-        fs::set_permissions(directory.join("unreadable"), write_only)
-            .map_err(|error| error.to_string())?;
-        // The run can't prove that it created the file behind a link.
-        link("missing", "linked")?;
-        let linked = create("linked")?;
-        // Someone else empties the output, fills it or puts a file, a FIFO or a
-        // link in its place.
-        let mut emptied = create("emptied")?;
-        emptied
-            .write_all(b"packets")
-            .map_err(|error| error.to_string())?;
-        write("emptied", b"")?;
-        let filled = create("filled")?;
-        write("filled", b"other data")?;
-        let replaced = create("replaced")?;
-        write("other", b"")?;
-        rename("other", "replaced")?;
-        let piped = create("piped")?;
-        let mkfifo = std::process::Command::new("mkfifo")
-            .arg(directory.join("fifo"))
-            .status();
-        assert!(mkfifo.is_ok_and(|status| status.success()), "mkfifo");
-        rename("fifo", "piped")?;
-        let moved = create("moved")?;
-        rename("moved", "elsewhere")?;
-        link("elsewhere", "moved")?;
-        // Opening the FIFO would wait for a writer.
-        let (done, cleaned) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            drop((
-                untouched, unreadable, linked, emptied, filled, replaced, piped, moved,
-            ));
-            done.send(())
-        });
-        let waited = cleaned.recv_timeout(std::time::Duration::from_secs(10));
-        waited.map_err(|_| "the cleanup hangs")?;
-        for (name, kept) in [
-            ("untouched", false),
-            ("unreadable", false),
-            ("linked", true),
-            ("emptied", true),
-            ("filled", true),
-            ("replaced", true),
-            ("piped", true),
-            ("moved", true),
-        ] {
-            assert_eq!(directory.join(name).exists(), kept, "{name}");
-        }
-        fs::remove_dir_all(&directory).map_err(|error| error.to_string())
     }
 
     #[test]
@@ -1163,6 +902,8 @@ mod tests {
         let directory = scratch("live-multi");
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let file = directory.join("live.pcap");
+        // Other users can read an ordinary existing file.
+        fs::write(&file, "old").map_err(|error| error.to_string())?;
         let interfaces = live_interfaces();
         let write = options(&file);
         let mut session = WriterSession::new_live(&write, &interfaces)
@@ -1287,11 +1028,8 @@ mod tests {
             .map_err(|failure| failure.message)?
             .ok_or("session missing")?;
         // A read-only handle fails the last write, as a full disk would.
-        session.writer = Some(session.make_writer(super::OutputFile {
-            file: fs::File::open(&file).map_err(|error| error.to_string())?,
-            truncate: false,
-            created: Some(file.clone()),
-        }));
+        let read_only = fs::File::open(&file).map_err(|error| error.to_string())?;
+        session.writer = Some(session.make_writer(read_only.into()));
         let status = session.finish().map_err(|failure| failure.status);
         assert_eq!(status, Err(1));
         let size = fs::metadata(&file)

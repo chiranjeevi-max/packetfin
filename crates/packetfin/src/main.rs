@@ -11,6 +11,7 @@ mod hexdump;
 mod json;
 mod live;
 mod mask;
+mod output_file;
 mod pdml;
 mod ps;
 mod psml;

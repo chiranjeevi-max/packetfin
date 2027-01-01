@@ -13,7 +13,8 @@ use packetfin_core::{
 use crate::capture_output::{
     CaptureOutput, ObjectExports, PacketSink, PassTls, SessionKeys, finish_writer, load_keylog,
 };
-use crate::session::{SAME_FILE, WriterSession, duplicate_stdio, file_identity};
+use crate::output_file::{SAME_FILE, duplicate_stdio, same_file};
+use crate::session::WriterSession;
 use crate::{CaptureOptions, capture_exit_code, diagnostic};
 
 /// Sized so a short capture read is served from the buffer without growing
@@ -412,7 +413,7 @@ fn names_input(output: &Path, input: &File) -> bool {
         && File::options()
             .write(true)
             .open(output)
-            .and_then(|output| Ok(file_identity(&output)? == file_identity(input)?))
+            .and_then(|output| same_file(&output, input))
             .unwrap_or(false)
 }
 
@@ -444,8 +445,9 @@ fn open_input(read_file: &Path, two_pass: bool) -> io::Result<(File, u64)> {
 /// redirected to stdin. Named paths such as `/dev/stdin` and `/dev/fd/0`
 /// pass the check when they resolve to a regular file.
 fn two_pass_input_status(read_file: &Path) -> Result<(), i32> {
+    let metadata = path_metadata(read_file, false);
     if read_file == Path::new("-") {
-        let message = if stdin_is_fifo() {
+        let message = if metadata.is_ok_and(|metadata| metadata_is_fifo(&metadata)) {
             "the standard input is a pipe or FIFO; two-pass mode cannot read it"
         } else {
             "the standard input cannot be opened for random access"
@@ -453,7 +455,7 @@ fn two_pass_input_status(read_file: &Path) -> Result<(), i32> {
         diagnostic(message);
         return Err(3);
     }
-    let metadata = match path_metadata(read_file, false) {
+    let metadata = match metadata {
         Ok(metadata) => metadata,
         Err(error) => {
             diagnostic(&format!("cannot open {}: {error}", read_file.display()));
@@ -486,19 +488,6 @@ pub(super) fn metadata_is_fifo(metadata: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(not(unix))]
-fn metadata_is_fifo(_: &std::fs::Metadata) -> bool {
-    false
-}
-
-/// Ask the descriptor: macOS stat(2) can report a wrong type for /dev/stdin.
-#[cfg(unix)]
-fn stdin_is_fifo() -> bool {
-    duplicate_stdio(io::stdin())
-        .and_then(|stdin| stdin.metadata())
-        .is_ok_and(|metadata| metadata_is_fifo(&metadata))
-}
-
-#[cfg(not(unix))]
-fn stdin_is_fifo() -> bool {
+pub(super) fn metadata_is_fifo(_: &std::fs::Metadata) -> bool {
     false
 }

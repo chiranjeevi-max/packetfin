@@ -174,7 +174,7 @@ fn first_pass(
         PassMode::First,
     );
     session.set_keylog(Arc::clone(keylog));
-    let mut session_keys = SessionKeys::attach(&mut session, options.tls, Some(input));
+    let mut session_keys = SessionKeys::attach(&mut session, options.tls, Some(input))?;
     let mut selection = RenumberMap::default();
     let mut noticed_truncation = false;
     let packet_limit = options.packet_count.unwrap_or(u64::MAX);

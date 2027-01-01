@@ -680,17 +680,21 @@ fn export_checks_the_file_it_truncates() {
     // This path names the capture only once the run has created `objects`.
     let objects = directory.join("objects");
     let keys = objects.join("../in.pcap");
+    let written = directory.join("out.pcapng");
     for two_pass in [None, Some("-2")] {
         let output = Command::new(BIN)
             .args(two_pass)
             .args([OsStr::new("-r"), capture.as_os_str()])
+            .args([OsStr::new("-w"), written.as_os_str()])
             .args(["--export-objects", &format!("http,{}", objects.display())])
             .args([OsStr::new("--export-tls-session-keys"), keys.as_os_str()])
             .output()
             .expect("run packetfin");
         let (_, stderr) = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{two_pass:?}: {stderr}");
         assert!(stderr.contains("same file"), "{two_pass:?}: {stderr}");
         assert!(fs::read(&capture).expect("capture") == original);
+        assert!(!fs::read(&written).expect("finished output").is_empty());
         fs::remove_dir(&objects).expect("directory made by the run");
     }
     let _ = fs::remove_dir_all(&directory);

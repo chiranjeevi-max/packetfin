@@ -82,20 +82,23 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
         mut session: Option<DecodeSession>,
         tls: PassTls<'_>,
         objects: ObjectExports,
-        capture: Option<WriterSession>,
+        mut capture: Option<WriterSession>,
         sink: S,
     ) -> Result<Self, i32> {
         objects.attach(session.as_mut());
-        let tls_keys = session.as_mut().and_then(|session| match tls {
-            PassTls::Full { input } => {
+        let tls_keys = match (&mut session, tls) {
+            (Some(session), PassTls::Full { input }) => {
                 session.set_keylog(load_keylog(options.tls));
-                SessionKeys::attach(session, options.tls, input)
+                SessionKeys::attach(session, options.tls, input).inspect_err(|_| {
+                    let _ = finish_writer(&mut capture);
+                })?
             }
-            PassTls::Shared(keylog) => {
+            (Some(session), PassTls::Shared(keylog)) => {
                 session.set_keylog(keylog);
                 None
             }
-        });
+            (None, _) => None,
+        };
         let mut statistics = StatsSet::new(options.stats);
         statistics.set_http_desegment(options.decode_options.preferences.tcp_desegment_tcp_streams);
         let mut output = Self {
@@ -392,14 +395,20 @@ pub(super) struct SessionKeys(File);
 
 impl SessionKeys {
     /// Open the file, truncating it, and have `session` collect the keys.
+    ///
+    /// A file that cannot be opened is reported and the run goes on without
+    /// it. The capture being read is refused with an exit status.
     pub(super) fn attach(
         session: &mut DecodeSession,
         tls: &TlsOptions,
         input: Option<&File>,
-    ) -> Option<Self> {
-        let file = open_tls_key_file(tls.export_session_keys.as_deref()?, input)?;
-        session.set_tls_key_export(true);
-        Some(Self(file))
+    ) -> Result<Option<Self>, i32> {
+        let Some(path) = &tls.export_session_keys else {
+            return Ok(None);
+        };
+        let keys = open_tls_key_file(path, input)?.map(Self);
+        session.set_tls_key_export(keys.is_some());
+        Ok(keys)
     }
 
     /// Write the keys `session` learned since the previous call.
@@ -447,7 +456,7 @@ impl ObjectExports {
 
 /// Open `--export-tls-session-keys` output, truncating an existing file
 /// unless it is the capture being read.
-fn open_tls_key_file(path: &Path, input: Option<&File>) -> Option<File> {
+fn open_tls_key_file(path: &Path, input: Option<&File>) -> Result<Option<File>, i32> {
     #[cfg(unix)]
     let symlink =
         std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
@@ -459,15 +468,14 @@ fn open_tls_key_file(path: &Path, input: Option<&File>) -> Option<File> {
         options.mode(0o600);
     }
     let opened = options.open(path).and_then(|mut file| {
-        if let Some(input) = input
-            && !claim_output(&mut file, input, true)?
-        {
-            return Err(io::Error::other(SAME_FILE));
-        }
-        Ok(file)
+        let claimed = match input {
+            Some(input) => claim_output(&mut file, input, true)?,
+            None => true,
+        };
+        Ok(claimed.then_some(file))
     });
     match opened {
-        Ok(file) => {
+        Ok(Some(file)) => {
             #[cfg(unix)]
             if !symlink {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -475,14 +483,18 @@ fn open_tls_key_file(path: &Path, input: Option<&File>) -> Option<File> {
                 // never chmod a symlink target by path.
                 let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
             }
-            Some(file)
+            Ok(Some(file))
+        }
+        Ok(None) => {
+            diagnostic(SAME_FILE);
+            Err(1)
         }
         Err(error) => {
             diagnostic(&format!(
                 "cannot open TLS session key file \"{}\": {error}",
                 path.display()
             ));
-            None
+            Ok(None)
         }
     }
 }

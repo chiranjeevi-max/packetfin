@@ -5469,10 +5469,12 @@ mod tests {
         assert!(matches("frame.time_relative - 1 * 1 < 1"));
         assert!(!matches("frame.time_relative - 1 * 1 > 1"));
 
-        // Multiplication still scales the stored nanoseconds by a scalar.
+        // Multiplication and division still scale the stored nanoseconds by a
+        // scalar.
         assert!(matches("frame.time_relative * 2 == 3"));
         assert!(matches("frame.time_relative * 2 > 1"));
         assert!(!matches("frame.time_relative * 2 > 3"));
+        assert!(matches("frame.time_relative / 2 == 0.75"));
 
         // Mixed absolute and relative arithmetic stays in seconds.
         assert!(matches(

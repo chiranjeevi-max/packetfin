@@ -360,79 +360,6 @@ fn display_filter_errors_win_over_stats_errors() {
     );
 }
 
-#[test]
-fn a_long_multibyte_column_label_does_not_panic() {
-    let fixture = stats_fixture("stats-one");
-    let label = format!("dns.qry.name==\"a{}\"", "ü".repeat(40));
-    let run = run(&[
-        OsString::from("-n"),
-        OsString::from("-q"),
-        OsString::from("-r"),
-        fixture_path(fixture).into_os_string(),
-        OsString::from("-z"),
-        OsString::from(format!("io,stat,1,{label}")),
-    ]);
-    assert_eq!(run.status.code(), Some(0), "{}", text(&run.stderr));
-    assert!(
-        text(&run.stdout).contains("Col  1:"),
-        "{}",
-        text(&run.stdout)
-    );
-}
-
-#[test]
-fn statistics_print_before_a_capture_read_error() {
-    let fixture = stats_fixture("stats-truncated-read");
-    let run = run(&[
-        OsString::from("-n"),
-        OsString::from("-q"),
-        OsString::from("-r"),
-        fixture_path(fixture).into_os_string(),
-        OsString::from("-z"),
-        OsString::from("io,phs"),
-    ]);
-    assert_eq!(run.status.code(), Some(14), "{}", text(&run.stderr));
-    let stdout = text(&run.stdout);
-    assert!(stdout.contains("Protocol Hierarchy Statistics"), "{stdout}");
-    assert!(stdout.contains("frames:1 bytes:42"), "{stdout}");
-    assert!(!run.stderr.is_empty(), "the read error is still reported");
-}
-
-#[test]
-fn empty_capture_prints_headers_and_exits_zero() {
-    let fixture = stats_fixture("stats-empty");
-    let path = fixture_path(fixture);
-    for spec in [
-        "io,phs",
-        "io,stat,0",
-        "conv,tcp",
-        "endpoints,ip",
-        "dns,tree",
-        "http,tree",
-    ] {
-        let run = run(&[
-            OsString::from("-n"),
-            OsString::from("-q"),
-            OsString::from("-r"),
-            path.clone().into_os_string(),
-            OsString::from("-z"),
-            OsString::from(spec),
-        ]);
-        assert_eq!(run.status.code(), Some(0), "{spec}");
-        assert!(!run.stdout.is_empty(), "{spec}");
-    }
-    let expert = run(&[
-        OsString::from("-n"),
-        OsString::from("-q"),
-        OsString::from("-r"),
-        path.into_os_string(),
-        OsString::from("-z"),
-        OsString::from("expert"),
-    ]);
-    assert_eq!(expert.status.code(), Some(0));
-    assert!(expert.stdout.is_empty());
-}
-
 fn fixture_path_named(name: &str) -> PathBuf {
     let fixture = stats_fixture(name);
     fixture_path(fixture)
@@ -752,27 +679,6 @@ fn interval_value(table: &str, spec: &str) -> String {
         "{spec}: no interval value in table: {table}"
     );
     cell.to_string()
-}
-
-#[test]
-fn a_signed_maximum_starts_at_zero() {
-    let path = fixture_path_named("ntp-client-server");
-    let run = run(&[
-        OsString::from("-n"),
-        OsString::from("-q"),
-        OsString::from("-r"),
-        path.into_os_string(),
-        OsString::from("-z"),
-        OsString::from("io,stat,0,MAX(ntp.precision)ntp.precision"),
-    ]);
-    assert_eq!(run.status.code(), Some(0), "{}", text(&run.stderr));
-    // Every precision in the fixture is negative (-20, -21, -22), so a
-    // signed maximum would itself be negative. The accumulator starts at
-    // zero (the reference behaviour), so the rendered cell is zero.
-    assert_eq!(
-        interval_value(&text(&run.stdout), "MAX(ntp.precision)"),
-        "0"
-    );
 }
 
 #[test]

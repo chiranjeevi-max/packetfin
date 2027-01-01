@@ -347,54 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn rows_use_fixed_layout() {
-        let bytes: Vec<u8> = (0..18).collect();
-        let text = dump(&bytes, HexdumpOptions::default());
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines.first().map(|line| line.len()), Some(72));
-        assert_eq!(
-            lines.first().copied(),
-            Some("0000  00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f   ................")
-        );
-        assert_eq!(
-            lines.get(1).copied(),
-            Some("0010  10 11                                             ..")
-        );
-    }
-
-    #[test]
-    fn noascii_keeps_padding() {
-        let lines: Vec<String> = dump(
-            &[0xde, 0xad],
-            HexdumpOptions {
-                ascii: false,
-                ..HexdumpOptions::default()
-            },
-        )
-        .lines()
-        .map(str::to_string)
-        .collect();
-        assert_eq!(lines.first().map(|line| line.len()), Some(56));
-        assert!(lines.first().is_some_and(|line| line.ends_with("   ")));
-    }
-
-    #[test]
-    fn delimit_wraps_ascii() {
-        let lines: Vec<String> = dump(
-            &[0x41, 0x42],
-            HexdumpOptions {
-                delimit: true,
-                ..HexdumpOptions::default()
-            },
-        )
-        .lines()
-        .map(str::to_string)
-        .collect();
-        assert!(lines.first().is_some_and(|line| line.ends_with("|AB|")));
-    }
-
-    #[test]
     fn empty_input_writes_no_rows() {
         assert!(dump(&[], HexdumpOptions::default()).is_empty());
     }

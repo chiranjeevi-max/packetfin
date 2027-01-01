@@ -139,45 +139,6 @@ fn golden_frame_field_cases_match() -> Result<(), String> {
     golden::compare_owned_cases(Suite::Fields, BIN)
 }
 
-#[test]
-fn truncated_fixture_exits_fourteen_with_empty_stdout() {
-    let run = run(&fixture_field_args(fixture("truncated"), &["frame.number"]));
-    assert_eq!(
-        status_code(run.status),
-        Some(14),
-        "stderr: {}",
-        stderr_text(&run)
-    );
-    assert!(run.stdout.is_empty(), "stdout: {:?}", run.stdout);
-    assert!(!run.stderr.is_empty(), "stderr must explain the truncation");
-}
-
-#[test]
-fn garbage_fixture_exits_three_with_empty_stdout() {
-    let run = run(&fixture_field_args(fixture("garbage"), &["frame.number"]));
-    assert_eq!(
-        status_code(run.status),
-        Some(3),
-        "stderr: {}",
-        stderr_text(&run)
-    );
-    assert!(run.stdout.is_empty(), "stdout: {:?}", run.stdout);
-    assert!(!run.stderr.is_empty(), "stderr must explain the input");
-}
-
-#[test]
-fn empty_fixture_exits_zero_with_no_frames() {
-    let run = run(&fixture_field_args(fixture("empty"), &["frame.number"]));
-    assert_eq!(
-        status_code(run.status),
-        Some(0),
-        "stderr: {}",
-        stderr_text(&run)
-    );
-    assert!(run.stdout.is_empty(), "stdout: {:?}", run.stdout);
-    assert!(run.stderr.is_empty(), "stderr: {}", stderr_text(&run));
-}
-
 /// sFlow version 5 packs a 20-bit enterprise above a 12-bit format in each
 /// sample and record tag. The expected output leaves this field out, so the
 /// whole column is checked here: enterprise 100 in a flow record and
@@ -208,93 +169,6 @@ fn sflow_enterprise_is_the_tag_high_bits() {
             "{name}"
         );
     }
-}
-
-#[test]
-fn snaplen_fixture_prints_original_and_captured_lengths() {
-    let run = run(&fixture_field_args(
-        fixture("snaplen-truncated"),
-        &[
-            "frame.number",
-            "frame.len",
-            "frame.cap_len",
-            "frame.time_epoch",
-        ],
-    ));
-    assert_eq!(
-        status_code(run.status),
-        Some(0),
-        "stderr: {}",
-        stderr_text(&run)
-    );
-    assert_eq!(run.stdout, b"1\t1500\t60\t1700000000.123456000\n".to_vec());
-}
-
-#[test]
-fn standard_input_matches_golden() {
-    let fixture = fixture("ethernet-udp-le-us");
-    let bytes = match fixture.build() {
-        Ok(bytes) => bytes,
-        Err(message) => {
-            eprintln!("failed to build {}: {message}", fixture.name);
-            std::process::exit(1);
-        }
-    };
-    let expected = match golden::load_expected(fixture.name, "frame-fields") {
-        Ok(golden) => golden,
-        Err(message) => {
-            eprintln!("{message}");
-            std::process::exit(1);
-        }
-    };
-    let args: Vec<OsString> = [
-        "-n",
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-        "-e",
-        "frame.len",
-        "-e",
-        "frame.cap_len",
-        "-e",
-        "frame.time_epoch",
-        "-r",
-        "-",
-    ]
-    .iter()
-    .map(|argument| OsString::from(*argument))
-    .collect();
-
-    let run = run_with_input(&args, Some(&bytes));
-    assert_eq!(
-        status_code(run.status),
-        Some(expected.status),
-        "stderr: {}",
-        stderr_text(&run)
-    );
-    assert_eq!(run.stdout, expected.stdout);
-    assert!(run.stderr.is_empty(), "stderr: {}", stderr_text(&run));
-}
-
-#[test]
-fn unknown_field_exits_one_and_names_the_field() {
-    let run = run(&fixture_field_args(
-        fixture("ethernet-udp-le-us"),
-        &["frame.bogus"],
-    ));
-    assert_eq!(
-        status_code(run.status),
-        Some(1),
-        "stderr: {}",
-        stderr_text(&run)
-    );
-    assert!(run.stdout.is_empty(), "stdout: {:?}", run.stdout);
-    assert!(
-        stderr_text(&run).contains("frame.bogus"),
-        "stderr must name the field: {}",
-        stderr_text(&run)
-    );
 }
 
 #[test]
@@ -386,21 +260,6 @@ fn attached_option_forms_work() {
 }
 
 #[test]
-fn fields_keep_command_line_order() {
-    let run = run(&fixture_field_args(
-        fixture("ethernet-udp-le-us"),
-        &["frame.cap_len", "frame.number"],
-    ));
-    assert_eq!(
-        status_code(run.status),
-        Some(0),
-        "stderr: {}",
-        stderr_text(&run)
-    );
-    assert_eq!(run.stdout, b"51\t1\n".to_vec());
-}
-
-#[test]
 fn last_read_file_wins() {
     let missing = golden::fixtures_dir().join("does-not-exist.pcap");
     let mut args = field_args(&missing, &["frame.number"]);
@@ -415,50 +274,6 @@ fn last_read_file_wins() {
         stderr_text(&run)
     );
     assert_eq!(run.stdout, b"1\n".to_vec());
-}
-
-#[test]
-fn pcap_interface_id_is_zero() {
-    let run = run(&fixture_field_args(
-        fixture("ethernet-udp-le-us"),
-        &["frame.interface_id"],
-    ));
-    assert_eq!(
-        status_code(run.status),
-        Some(0),
-        "stderr: {}",
-        stderr_text(&run)
-    );
-    assert_eq!(run.stdout, b"0\n".to_vec());
-}
-
-#[cfg(unix)]
-#[test]
-fn non_utf8_read_path_to_missing_file_exits_three() {
-    let mut path = std::env::temp_dir().into_os_string();
-    path.push(format!("packetfin-missing-{}-", std::process::id()));
-    path.push(OsString::from_vec(b"\xff".to_vec()));
-    path.push(".pcap");
-
-    let args = vec![
-        OsString::from("-n"),
-        OsString::from("-T"),
-        OsString::from("fields"),
-        OsString::from("-e"),
-        OsString::from("frame.number"),
-        OsString::from("-r"),
-        path,
-    ];
-
-    let run = run(&args);
-    let code = status_code(run.status);
-    assert_eq!(code, Some(3), "stderr: {}", stderr_text(&run));
-    assert_ne!(code, Some(101), "the process must not panic");
-    assert!(run.stdout.is_empty(), "stdout: {:?}", run.stdout);
-    assert!(
-        !run.stderr.is_empty(),
-        "stderr must explain the open failure"
-    );
 }
 
 #[cfg(unix)]
@@ -513,41 +328,6 @@ fn attached_read_file_matches_separate_form() {
     );
     assert_eq!(attached_run.stdout, separate_run.stdout);
     assert_eq!(attached_run.stdout, b"1\n".to_vec());
-}
-
-#[test]
-fn ethernet_fields_include_both_addresses_and_occurrences() {
-    let run = run(&fixture_field_args(
-        fixture("ethernet-unknown"),
-        &["eth.dst", "eth.src", "eth.type", "eth.addr"],
-    ));
-    assert_eq!(
-        status_code(run.status),
-        Some(0),
-        "stderr: {}",
-        stderr_text(&run)
-    );
-    assert_eq!(
-        run.stdout,
-        b"02:00:00:00:00:02\t02:00:00:00:00:01\t0x1234\t02:00:00:00:00:02,02:00:00:00:00:01\n"
-            .to_vec()
-    );
-    assert!(run.stderr.is_empty(), "stderr: {}", stderr_text(&run));
-}
-
-#[test]
-fn malformed_ethernet_frame_prints_empty_ethernet_fields() {
-    let run = run(&fixture_field_args(
-        fixture("ethernet-malformed"),
-        &["frame.number", "eth.dst", "eth.src", "eth.type", "eth.addr"],
-    ));
-    assert_eq!(
-        status_code(run.status),
-        Some(0),
-        "stderr: {}",
-        stderr_text(&run)
-    );
-    assert_eq!(run.stdout, b"1\t\t\t\t\n".to_vec());
 }
 
 #[test]

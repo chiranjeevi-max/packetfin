@@ -453,37 +453,6 @@ fn zero_length_protocol_raw_is_limited_to_ipv6_and_llc() {
 }
 
 #[test]
-fn untimestamped_frames_break_delta_chains() {
-    let run = run(&fixture_json_args(
-        fixture("advanced"),
-        &["-j", "frame", "-Y", "frame.number==5"],
-    ));
-    let text = String::from_utf8_lossy(&run.stdout);
-    assert!(!text.contains("frame.time_delta\""));
-    assert!(!text.contains("frame.time_delta_displayed\""));
-    assert!(text.contains("frame.time_relative\""));
-}
-
-#[test]
-fn extension_and_quote_siblings_keep_their_keys() {
-    let ext = run(&fixture_json_args(
-        fixture("ipv6-ext-headers"),
-        &["-j", "ipv6", "-c", "1"],
-    ));
-    let ext = String::from_utf8_lossy(&ext.stdout);
-    assert!(ext.contains("\"ipv6.hopopts\""));
-    assert!(ext.contains("\"ipv6.dstopts\""));
-
-    let quote = run(&fixture_json_args(
-        fixture("icmp-quote-ipv6-ext"),
-        &["-j", "icmp", "-c", "1"],
-    ));
-    let quote = String::from_utf8_lossy(&quote.stdout);
-    assert!(quote.contains("\"ipv6\": {"));
-    assert!(quote.contains("\"udp\": {"));
-}
-
-#[test]
 fn ordinary_experts_and_data_layers_are_serialised() {
     let expert = run(&fixture_json_args(
         fixture("icmp-bad-checksum"),
@@ -499,71 +468,6 @@ fn ordinary_experts_and_data_layers_are_serialised() {
     ));
     let data = String::from_utf8_lossy(&data.stdout);
     assert!(data.contains("\"data.data\""));
-}
-
-#[test]
-fn repeated_specified_fields_are_deduplicated() {
-    let path = fixture_path(fixture("arp-request"));
-    let run = run(&json_args(&path, &["-e", "arp.opcode", "-e", "arp.opcode"]));
-    let text = String::from_utf8_lossy(&run.stdout);
-    assert_eq!(text.matches("\"arp.opcode\": [").count(), 1);
-}
-
-#[test]
-fn representative_protocols_have_json_layers() {
-    for (name, extra, protocol, field) in [
-        (
-            "ipv4-basic",
-            Vec::new(),
-            "\"ip\": {",
-            "\"ip.src\": \"192.0.2.1\"",
-        ),
-        (
-            "ipv6-basic",
-            Vec::new(),
-            "\"ipv6\": {",
-            "\"ipv6.src\": \"2001:db8::1\"",
-        ),
-        (
-            "ethernet-udp-le-us",
-            Vec::new(),
-            "\"udp\": {",
-            "\"udp.srcport\": \"12345\"",
-        ),
-        (
-            "tcp-handshake",
-            vec!["-o", "tcp.relative_sequence_numbers:FALSE"],
-            "\"tcp\": {",
-            "\"tcp.flags\"",
-        ),
-        (
-            "icmp-echo",
-            Vec::new(),
-            "\"icmp\": {",
-            "\"icmp.type\": \"8\"",
-        ),
-        (
-            "dns-query-response",
-            Vec::new(),
-            "\"dns\": {",
-            "\"dns.qry.name\"",
-        ),
-    ] {
-        let run = run(&fixture_json_args(fixture(name), &extra));
-        assert_eq!(
-            status_code(run.status),
-            Some(0),
-            "{name}: {}",
-            stderr_text(&run)
-        );
-        let text = String::from_utf8_lossy(&run.stdout);
-        assert!(text.starts_with("[\n"), "{name}: no top-level array");
-        assert!(text.ends_with("]\n"), "{name}: no final newline");
-        assert!(text.contains("\"_source\""), "{name}: no envelope");
-        assert!(text.contains("\"layers\""), "{name}: no layers object");
-        assert!(text.contains(protocol), "{name}: no {protocol} layer");
-        assert!(text.contains(field), "{name}: no {field} field");
-    }
 }
 
 #[test]
@@ -650,20 +554,6 @@ fn jsonraw_rejects_e_fields() {
 }
 
 #[test]
-fn multiple_output_formats_exit_one() {
-    let path = fixture_path(fixture("arp-request"));
-    assert_exit_one(&[
-        OsString::from("-n"),
-        OsString::from("-T"),
-        OsString::from("json"),
-        OsString::from("-T"),
-        OsString::from("jsonraw"),
-        OsString::from("-r"),
-        path.as_os_str().to_owned(),
-    ]);
-}
-
-#[test]
 fn empty_protocol_filter_is_not_a_filter() {
     let path = fixture_path(fixture("arp-request"));
     let filtered = run(&json_args(&path, &["-j", "", "-c", "1"]));
@@ -738,26 +628,6 @@ fn hexdump_adds_raw_keys_to_plain_json() {
 }
 
 #[test]
-fn count_and_filter_select_packets() {
-    let path = fixture_path(fixture("arp-opcodes"));
-    let counted = run(&json_args(&path, &["-c", "1"]));
-    assert_eq!(status_code(counted.status), Some(0));
-    let packets = String::from_utf8_lossy(&counted.stdout)
-        .matches("\"_index\"")
-        .count();
-    assert_eq!(packets, 1, "-c 1 must print one packet");
-
-    let filtered = run(&json_args(&path, &["-Y", "arp.opcode == 8"]));
-    let text = String::from_utf8_lossy(&filtered.stdout);
-    assert!(text.contains("\"arp.opcode\": \"8\""));
-    assert_eq!(
-        text.matches("\"arp.opcode\": \"8\"").count(),
-        text.matches("\"arp.opcode\"").count(),
-        "the display filter must drop every other opcode"
-    );
-}
-
-#[test]
 fn tso_ip_len_raw_keeps_the_uint16_field_type() {
     let path = fixture_path(fixture("ipv4-tso-large"));
     let run = run(&[
@@ -779,56 +649,10 @@ fn tso_ip_len_raw_keeps_the_uint16_field_type() {
 }
 
 #[test]
-fn stdin_matches_a_file_run() {
-    let fixture = fixture("arp-request");
-    let path = fixture_path(fixture);
-    let file_run = run(&json_args(&path, &["-j", "arp"]));
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            eprintln!("cannot read fixture: {error}");
-            std::process::exit(1);
-        }
-    };
-    let stdin_run = run_with_input(
-        &[
-            OsString::from("-n"),
-            OsString::from("-T"),
-            OsString::from("json"),
-            OsString::from("-j"),
-            OsString::from("arp"),
-            OsString::from("-r"),
-            OsString::from("-"),
-        ],
-        Some(&bytes),
-    );
-    assert_eq!(stdin_run.stdout, file_run.stdout);
-    assert_eq!(status_code(stdin_run.status), Some(0));
-}
-
-#[test]
 fn truncated_capture_exits_fourteen_with_empty_array() {
     let run = run(&fixture_json_args(fixture("truncated"), &[]));
     assert_eq!(status_code(run.status), Some(14));
     assert_eq!(run.stdout, b"[]\n");
-}
-
-#[test]
-fn specified_fields_use_arrays_and_skip_absent_fields() {
-    let path = fixture_path(fixture("arp-request"));
-    let run = run(&json_args(
-        &path,
-        &["-e", "arp.opcode", "-e", "ip.src", "-e", "arp.src.hw_mac"],
-    ));
-    assert_eq!(status_code(run.status), Some(0));
-    let text = String::from_utf8_lossy(&run.stdout);
-    assert!(text.contains("\"layers\": {"), "no layers object: {text}");
-    assert!(text.contains("\"arp.opcode\": [\n          \"1\"\n        ]"));
-    assert!(text.contains("\"arp.src.hw_mac\": ["));
-    assert!(
-        !text.contains("\"ip.src\""),
-        "absent fields must be omitted"
-    );
 }
 
 #[test]

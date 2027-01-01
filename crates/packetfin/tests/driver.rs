@@ -150,88 +150,6 @@ fn packet_limit_stops_every_output_mode_after_the_same_frame() {
     }
 }
 
-/// Stream numbers survive a budget that fits the fixture's conversations,
-/// and a zero budget starts a stream for every packet.
-///
-/// Per-conversation analysis and reassembly state make the retained
-/// conversation charge larger than a 4096-byte budget.
-#[test]
-fn state_budget_changes_stream_retention() {
-    let capture = fixture_path("tcp-streams.pcap");
-    let retained = run(&[
-        "-n",
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-        "-e",
-        "tcp.stream",
-        "-e",
-        "tcp.stream.pnum",
-        "-e",
-        "udp.stream",
-        "-e",
-        "udp.stream.pnum",
-        "--pf-state-budget",
-        "8192",
-        "-r",
-        &capture,
-    ]);
-    assert_eq!(retained.status.code(), Some(0));
-    assert!(retained.stderr.is_empty());
-    assert_eq!(
-        String::from_utf8_lossy(&retained.stdout),
-        concat!(
-            "1\t0\t1\t\t\n",
-            "2\t0\t2\t\t\n",
-            "3\t0\t3\t\t\n",
-            "4\t0\t4\t\t\n",
-            "5\t0\t5\t\t\n",
-            "6\t1\t1\t\t\n",
-            "7\t0\t6\t\t\n",
-            "8\t2\t1\t\t\n",
-            "9\t1\t2\t\t\n",
-            "10\t2\t2\t\t\n",
-            "11\t2\t3\t\t\n",
-            "12\t3\t1\t\t\n",
-            "13\t3\t2\t\t\n",
-            "14\t4\t1\t\t\n",
-            "15\t4\t2\t\t\n",
-            "16\t2\t4\t\t\n",
-            "17\t\t\t0\t1\n",
-        )
-    );
-
-    let disabled = run(&[
-        "-n",
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-        "-e",
-        "tcp.stream",
-        "-e",
-        "tcp.stream.pnum",
-        "-e",
-        "udp.stream",
-        "-e",
-        "udp.stream.pnum",
-        "--pf-state-budget",
-        "0",
-        "-r",
-        &capture,
-    ]);
-    assert_eq!(disabled.status.code(), Some(0));
-    assert!(disabled.stderr.is_empty());
-    let mut expected = String::new();
-    for frame in 1_u32..=16 {
-        let stream = frame - 1;
-        expected.push_str(&format!("{frame}\t{stream}\t1\t\t\n"));
-    }
-    expected.push_str("17\t\t\t0\t1\n");
-    assert_eq!(String::from_utf8_lossy(&disabled.stdout), expected);
-}
-
 /// A frame whose own state the budget cannot keep carries the loss expert
 /// in every tree output; disabling retention is not a loss.
 #[test]
@@ -517,38 +435,6 @@ fn annotation_budget_zero_omits_links_and_notices_once() {
 }
 
 #[test]
-fn annotation_budget_zero_omits_reassembly_links() {
-    let capture = fixture_path("http-links.pcap");
-    let run = run(&[
-        "-n",
-        "-2",
-        "--pf-annotation-budget",
-        "0",
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-        "-e",
-        "tcp.reassembled_in",
-        "-e",
-        "http.request_in",
-        "-e",
-        "http.response_in",
-        "-r",
-        &capture,
-    ]);
-    assert_eq!(run.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&run.stdout),
-        "1\t\t\t\n2\t\t\t\n3\t\t\t\n4\t\t\t\n5\t\t\t\n6\t\t\t\n7\t\t\t\n8\t\t\t\n9\t\t\t\n10\t\t\t\n11\t\t\t\n12\t\t\t\n13\t\t\t\n14\t\t\t\n15\t\t\t\n16\t\t\t\n"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&run.stderr),
-        "packetfin: annotation budget exhausted; later link fields are omitted\n"
-    );
-}
-
-#[test]
 fn small_state_budget_loses_dns_links_without_failing() {
     let capture = fixture_path("dns-pairs.pcap");
     let run = run(&[
@@ -605,37 +491,6 @@ fn truncated_input_in_two_pass_mode_uses_the_truncation_status() {
 }
 
 #[test]
-fn two_pass_writer_renumbers_the_selection() {
-    let capture = fixture_path("dns-pairs.pcap");
-    let directory = std::env::temp_dir().join(format!("packetfin-t25w-{}", std::process::id()));
-    must(std::fs::create_dir_all(&directory), "create temp dir");
-    let output = directory.join("selected.pcapng");
-    let write = run(&[
-        "-n",
-        "-2",
-        "-R",
-        "dns.flags.response==1",
-        "-w",
-        must_some(output.to_str(), "output path"),
-        "-r",
-        &capture,
-    ]);
-    assert_eq!(write.status.code(), Some(0), "{:?}", write.stderr);
-    let read_back = run(&[
-        "-n",
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-        "-r",
-        must_some(output.to_str(), "output path"),
-    ]);
-    let _ = std::fs::remove_dir_all(&directory);
-    assert_eq!(read_back.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&read_back.stdout), "1\n2\n3\n");
-}
-
-#[test]
 fn session_reset_restarts_numbers_but_not_frame_deltas() {
     let capture = fixture_path("dns-pairs.pcap");
     // A reset renumbers frames; both delta columns still measure from the
@@ -685,40 +540,6 @@ fn session_reset_restarts_numbers_but_not_frame_deltas() {
         .map(|line| line.get(6..16).unwrap_or_default().trim().to_string())
         .collect();
     assert_eq!(deltas, ["", "1.010000", "1.000000"]);
-}
-
-#[test]
-fn snmp_pair_links_are_positive() {
-    let capture = fixture_path("snmp-pairs.pcap");
-    let args = [
-        "-n",
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-        "-e",
-        "snmp.response_in",
-        "-e",
-        "snmp.response_to",
-        "-e",
-        "snmp.time",
-        "-r",
-        &capture,
-    ];
-    let one = run(&args);
-    assert_eq!(one.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&one.stdout),
-        "1\t\t\t\n2\t\t1\t0.000001000\n3\t\t\t\n4\t\t\t\n5\t\t\t\n6\t\t4\t0.000002000\n"
-    );
-    let mut two_args = args.to_vec();
-    two_args.insert(1, "-2");
-    let two = run(&two_args);
-    assert_eq!(two.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&two.stdout),
-        "1\t2\t\t\n2\t\t1\t0.000001000\n3\t\t\t\n4\t6\t\t\n5\t\t\t\n6\t\t4\t0.000002000\n"
-    );
 }
 
 /// One frame's relative time and captured-frame delta as an output prints

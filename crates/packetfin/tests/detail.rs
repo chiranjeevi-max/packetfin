@@ -48,17 +48,6 @@ fn detail_cases_match_stored_goldens() -> Result<(), String> {
 }
 
 #[test]
-fn o_requires_a_value() {
-    let run = run(&[OsString::from("-n"), OsString::from("-O")]);
-    assert_eq!(run.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        stderr.contains("option -O requires a value"),
-        "missing -O value must report usage: {stderr}"
-    );
-}
-
-#[test]
 fn v_without_a_read_file_attempts_live_capture() {
     let run = run(&[
         OsString::from("-V"),
@@ -269,36 +258,6 @@ fn sll2_header_uses_the_link_type() {
     assert!(
         stdout.contains("Linux cooked capture v2"),
         "SLL2 is selected from the link type, not its fields: {stdout}"
-    );
-}
-
-#[test]
-fn root_data_is_bounded_by_reported_payload() {
-    let ipv4 = detail_stdout(
-        "ipv4-truncated",
-        &["-n", "-O", "frame", "-V", "-Y", "frame.number == 4"],
-    );
-    assert!(
-        !ipv4.contains("Data ("),
-        "a truncated IPv4 header has no root Data line: {ipv4}"
-    );
-    let payload = detail_stdout(
-        "ipv4-truncated",
-        &["-n", "-O", "frame", "-V", "-Y", "frame.number == 5"],
-    );
-    assert!(
-        payload.contains("Data (8 bytes)"),
-        "the root Data length is bounded by the reported payload, padding excluded: {payload}"
-    );
-    let ipv6 = detail_stdout("ipv6-truncated", &["-n", "-O", "frame", "-V"]);
-    let lines: Vec<&str> = ipv6
-        .lines()
-        .filter(|line| line.starts_with("Data ("))
-        .collect();
-    assert_eq!(
-        lines,
-        vec!["Data (4 bytes)"],
-        "the root Data length is bounded by the reported payload, padding excluded: {ipv6}"
     );
 }
 

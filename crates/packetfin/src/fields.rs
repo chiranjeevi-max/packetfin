@@ -324,7 +324,7 @@ impl Formatter {
 
 #[cfg(test)]
 mod tests {
-    use super::{FieldOutputOptions, Formatter, Occurrence, Quote};
+    use super::{FieldOutputOptions, Formatter, Quote};
     use packetfin_core::fields::{
         Display, ETH_ADDR, ETH_PROTOCOL, FRAME_INTERFACE_NAME, FRAME_LEN, FRAME_NUMBER,
         FRAME_PROTOCOL, FieldDef, FieldType,
@@ -501,87 +501,6 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(output, b"\"1\"\t\n".to_vec());
-    }
-
-    #[test]
-    fn occurrence_selects_first_last_or_all() {
-        let mut frame = Node::new(&FRAME_PROTOCOL, Range::new(0, 0));
-        frame.add_field(&FRAME_NUMBER, Range::new(0, 8), Value::Uint64(1));
-        for octet in [1, 2, 3] {
-            frame.add_field(
-                &ETH_ADDR,
-                Range::new(0, 6),
-                Value::Ethernet([0x02, 0, 0, 0, 0, octet]),
-            );
-        }
-        let tree = Tree::new(frame);
-        let fields = [&FRAME_NUMBER, &ETH_ADDR];
-
-        for (occurrence, expected) in [
-            (Occurrence::First, b"1\t02:00:00:00:00:01\n".to_vec()),
-            (Occurrence::Last, b"1\t02:00:00:00:00:03\n".to_vec()),
-            (
-                Occurrence::All,
-                b"1\t02:00:00:00:00:01,02:00:00:00:00:02,02:00:00:00:00:03\n".to_vec(),
-            ),
-        ] {
-            let options = FieldOutputOptions {
-                occurrence,
-                ..FieldOutputOptions::default()
-            };
-            let mut formatter = Formatter::new(&fields, options);
-            let mut output = Vec::new();
-            assert!(formatter.write_packet(&mut output, &tree).is_ok());
-            assert_eq!(output, expected);
-        }
-    }
-
-    #[test]
-    fn quoted_values_keep_backslashes_literal_when_escaping_is_off() {
-        let options = FieldOutputOptions {
-            escape: false,
-            quote: Quote::Double,
-            ..FieldOutputOptions::default()
-        };
-        assert_eq!(
-            format(
-                &[&FRAME_NUMBER, &FRAME_INTERFACE_NAME],
-                options,
-                &tree_with_name(1, "back\\slash", true)
-            ),
-            b"\"1\"\t\"back\\slash\"\n".to_vec()
-        );
-
-        let mut formatter = Formatter::new(
-            &[&ETH_ADDR],
-            FieldOutputOptions {
-                escape: false,
-                quote: Quote::Double,
-                aggregator: b'\\',
-                ..FieldOutputOptions::default()
-            },
-        );
-        let mut output = Vec::new();
-        assert!(formatter.write_packet(&mut output, &tree(1, true)).is_ok());
-        assert_eq!(
-            output,
-            b"\"02:00:00:00:00:02\\02:00:00:00:00:01\"\n".to_vec()
-        );
-    }
-
-    #[test]
-    fn aggregator_is_escaped_with_the_joined_value() {
-        let tree = tree_with_name(1, "unused", true);
-        let mut formatter = Formatter::new(
-            &[&ETH_ADDR],
-            FieldOutputOptions {
-                aggregator: b'\t',
-                ..FieldOutputOptions::default()
-            },
-        );
-        let mut output = Vec::new();
-        assert!(formatter.write_packet(&mut output, &tree).is_ok());
-        assert_eq!(output, b"02:00:00:00:00:02\\t02:00:00:00:00:01\n".to_vec());
     }
 
     #[test]

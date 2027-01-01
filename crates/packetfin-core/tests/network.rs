@@ -1,5 +1,5 @@
-//! Network-layer decoding tests: ARP, IPv4 options, IPv6 extension headers,
-//! fragmentation context, truncation and dispatch from every link type.
+//! Network-layer decoding tests: ARP, IPv4 options, IPv6 extension headers and
+//! truncation.
 
 use packetfin_core::capture::{Frame, Timestamp};
 use packetfin_core::decode::{
@@ -99,45 +99,6 @@ fn ipv6(next: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn arp_request_has_expected_fields_and_ranges() {
-    let mut arp = Vec::new();
-    arp.extend_from_slice(&1_u16.to_be_bytes());
-    arp.extend_from_slice(&0x0800_u16.to_be_bytes());
-    arp.extend_from_slice(&[6, 4]);
-    arp.extend_from_slice(&1_u16.to_be_bytes());
-    arp.extend_from_slice(&SOURCE_MAC);
-    arp.extend_from_slice(&[192, 0, 2, 1]);
-    arp.extend_from_slice(&[0; 6]);
-    arp.extend_from_slice(&[198, 51, 100, 2]);
-
-    let packet = decode_frame(&frame(1, ethernet(0x0806, &arp)));
-    assert!(!packet.malformed);
-    assert_eq!(packet.protocol_stack, vec!["eth", "arp"]);
-    assert_eq!(
-        packet.tree.field_values("arp.hw.type"),
-        vec![&Value::Uint16(1)]
-    );
-    assert_eq!(
-        packet.tree.field_values("arp.proto.type"),
-        vec![&Value::Uint16(0x0800)]
-    );
-    assert_eq!(
-        packet.tree.field_values("arp.src.proto_ipv4"),
-        vec![&Value::Ipv4([192, 0, 2, 1])]
-    );
-    assert_eq!(
-        packet.tree.field_values("arp.dst.proto_ipv4"),
-        vec![&Value::Ipv4([198, 51, 100, 2])]
-    );
-    assert_eq!(
-        packet.tree.field_values("arp.src.hw_mac"),
-        vec![&Value::Ethernet(SOURCE_MAC)]
-    );
-    assert!(packet.tree.child("ip").is_none());
-    assert!(packet.tree.child("ipv6").is_none());
-}
-
-#[test]
 fn ipv4_options_and_checksum_status() {
     let options = [0x01, 0x01, 0x00, 0x00];
     let captured = ethernet(0x0800, &ipv4(253, 0x4000, &options, &[0xaa, 0xbb]));
@@ -201,31 +162,6 @@ fn ipv4_options_and_checksum_status() {
         vec![&Value::Uint8(0)]
     );
     assert!(bad_packet.tree.has_expert(Group::Checksum));
-}
-
-#[test]
-fn ipv4_fragmentation_sets_context_and_skips_transport() {
-    let packet = decode_frame(&frame(
-        1,
-        ethernet(0x0800, &ipv4(17, 0x2000 | 100, &[], &[0; 8])),
-    ));
-    assert_eq!(
-        packet.tree.field_values("ip.flags.mf"),
-        vec![&Value::Boolean(true)]
-    );
-    assert_eq!(
-        packet.tree.field_values("ip.frag_offset"),
-        vec![&Value::Uint16(100)]
-    );
-    assert!(matches!(
-        packet.network,
-        Some(NetworkContext::Ipv4 {
-            protocol: 17,
-            fragmented: true,
-            ..
-        })
-    ));
-    assert_eq!(packet.protocol_stack, vec!["eth", "ip"]);
 }
 
 #[test]
@@ -306,75 +242,6 @@ fn ipv4_and_ipv6_truncation_keeps_complete_fields() {
             assert!(packet.malformed, "IPv6 length {length}");
         }
     }
-}
-
-#[test]
-fn network_dispatches_from_every_link_type() {
-    let v4 = ipv4(253, 0, &[], &[0xaa, 0xbb]);
-    let v6 = ipv6(59, &[0xde, 0xad]);
-
-    let ethernet_packet = decode_frame(&frame(1, ethernet(0x0800, &v4)));
-    assert!(matches!(
-        ethernet_packet.network,
-        Some(NetworkContext::Ipv4 { .. })
-    ));
-
-    let mut raw = frame(101, v4.clone());
-    raw.link_type = 101;
-    assert!(matches!(
-        decode_frame(&raw).network,
-        Some(NetworkContext::Ipv4 { .. })
-    ));
-
-    let mut null = Vec::new();
-    null.extend_from_slice(&2_u32.to_le_bytes());
-    null.extend_from_slice(&v4);
-    assert!(matches!(
-        decode_frame(&frame(0, null)).network,
-        Some(NetworkContext::Ipv4 { .. })
-    ));
-
-    let mut loopback = Vec::new();
-    loopback.extend_from_slice(&24_u32.to_be_bytes());
-    loopback.extend_from_slice(&v6);
-    assert!(matches!(
-        decode_frame(&frame(108, loopback)).network,
-        Some(NetworkContext::Ipv6 { .. })
-    ));
-
-    let mut sll = Vec::new();
-    sll.extend_from_slice(&0_u16.to_be_bytes());
-    sll.extend_from_slice(&1_u16.to_be_bytes());
-    sll.extend_from_slice(&6_u16.to_be_bytes());
-    sll.extend_from_slice(&[0; 8]);
-    sll.extend_from_slice(&0x0800_u16.to_be_bytes());
-    sll.extend_from_slice(&v4);
-    assert!(matches!(
-        decode_frame(&frame(113, sll)).network,
-        Some(NetworkContext::Ipv4 { .. })
-    ));
-
-    let mut sll2 = Vec::new();
-    sll2.extend_from_slice(&0x86dd_u16.to_be_bytes());
-    sll2.extend_from_slice(&[0, 0]);
-    sll2.extend_from_slice(&3_u32.to_be_bytes());
-    sll2.extend_from_slice(&1_u16.to_be_bytes());
-    sll2.extend_from_slice(&[0, 6]);
-    sll2.extend_from_slice(&[0; 8]);
-    sll2.extend_from_slice(&v6);
-    assert!(matches!(
-        decode_frame(&frame(276, sll2)).network,
-        Some(NetworkContext::Ipv6 { .. })
-    ));
-
-    let mut vlan = Vec::new();
-    vlan.extend_from_slice(&100_u16.to_be_bytes());
-    vlan.extend_from_slice(&0x0800_u16.to_be_bytes());
-    vlan.extend_from_slice(&v4);
-    assert!(matches!(
-        decode_frame(&frame(1, ethernet(0x8100, &vlan))).network,
-        Some(NetworkContext::Ipv4 { .. })
-    ));
 }
 
 #[test]

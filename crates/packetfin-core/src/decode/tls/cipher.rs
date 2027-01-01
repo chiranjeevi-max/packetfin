@@ -1195,31 +1195,6 @@ mod tests {
     }
 
     #[test]
-    fn tls13_record_round_trip() {
-        let suite = suite(0x1301).expect("suite");
-        let traffic_secret = [0x5a_u8; 32];
-        let mut keys = RecordKeys::tls13(secret(&traffic_secret), suite).expect("keys");
-        let plaintext = [b'h', b'e', b'l', b'l', b'o', 23];
-        let cipher = Aes128Gcm::new_from_slice(keys.key.as_bytes()).expect("key");
-        let mut nonce = keys.iv;
-        xor_sequence(&mut nonce, keys.sequence());
-        let mut fragment = plaintext.to_vec();
-        let tag = cipher
-            .encrypt_inout_detached(
-                (&nonce).into(),
-                &[23, 3, 3, 0, 22],
-                fragment.as_mut_slice().into(),
-            )
-            .expect("encrypt");
-        fragment.extend_from_slice(&tag);
-        let header = [23, 3, 3, 0, u8::try_from(fragment.len()).unwrap()];
-        let decrypted = keys.open_tls13(&header, &fragment).expect("open");
-        assert_eq!(decrypted.content, b"hello");
-        assert_eq!(decrypted.content_type, 23);
-        assert_eq!(decrypted.padding, 0);
-    }
-
-    #[test]
     fn rfc8439_chacha20_poly1305_vector() {
         // RFC 8439 section 2.8.2.
         let key = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");

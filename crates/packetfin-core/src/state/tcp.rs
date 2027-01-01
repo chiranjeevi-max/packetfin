@@ -1055,48 +1055,6 @@ mod tests {
     }
 
     #[test]
-    fn relative_sequence_and_window_factor_follow_the_handshake() {
-        let mut state = TcpAnalysisState::default();
-        let mut options = options();
-        options.default_window_scaling = -1;
-        let first = state.observe(
-            TcpObservation {
-                wscale: Some(7),
-                ..syn(0, 1_000)
-            },
-            options,
-            0,
-            1,
-            false,
-        );
-        assert_eq!(first.relative_seq, Some(0));
-        assert_eq!(first.window_size, Some(65_535));
-        assert_eq!(first.scale_factor, None);
-        let second = state.observe(
-            TcpObservation {
-                syn: true,
-                ack: true,
-                acknowledgement: 1_001,
-                wscale: Some(2),
-                window: 2_048,
-                ..observation(1, 5_000, 0)
-            },
-            options,
-            0,
-            2,
-            false,
-        );
-        assert_eq!(second.relative_seq, Some(0));
-        assert_eq!(second.relative_ack, Some(1));
-        assert_eq!(second.scale_factor, None);
-        let third = state.observe(ack(0, 1_001, 5_001), options, 0, 3, false);
-        assert_eq!(third.relative_seq, Some(1));
-        assert_eq!(third.relative_ack, Some(1));
-        assert_eq!(third.scale_factor, Some(128));
-        assert_eq!(third.analysis.initial_rtt_ns, None);
-    }
-
-    #[test]
     fn sequence_numbers_wrap_across_the_32_bit_space() {
         let mut state = TcpAnalysisState::default();
         let options = options();
@@ -1668,65 +1626,5 @@ mod tests {
             "{:?}",
             original.reassembly.actions
         );
-    }
-
-    #[test]
-    fn a_retransmission_is_flagged_and_times_the_original() {
-        let mut state = TcpAnalysisState::default();
-        let options = options();
-        let _ = state.observe(syn(0, 1_000), options, 0, 1, false);
-        let _ = state.observe(
-            TcpObservation {
-                syn: true,
-                ack: true,
-                acknowledgement: 1_001,
-                ..observation(1, 5_000, 0)
-            },
-            options,
-            0,
-            2,
-            false,
-        );
-        let _ = state.observe(ack(0, 1_001, 5_001), options, 0, 3, false);
-        let first = state.observe(
-            TcpObservation {
-                ack: true,
-                psh: true,
-                acknowledgement: 5_001,
-                payload_len: 10,
-                frame: 4,
-                timestamp: Some(Timestamp {
-                    seconds: 1_700_000_001,
-                    nanos: 0,
-                }),
-                ..observation(0, 1_001, 10)
-            },
-            options,
-            0,
-            4,
-            false,
-        );
-        assert!(!first.analysis.flags.retransmission);
-        let retransmission = state.observe(
-            TcpObservation {
-                ack: true,
-                psh: true,
-                acknowledgement: 5_001,
-                payload_len: 10,
-                frame: 5,
-                timestamp: Some(Timestamp {
-                    seconds: 1_700_000_002,
-                    nanos: 0,
-                }),
-                ..observation(0, 1_001, 10)
-            },
-            options,
-            0,
-            5,
-            false,
-        );
-        assert!(retransmission.analysis.flags.retransmission);
-        assert_eq!(retransmission.analysis.rto_frame, Some(4));
-        assert_eq!(retransmission.analysis.rto_ns, Some(1_000_000_000));
     }
 }

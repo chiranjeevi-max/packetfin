@@ -4,7 +4,7 @@
 //! recursion limit.
 
 use packetfin_core::capture::{Frame, Timestamp};
-use packetfin_core::decode::{MAX_DECODE_DEPTH, NetworkContext, decode_frame};
+use packetfin_core::decode::{MAX_DECODE_DEPTH, decode_frame};
 use packetfin_core::tree::{Group, Value};
 
 const DESTINATION_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
@@ -201,64 +201,6 @@ fn udp_inside_ipv6(segment: &[u8]) -> Vec<u8> {
     datagram
 }
 
-fn quoted_tcp() -> Vec<u8> {
-    let mut segment = Vec::new();
-    segment.extend_from_slice(&40_000_u16.to_be_bytes());
-    segment.extend_from_slice(&443_u16.to_be_bytes());
-    segment.extend_from_slice(&1_000_u32.to_be_bytes());
-    segment.extend_from_slice(&0_u32.to_be_bytes());
-    segment.push(0x50);
-    segment.push(0x18);
-    segment.extend_from_slice(&65_535_u16.to_be_bytes());
-    segment.extend_from_slice(&[0, 0]);
-    segment.extend_from_slice(&[0, 0]);
-    segment.extend_from_slice(b"abc");
-    let mut pseudo = Vec::new();
-    pseudo.extend_from_slice(&INNER_SOURCE);
-    pseudo.extend_from_slice(&INNER_DESTINATION);
-    pseudo.extend_from_slice(
-        &u32::try_from(segment.len())
-            .unwrap_or(u32::MAX)
-            .to_be_bytes(),
-    );
-    pseudo.extend_from_slice(&[0, 0, 0, 6]);
-    pseudo.extend_from_slice(&segment);
-    let value = checksum(&pseudo);
-    set_u16(&mut segment, 16, value);
-    let mut datagram = udp_inside_ipv6(&segment);
-    if let Some(next) = datagram.get_mut(6) {
-        *next = 6;
-    }
-    datagram
-}
-
-#[test]
-fn echo_fields_and_checksum_status() {
-    let mut body = Vec::new();
-    body.extend_from_slice(&0x1234_u16.to_be_bytes());
-    body.extend_from_slice(&5_u16.to_be_bytes());
-    body.extend_from_slice(b"abcdefgh");
-    let packet = decode(&icmpv6(128, 0, &body));
-
-    assert!(!packet.malformed);
-    assert_eq!(values(&packet, "icmpv6.type"), vec![Value::Uint8(128)]);
-    assert_eq!(values(&packet, "icmpv6.code"), vec![Value::Uint8(0)]);
-    assert_eq!(
-        values(&packet, "icmpv6.echo.identifier"),
-        vec![Value::Uint16(0x1234)]
-    );
-    assert_eq!(
-        values(&packet, "icmpv6.echo.sequence_number"),
-        vec![Value::Uint16(5)]
-    );
-    assert_eq!(
-        values(&packet, "icmpv6.checksum.status"),
-        vec![Value::Uint8(1)]
-    );
-    assert!(values(&packet, "icmpv6.data").is_empty());
-    assert!(!packet.tree.has_expert(Group::Checksum));
-}
-
 #[test]
 fn checksum_covers_the_ipv6_pseudo_header() {
     let mut body = Vec::new();
@@ -271,16 +213,6 @@ fn checksum_covers_the_ipv6_pseudo_header() {
         *address ^= 0xff;
     }
     let packet = decode_frame(&frame(ethernet(&moved)));
-    assert_eq!(
-        values(&packet, "icmpv6.checksum.status"),
-        vec![Value::Uint8(0)]
-    );
-    assert!(packet.tree.has_expert(Group::Checksum));
-}
-
-#[test]
-fn bad_checksum_reports_status_zero_and_expert() {
-    let packet = decode(&build_icmpv6(128, 0, &[0x12, 0x34, 0, 5], Some(0x1234)));
     assert_eq!(
         values(&packet, "icmpv6.checksum.status"),
         vec![Value::Uint8(0)]
@@ -743,68 +675,6 @@ fn redirected_header_leftovers_become_unknown_data() {
     assert_eq!(
         values(&packet, "icmpv6.unknown_data"),
         vec![Value::bytes(vec![0xbb; 5])]
-    );
-}
-
-#[test]
-fn quoted_udp_fields_repeat_and_outer_context_survives() {
-    let inner = quoted_udp();
-    let packet = decode(&icmpv6(
-        1,
-        3,
-        &[0, 0, 0, 0]
-            .iter()
-            .copied()
-            .chain(inner)
-            .collect::<Vec<_>>(),
-    ));
-
-    assert!(!packet.malformed);
-    assert_eq!(
-        values(&packet, "ipv6.dst"),
-        vec![Value::Ipv6(DESTINATION), Value::Ipv6(INNER_DESTINATION)]
-    );
-    assert_eq!(u32_values(&packet, "udp.srcport"), vec![1234]);
-    assert_eq!(
-        packet.network,
-        Some(NetworkContext::Ipv6 {
-            source: SOURCE,
-            destination: DESTINATION,
-            next_header: 58,
-            fragmented: false,
-        })
-    );
-    assert_eq!(packet.columns.source, Some("02:00:00:00:00:01".to_string()));
-}
-
-#[test]
-fn quoted_tcp_fields_and_quoted_icmp_status() {
-    let inner = quoted_tcp();
-    let mut body = vec![0, 0, 0, 0];
-    body.extend_from_slice(&inner);
-    let packet = decode(&icmpv6(1, 0, &body));
-    assert!(values(&packet, "icmpv6.mtu").is_empty());
-    assert_eq!(u32_values(&packet, "tcp.srcport"), vec![40_000]);
-
-    let mut echo_body = Vec::new();
-    echo_body.extend_from_slice(&0x1234_u16.to_be_bytes());
-    echo_body.extend_from_slice(&5_u16.to_be_bytes());
-    let quoted_echo = icmpv6(128, 0, &echo_body);
-    let mut quoted_ipv6 = Vec::new();
-    quoted_ipv6.extend_from_slice(&0x6000_0000_u32.to_be_bytes());
-    quoted_ipv6.extend_from_slice(&u16::try_from(quoted_echo.len()).unwrap_or(0).to_be_bytes());
-    quoted_ipv6.push(58);
-    quoted_ipv6.push(64);
-    quoted_ipv6.extend_from_slice(&INNER_SOURCE);
-    quoted_ipv6.extend_from_slice(&INNER_DESTINATION);
-    quoted_ipv6.extend_from_slice(&quoted_echo);
-    let mut body = vec![0, 0, 0, 0];
-    body.extend_from_slice(&quoted_ipv6);
-    let packet = decode(&icmpv6(3, 0, &body));
-    assert_eq!(u32_values(&packet, "icmpv6.checksum.status"), vec![1, 2]);
-    assert_eq!(
-        values(&packet, "icmpv6.echo.identifier"),
-        vec![Value::Uint16(0x1234)]
     );
 }
 

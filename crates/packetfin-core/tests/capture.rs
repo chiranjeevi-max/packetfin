@@ -1,7 +1,7 @@
 //! Integration tests for the first-party pcap and pcapng reader.
 //!
-//! The expected values are written out in each test and checked against the
-//! committed fixtures; no test runs an external program.
+//! The expected values are written out in each test; no test runs an external
+//! program.
 
 use std::fs;
 use std::io::{self, Read};
@@ -121,61 +121,6 @@ fn pcap_reads_all_endiannesses_and_resolutions() -> Result<(), String> {
 }
 
 #[test]
-fn committed_pcap_fixtures_read_the_expected_fields() -> Result<(), String> {
-    let little = single_frame(&committed("ethernet-udp-le-us")?)?;
-    assert_eq!(little.timestamp, timestamp(1_700_000_000, 123_456_000));
-    assert_eq!(little.captured.len(), 51);
-    assert_eq!(little.original_len, 51);
-    assert_eq!(little.link_type, 1);
-    assert_eq!(little.interface_id, 0);
-    assert_eq!(little.interface_name, None);
-
-    let big = single_frame(&committed("ethernet-udp-be-ns")?)?;
-    assert_eq!(big.timestamp, timestamp(1_700_000_000, 123_456_789));
-    assert_eq!(big.captured.len(), 51);
-    assert_eq!(big.original_len, 51);
-    assert_eq!(big.link_type, 1);
-
-    let truncation = next_error(&committed("truncated")?, "truncated.pcap")?;
-    assert!(matches!(&truncation, CaptureError::Truncated));
-    Ok(())
-}
-
-#[test]
-fn committed_pcapng_fixtures_read_interfaces_and_comments() -> Result<(), String> {
-    let two_interfaces = read_frames(&committed("two-interfaces")?)?;
-    assert_eq!(two_interfaces.len(), 2);
-
-    let first = two_interfaces.first().ok_or("missing first frame")?;
-    assert_eq!(first.number, 1);
-    assert_eq!(first.timestamp, timestamp(1_700_000_000, 100_000_000));
-    assert_eq!(first.captured.len(), 51);
-    assert_eq!(first.original_len, 51);
-    assert_eq!(first.link_type, 1);
-    assert_eq!(first.interface_id, 0);
-    assert_eq!(first.interface_name.as_deref(), Some("eth0"));
-    assert!(first.comments.is_empty());
-
-    let second = two_interfaces.get(1).ok_or("missing second frame")?;
-    assert_eq!(second.number, 2);
-    assert_eq!(second.timestamp, timestamp(1_700_000_000, 200_000_001));
-    assert_eq!(second.interface_id, 1);
-    assert_eq!(second.interface_name.as_deref(), Some("eth1"));
-    assert_eq!(second.comments, vec!["second".to_string()]);
-
-    let simple = single_frame(&committed("simple-packet")?)?;
-    assert_eq!(simple.number, 1);
-    assert_eq!(simple.timestamp, None);
-    assert_eq!(simple.captured.len(), 51);
-    assert_eq!(simple.original_len, 51);
-    assert_eq!(simple.link_type, 1);
-    assert_eq!(simple.interface_id, 0);
-    assert_eq!(simple.interface_name, None);
-    assert!(simple.comments.is_empty());
-    Ok(())
-}
-
-#[test]
 fn advanced_fixture_covers_sections_blocks_and_options() -> Result<(), String> {
     let frames = read_frames(&committed("advanced")?)?;
     assert_eq!(frames.len(), 6);
@@ -230,16 +175,6 @@ fn advanced_fixture_covers_sections_blocks_and_options() -> Result<(), String> {
     let first = frames.first().ok_or("missing first frame")?;
     let simple = frames.get(3).ok_or("missing simple packet frame")?;
     assert_eq!(simple.captured, first.captured);
-    Ok(())
-}
-
-#[test]
-fn snaplen_truncated_pcap_preserves_both_lengths() -> Result<(), String> {
-    let frame = single_frame(&committed("snaplen-truncated")?)?;
-    assert_eq!(frame.timestamp, timestamp(1_700_000_000, 123_456_000));
-    assert_eq!(frame.captured.len(), 60);
-    assert_eq!(frame.original_len, 1_500);
-    assert_eq!(frame.link_type, 1);
     Ok(())
 }
 

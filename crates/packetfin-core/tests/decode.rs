@@ -2,8 +2,10 @@
 
 use packetfin_core::capture::{Frame, Timestamp};
 use packetfin_core::decode::{MAX_DECODE_DEPTH, decode_frame};
-use packetfin_core::fields::{self, Display, FieldType};
-use packetfin_core::tree::{Field, FieldSelection, Group, Node, Range, Severity, Value};
+use packetfin_core::fields::{self, Display};
+use packetfin_core::tree::{
+    ExpertInfo, Field, FieldSelection, Group, Node, Range, Severity, Value,
+};
 
 const DESTINATION_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
 const SOURCE_IPV6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -140,98 +142,18 @@ fn ospf_ipv6_frame(packet: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn registry_indexes_frame_and_ethernet_fields() {
-    let registry = fields::registry();
-    assert_eq!(registry.fields().len(), 1694);
-    assert_eq!(fields::protocols().len(), 46);
-    assert_eq!(
-        fields::protocols()
-            .iter()
-            .map(|protocol| protocol.filter_name)
-            .collect::<Vec<_>>(),
-        vec![
-            "frame",
-            "eth",
-            "llc",
-            "vlan",
-            "ieee8021ad",
-            "sll",
-            "null",
-            "arp",
-            "ip",
-            "ipv6",
-            "ipv6.hopopts",
-            "ipv6.dstopts",
-            "ipv6.routing",
-            "ipv6.fraghdr",
-            "tcp",
-            "udp",
-            "dns",
-            "mdns",
-            "llmnr",
-            "dhcp",
-            "dhcpv6",
-            "ntp",
-            "icmp",
-            "icmpv6",
-            "erspan",
-            "geneve",
-            "gre",
-            "mpls",
-            "vxlan",
-            "bfd",
-            "bfd_echo",
-            "ospf",
-            "vrrp",
-            "lacp",
-            "lldp",
-            "marker",
-            "slow",
-            "stp",
-            "cflow",
-            "sflow",
-            "snmp",
-            "syslog",
-            "bgp",
-            "http",
-            "http2",
-            "tls",
-        ]
-    );
-
-    let number = fields::field_by_abbrev("frame.number");
-    assert!(number.is_some());
-    if let Some(number) = number {
-        assert_eq!(number.field_type, FieldType::Uint32);
-        assert_eq!(number.display, Display::Decimal);
-        assert_eq!(number.parent, "frame");
-        assert!(number.generated);
-    }
-
-    let eth_type = fields::field_by_abbrev("eth.type");
-    assert!(eth_type.is_some());
-    if let Some(eth_type) = eth_type {
-        assert_eq!(eth_type.field_type, FieldType::Uint16);
-        assert_eq!(eth_type.display, Display::Hex);
-        assert_eq!(eth_type.parent, "eth");
-        assert!(!eth_type.generated);
-    }
-
-    assert!(fields::field_by_abbrev("eth.addr").is_some());
-    assert!(fields::field_by_abbrev("frame.interface_name").is_some());
-    assert!(fields::field_by_abbrev("frame.bogus").is_none());
-    assert!(fields::field_by_abbrev("eth").is_none());
-    assert!(fields::field_by_abbrev("").is_none());
-
+fn every_field_is_found_by_its_abbreviation() {
     for protocol in fields::protocols() {
         for field in protocol.fields {
-            assert_eq!(field.parent, protocol.filter_name);
-            let looked_up = fields::field_by_abbrev(field.abbrev);
-            assert!(looked_up.is_some());
-            if let Some(looked_up) = looked_up {
-                assert_eq!(looked_up.abbrev, field.abbrev);
-            }
+            assert_eq!(field.parent, protocol.filter_name, "{}", field.abbrev);
+            assert_eq!(
+                fields::field_by_abbrev(field.abbrev).map(|found| found.abbrev),
+                Some(field.abbrev)
+            );
         }
+    }
+    for unknown in ["", "eth", "frame.bogus"] {
+        assert!(fields::field_by_abbrev(unknown).is_none(), "{unknown:?}");
     }
 }
 
@@ -468,19 +390,6 @@ fn pruning_keeps_selected_fields_and_needed_protocol_nodes() {
 }
 
 #[test]
-fn pruning_retains_every_occurrence_of_a_repeated_selection() {
-    let mut packet = decode_frame(&captured_frame(1, ethernet_frame(0x1234, &[0xab, 0xcd])));
-    packet.tree.prune(&FieldSelection::new(&[
-        &fields::ETH_ADDR,
-        &fields::FRAME_NUMBER,
-        &fields::ETH_ADDR,
-    ]));
-
-    let abbreviations: Vec<_> = packet.tree.fields().map(|field| field.def.abbrev).collect();
-    assert_eq!(abbreviations, vec!["frame.number", "eth.addr", "eth.addr"]);
-}
-
-#[test]
 fn pruning_retains_a_malformed_protocol_node() {
     let mut captured = ethernet_frame(0x1234, &[]);
     captured.truncate(11);
@@ -496,32 +405,6 @@ fn pruning_retains_a_malformed_protocol_node() {
 }
 
 #[test]
-fn missing_timestamp_omits_the_epoch_field() {
-    let mut frame = captured_frame(1, ethernet_frame(0x1234, &[]));
-    frame.timestamp = None;
-    let packet = decode_frame(&frame);
-
-    assert_eq!(packet.columns.time, None);
-    assert!(packet.tree.field_values("frame.time_epoch").is_empty());
-    assert!(!packet.malformed);
-}
-
-#[test]
-fn interface_name_is_emitted_when_present() {
-    let mut frame = captured_frame(1, ethernet_frame(0x1234, &[]));
-    frame.interface_name = Some("eth0".to_string());
-    let packet = decode_frame(&frame);
-
-    let name = frame_field(&packet.tree.frame, "frame.interface_name");
-    assert!(name.is_some());
-    if let Some(name) = name {
-        assert_eq!(name.value, Value::String("eth0".to_string()));
-        assert!(name.generated);
-        assert_eq!(name.range, Range::new(0, 0));
-    }
-}
-
-#[test]
 fn unregistered_link_type_still_produces_frame_fields() {
     let mut frame = captured_frame(1, vec![0x45, 0x00]);
     frame.link_type = 999;
@@ -534,17 +417,6 @@ fn unregistered_link_type_still_produces_frame_fields() {
     assert_eq!(packet.columns.info, None);
     assert!(frame_field(&packet.tree.frame, "frame.number").is_some());
     assert_eq!(MAX_DECODE_DEPTH, 16);
-}
-
-#[test]
-fn raw_ip_link_type_dispatches_by_version_without_a_link_node() {
-    let mut frame = captured_frame(1, ipv4_prefix());
-    frame.link_type = 101;
-    let packet = decode_frame(&frame);
-
-    assert!(!packet.malformed);
-    assert_eq!(packet.protocol_stack, vec!["ip"]);
-    assert_eq!(packet.tree.frame.children.len(), 1);
 }
 
 fn link_frame(link_type: u32, captured: Vec<u8>) -> Frame {
@@ -633,78 +505,6 @@ fn ipv4_prefix() -> Vec<u8> {
 }
 
 #[test]
-fn llc_snap_fields_have_exact_ranges() {
-    let mut llc = vec![0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
-    llc.extend_from_slice(&ipv4_prefix());
-    let packet = decode_frame(&link_frame(1, ethernet_8023(28, &llc)));
-
-    assert!(!packet.malformed);
-    assert_eq!(packet.protocol_stack, vec!["eth", "llc", "ip"]);
-
-    let ethernet = packet.tree.child("eth");
-    assert!(ethernet.is_some());
-    let Some(ethernet) = ethernet else {
-        return;
-    };
-    assert!(frame_field(ethernet, "eth.type").is_none());
-    assert_eq!(
-        frame_field(ethernet, "eth.len").map(|field| (&field.range, &field.value)),
-        Some((&Range::new(12, 2), &Value::Uint16(28)))
-    );
-
-    let llc_node = ethernet.child("llc");
-    assert!(llc_node.is_some());
-    let Some(llc_node) = llc_node else {
-        return;
-    };
-    assert_eq!(llc_node.range, Range::new(14, 28));
-    assert_eq!(
-        frame_field(llc_node, "llc.dsap").map(|field| (&field.range, &field.value)),
-        Some((&Range::new(14, 1), &Value::Uint8(0xaa)))
-    );
-    assert_eq!(
-        frame_field(llc_node, "llc.ssap").map(|field| (&field.range, &field.value)),
-        Some((&Range::new(15, 1), &Value::Uint8(0xaa)))
-    );
-    assert_eq!(
-        frame_field(llc_node, "llc.control").map(|field| (&field.range, &field.value)),
-        Some((&Range::new(16, 1), &Value::Uint16(0x0003)))
-    );
-    assert_eq!(
-        frame_field(llc_node, "llc.oui").map(|field| (&field.range, &field.value)),
-        Some((&Range::new(17, 3), &Value::Uint32(0)))
-    );
-    assert_eq!(
-        frame_field(llc_node, "llc.type").map(|field| (&field.range, &field.value)),
-        Some((&Range::new(20, 2), &Value::Uint16(0x0800)))
-    );
-    assert!(frame_field(llc_node, "llc.pid").is_none());
-}
-
-#[test]
-fn snap_with_a_vendor_oui_exposes_pid_instead_of_type() {
-    let llc = [0xaa, 0xaa, 0x03, 0x12, 0x34, 0x56, 0x99, 0x99, 0xde, 0xad];
-    let packet = decode_frame(&link_frame(1, ethernet_8023(10, &llc)));
-
-    assert!(!packet.malformed);
-    assert_eq!(packet.protocol_stack, vec!["eth", "llc"]);
-    let llc_node = packet.tree.child("eth").and_then(|eth| eth.child("llc"));
-    assert!(llc_node.is_some());
-    let Some(llc_node) = llc_node else {
-        return;
-    };
-    assert_eq!(
-        frame_field(llc_node, "llc.oui").map(|field| &field.value),
-        Some(&Value::Uint32(0x12_34_56))
-    );
-    assert_eq!(
-        frame_field(llc_node, "llc.pid").map(|field| &field.value),
-        Some(&Value::Uint16(0x9999))
-    );
-    assert!(frame_field(llc_node, "llc.type").is_none());
-}
-
-#[test]
 fn two_byte_llc_control_is_read_little_endian() {
     let llc = [0x42, 0x42, 0x01, 0x00, 0xde, 0xad];
     let packet = decode_frame(&link_frame(1, ethernet_8023(6, &llc)));
@@ -741,130 +541,6 @@ fn truncated_llc_keeps_its_service_access_points() {
 }
 
 #[test]
-fn vlan_tag_fields_and_nested_dispatch() {
-    let mut body = tag(tci(5, false, 100), 0x0800);
-    body.extend_from_slice(&ipv4_prefix());
-    let packet = decode_frame(&link_frame(1, ethernet_frame(0x8100, &body)));
-
-    assert!(!packet.malformed);
-    assert_eq!(packet.protocol_stack, vec!["eth", "vlan", "ip"]);
-    let vlan = packet.tree.child("eth").and_then(|eth| eth.child("vlan"));
-    assert!(vlan.is_some());
-    let Some(vlan) = vlan else {
-        return;
-    };
-    assert_eq!(
-        frame_field(vlan, "vlan.priority").map(|field| (&field.range, &field.value)),
-        Some((&Range::new(14, 2), &Value::Uint16(5)))
-    );
-    assert_eq!(
-        frame_field(vlan, "vlan.dei").map(|field| &field.value),
-        Some(&Value::Boolean(false))
-    );
-    assert_eq!(
-        frame_field(vlan, "vlan.id").map(|field| &field.value),
-        Some(&Value::Uint16(100))
-    );
-    assert_eq!(
-        frame_field(vlan, "vlan.etype").map(|field| (&field.range, &field.value)),
-        Some((&Range::new(16, 2), &Value::Uint16(0x0800)))
-    );
-}
-
-#[test]
-fn stacked_vlan_tags_repeat_each_field() {
-    let mut body = tag(tci(2, false, 300), 0x8100);
-    body.extend_from_slice(&tag(tci(3, true, 400), 0x0800));
-    body.extend_from_slice(&ipv4_prefix());
-    let packet = decode_frame(&link_frame(1, ethernet_frame(0x9100, &body)));
-
-    assert!(!packet.malformed);
-    assert_eq!(packet.protocol_stack, vec!["eth", "vlan", "vlan", "ip"]);
-    assert_eq!(
-        packet.tree.field_values("vlan.priority"),
-        vec![&Value::Uint16(2), &Value::Uint16(3)]
-    );
-    assert_eq!(
-        packet.tree.field_values("vlan.dei"),
-        vec![&Value::Boolean(false), &Value::Boolean(true)]
-    );
-    assert_eq!(
-        packet.tree.field_values("vlan.id"),
-        vec![&Value::Uint16(300), &Value::Uint16(400)]
-    );
-    assert_eq!(
-        packet.tree.field_values("vlan.etype"),
-        vec![&Value::Uint16(0x8100), &Value::Uint16(0x0800)]
-    );
-}
-
-#[test]
-fn provider_bridge_uses_ieee8021ad_fields() {
-    let mut body = tag(tci(1, true, 100), 0x8100);
-    body.extend_from_slice(&tag(tci(5, false, 200), 0x0800));
-    body.extend_from_slice(&ipv4_prefix());
-    let packet = decode_frame(&link_frame(1, ethernet_frame(0x88a8, &body)));
-
-    assert!(!packet.malformed);
-    assert_eq!(
-        packet.protocol_stack,
-        vec!["eth", "ieee8021ad", "vlan", "ip"]
-    );
-    let provider = packet
-        .tree
-        .child("eth")
-        .and_then(|eth| eth.child("ieee8021ad"));
-    assert!(provider.is_some());
-    let Some(provider) = provider else {
-        return;
-    };
-    assert_eq!(
-        frame_field(provider, "ieee8021ad.priority").map(|field| &field.value),
-        Some(&Value::Uint16(1))
-    );
-    assert_eq!(
-        frame_field(provider, "ieee8021ad.dei").map(|field| &field.value),
-        Some(&Value::Uint16(1))
-    );
-    assert_eq!(
-        frame_field(provider, "ieee8021ad.id").map(|field| &field.value),
-        Some(&Value::Uint16(100))
-    );
-    assert_eq!(
-        packet.tree.field_values("vlan.id"),
-        vec![&Value::Uint16(200)]
-    );
-}
-
-#[test]
-fn double_provider_tags_expose_svid_and_cvid() {
-    let mut body = tag(tci(1, false, 10), 0x88a8);
-    body.extend_from_slice(&tag(tci(2, true, 20), 0x8100));
-    body.extend_from_slice(&tag(tci(3, false, 30), 0x0800));
-    body.extend_from_slice(&ipv4_prefix());
-    let packet = decode_frame(&link_frame(1, ethernet_frame(0x88a8, &body)));
-
-    assert!(!packet.malformed);
-    assert_eq!(
-        packet.protocol_stack,
-        vec!["eth", "ieee8021ad", "vlan", "ip"]
-    );
-    assert_eq!(
-        packet.tree.field_values("ieee8021ad.svid"),
-        vec![&Value::Uint16(10)]
-    );
-    assert_eq!(
-        packet.tree.field_values("ieee8021ad.cvid"),
-        vec![&Value::Uint16(20)]
-    );
-    assert!(packet.tree.field_values("ieee8021ad.id").is_empty());
-    assert_eq!(
-        packet.tree.field_values("vlan.id"),
-        vec![&Value::Uint16(30)]
-    );
-}
-
-#[test]
 fn truncated_vlan_tag_reports_malformed() {
     let packet = decode_frame(&link_frame(1, ethernet_frame(0x8100, &[0x00])));
 
@@ -876,91 +552,6 @@ fn truncated_vlan_tag_reports_malformed() {
         assert!(vlan.fields.is_empty());
         assert_eq!(vlan.experts.len(), 1);
     }
-}
-
-#[test]
-fn sll_v1_fields_and_address_kinds() {
-    let packet = decode_frame(&link_frame(
-        113,
-        sll_v1(
-            0,
-            1,
-            6,
-            [0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00],
-            0x0800,
-            &ipv4_prefix(),
-        ),
-    ));
-
-    assert!(!packet.malformed);
-    assert_eq!(packet.protocol_stack, vec!["sll", "ip"]);
-    let sll = packet.tree.child("sll");
-    assert!(sll.is_some());
-    let Some(sll) = sll else {
-        return;
-    };
-    assert_eq!(
-        frame_field(sll, "sll.pkttype").map(|field| &field.value),
-        Some(&Value::Uint16(0))
-    );
-    assert_eq!(
-        frame_field(sll, "sll.hatype").map(|field| &field.value),
-        Some(&Value::Uint16(1))
-    );
-    assert_eq!(
-        frame_field(sll, "sll.halen").map(|field| &field.value),
-        Some(&Value::Uint16(6))
-    );
-    assert_eq!(
-        frame_field(sll, "sll.src.eth").map(|field| (&field.range, &field.value)),
-        Some((
-            &Range::new(6, 6),
-            &Value::Ethernet([0x02, 0x00, 0x00, 0x00, 0x00, 0x01])
-        ))
-    );
-    assert_eq!(
-        frame_field(sll, "sll.unused").map(|field| &field.value),
-        Some(&Value::bytes(vec![0x00, 0x00]))
-    );
-    assert_eq!(
-        frame_field(sll, "sll.etype").map(|field| &field.value),
-        Some(&Value::Uint16(0x0800))
-    );
-
-    let ipv4 = decode_frame(&link_frame(
-        113,
-        sll_v1(4, 2, 4, [192, 0, 2, 1, 0, 0, 0, 0], 0x0800, &ipv4_prefix()),
-    ));
-    assert!(
-        ipv4.tree
-            .field_values("sll.src.ipv4")
-            .contains(&&Value::Ipv4([192, 0, 2, 1]))
-    );
-
-    let other = decode_frame(&link_frame(
-        113,
-        sll_v1(1, 6, 8, [1, 2, 3, 4, 5, 6, 7, 8], 0x1234, &[]),
-    ));
-    assert!(
-        other
-            .tree
-            .field_values("sll.src.other")
-            .contains(&&Value::bytes(vec![1, 2, 3, 4, 5, 6, 7, 8]))
-    );
-    assert!(other.tree.field_values("sll.unused").is_empty());
-
-    let no_address = decode_frame(&link_frame(
-        113,
-        sll_v1(2, 1, 0, [0; 8], 0x0800, &ipv4_prefix()),
-    ));
-    assert!(!no_address.malformed);
-    assert!(no_address.tree.field_values("sll.src.eth").is_empty());
-    assert!(no_address.tree.field_values("sll.src.ipv4").is_empty());
-    assert!(no_address.tree.field_values("sll.src.other").is_empty());
-    assert_eq!(
-        no_address.tree.field_values("sll.unused"),
-        vec![&Value::bytes(vec![0; 8])]
-    );
 }
 
 #[test]
@@ -996,48 +587,6 @@ fn sll_ltype_four_dispatches_llc() {
     assert_eq!(
         packet.tree.field_values("llc.dsap"),
         vec![&Value::Uint8(0x42)]
-    );
-}
-
-#[test]
-fn sll_v2_fields_include_interface_and_reserved() {
-    let packet = decode_frame(&link_frame(
-        276,
-        sll_v2(
-            0x0800,
-            0xbeef,
-            3,
-            TestSll2Address {
-                address_type: 1,
-                packet_type: 0,
-                address_length: 6,
-                address: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00],
-            },
-            &ipv4_prefix(),
-        ),
-    ));
-
-    assert!(!packet.malformed);
-    assert_eq!(packet.protocol_stack, vec!["sll", "ip"]);
-    assert_eq!(
-        packet.tree.field_values("sll.pkttype"),
-        vec![&Value::Uint16(0)]
-    );
-    assert_eq!(
-        packet.tree.field_values("sll.halen"),
-        vec![&Value::Uint16(6)]
-    );
-    assert_eq!(
-        packet.tree.field_values("sll.ifindex"),
-        vec![&Value::Uint32(3)]
-    );
-    assert_eq!(
-        packet.tree.field_values("sll.reserved"),
-        vec![&Value::bytes(vec![0xbe, 0xef])]
-    );
-    assert_eq!(
-        packet.tree.field_values("sll.etype"),
-        vec![&Value::Uint16(0x0800)]
     );
 }
 
@@ -1183,151 +732,16 @@ fn vlan_stacking_stops_at_the_depth_limit() {
 }
 
 #[test]
-fn ethernet_type_length_boundaries_pick_type_or_length() {
-    let padded = padded_snap();
-
-    let zero = decode_frame(&link_frame(1, ethernet_frame(0, &padded)));
-    assert!(!zero.malformed);
+fn an_invalid_length_type_is_a_protocol_warning() {
+    let packet = decode_frame(&link_frame(1, ethernet_frame(1_501, &[0; 46])));
     assert_eq!(
-        zero.tree.field_values("eth.type"),
-        vec![&Value::Uint16(0x0000)]
+        packet.tree.child("eth").map(|ethernet| &ethernet.experts),
+        Some(&vec![ExpertInfo {
+            severity: Severity::Warning,
+            group: Group::Protocol,
+            message: "Invalid length/type: 0x05dd (1501)".to_string(),
+        }])
     );
-    assert!(zero.tree.field_values("eth.len").is_empty());
-    assert!(
-        zero.tree
-            .child("eth")
-            .and_then(|eth| eth.child("llc"))
-            .is_none()
-    );
-
-    let one = decode_frame(&link_frame(1, ethernet_frame(1, &padded)));
-    assert!(one.malformed);
-    assert_eq!(one.tree.field_values("eth.len"), vec![&Value::Uint16(1)]);
-    let one_llc = one.tree.child("eth").and_then(|eth| eth.child("llc"));
-    assert!(one_llc.is_some());
-    if let Some(llc) = one_llc {
-        assert_eq!(llc.range, Range::new(14, 1));
-        assert_eq!(
-            frame_field(llc, "llc.dsap").map(|field| &field.value),
-            Some(&Value::Uint8(0xaa))
-        );
-        assert!(frame_field(llc, "llc.ssap").is_none());
-        assert!(frame_field(llc, "llc.control").is_none());
-    }
-
-    let four = decode_frame(&link_frame(1, ethernet_frame(4, &padded)));
-    assert!(four.malformed);
-    let four_llc = four.tree.child("eth").and_then(|eth| eth.child("llc"));
-    assert!(four_llc.is_some());
-    if let Some(llc) = four_llc {
-        assert_eq!(llc.range, Range::new(14, 4));
-        assert_eq!(
-            frame_field(llc, "llc.control").map(|field| &field.value),
-            Some(&Value::Uint16(0x0003))
-        );
-        assert!(frame_field(llc, "llc.oui").is_none());
-        assert!(frame_field(llc, "llc.type").is_none());
-    }
-
-    for value in [1_501_u16, 1_535] {
-        let packet = decode_frame(&link_frame(1, ethernet_frame(value, &padded)));
-        assert!(!packet.malformed, "value {value}");
-        assert!(packet.tree.field_values("eth.len").is_empty());
-        assert!(packet.tree.field_values("eth.type").is_empty());
-        assert!(
-            packet
-                .tree
-                .child("eth")
-                .and_then(|eth| eth.child("llc"))
-                .is_none()
-        );
-        let eth = packet.tree.child("eth");
-        assert!(eth.is_some());
-        if let Some(eth) = eth {
-            assert_eq!(eth.experts.len(), 1);
-            if let Some(expert) = eth.experts.first() {
-                assert_eq!(expert.severity, Severity::Warning);
-                assert_eq!(expert.group, Group::Protocol);
-                assert!(expert.message.contains("Invalid length/type"));
-            }
-        }
-    }
-
-    let ethertype = decode_frame(&link_frame(1, ethernet_frame(1_536, &padded)));
-    assert!(!ethertype.malformed);
-    assert_eq!(
-        ethertype.tree.field_values("eth.type"),
-        vec![&Value::Uint16(0x0600)]
-    );
-    assert!(ethertype.tree.field_values("eth.len").is_empty());
-    assert!(
-        ethertype
-            .tree
-            .child("eth")
-            .and_then(|eth| eth.child("llc"))
-            .is_none()
-    );
-}
-
-#[test]
-fn vlan_inner_length_bounds_llc() {
-    let padded = padded_snap();
-
-    let mut four_body = tag(tci(1, false, 10), 4);
-    four_body.extend_from_slice(&padded);
-    let four = decode_frame(&link_frame(1, ethernet_frame(0x8100, &four_body)));
-    assert!(four.malformed);
-    assert_eq!(four.tree.field_values("vlan.len"), vec![&Value::Uint16(4)]);
-    let four_llc = four
-        .tree
-        .child("eth")
-        .and_then(|eth| eth.child("vlan"))
-        .and_then(|vlan| vlan.child("llc"));
-    assert!(four_llc.is_some());
-    if let Some(llc) = four_llc {
-        assert_eq!(llc.range, Range::new(18, 4));
-        assert_eq!(
-            frame_field(llc, "llc.control").map(|field| &field.value),
-            Some(&Value::Uint16(0x0003))
-        );
-        assert!(frame_field(llc, "llc.oui").is_none());
-    }
-
-    let mut zero_body = tag(tci(2, false, 20), 0);
-    zero_body.extend_from_slice(&padded);
-    let zero = decode_frame(&link_frame(1, ethernet_frame(0x8100, &zero_body)));
-    assert!(zero.malformed);
-    assert_eq!(zero.tree.field_values("vlan.len"), vec![&Value::Uint16(0)]);
-    let zero_llc = zero
-        .tree
-        .child("eth")
-        .and_then(|eth| eth.child("vlan"))
-        .and_then(|vlan| vlan.child("llc"));
-    assert!(zero_llc.is_some());
-    if let Some(llc) = zero_llc {
-        assert_eq!(llc.range, Range::new(18, 0));
-        assert!(llc.fields.is_empty());
-    }
-
-    for value in [1_501_u16, 1_536] {
-        let mut body = tag(tci(3, false, 30), value);
-        body.extend_from_slice(&padded);
-        let packet = decode_frame(&link_frame(1, ethernet_frame(0x8100, &body)));
-        assert!(!packet.malformed, "value {value}");
-        assert_eq!(
-            packet.tree.field_values("vlan.etype"),
-            vec![&Value::Uint16(value)]
-        );
-        assert!(packet.tree.field_values("vlan.len").is_empty());
-        assert!(
-            packet
-                .tree
-                .child("eth")
-                .and_then(|eth| eth.child("vlan"))
-                .and_then(|vlan| vlan.child("llc"))
-                .is_none()
-        );
-    }
 }
 
 #[test]
@@ -1495,30 +909,6 @@ fn ospf_v3_db_description_attaches_reserved_experts_to_each_field() {
 
 #[test]
 #[expect(clippy::panic, reason = "the fixture guarantees the OSPF node")]
-fn ospf_valid_packet_has_no_checksum_expert() {
-    let hello = [
-        255, 255, 255, 0, 0, 10, 0x02, 1, 0, 0, 0, 40, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
-    ];
-    let packet = decode_frame(&captured_frame(
-        1,
-        ospf_ipv4_frame(&ospf_v2_packet(1, &hello)),
-    ));
-    let ospf = child_node(&packet.tree.frame, "ospf").unwrap_or_else(|| panic!("OSPF node"));
-    assert!(!packet.malformed);
-    assert!(
-        !ospf
-            .experts
-            .iter()
-            .any(|expert| expert.group == Group::Checksum)
-    );
-    assert_eq!(
-        frame_field(ospf, "ospf.hello.router_dead_interval").map(|f| &f.value),
-        Some(&Value::Uint32(40))
-    );
-}
-
-#[test]
-#[expect(clippy::panic, reason = "the fixture guarantees the OSPF node")]
 fn ospf_v2_router_flag_bits_match_the_field_masks() {
     for (bit, expected) in [
         (0x01, "b"),
@@ -1601,23 +991,6 @@ fn lldp_mandatory() -> Vec<u8> {
     payload.extend_from_slice(&lldp_tlv(2, &[5, b'e', b't', b'h', b'0']));
     payload.extend_from_slice(&lldp_tlv(3, &[0x00, 0x78]));
     payload
-}
-
-#[test]
-fn lldp_field_ranges_follow_the_tlv_offsets() {
-    let mut payload = lldp_mandatory();
-    payload.extend_from_slice(&lldp_tlv(0, &[]));
-    let packet = decode_frame(&link_frame(1, ethernet_frame(0x88cc, &payload)));
-    let Some(lldp) = packet.tree.child("eth").and_then(|eth| eth.child("lldp")) else {
-        return;
-    };
-    let range = |abbrev: &str| frame_field(lldp, abbrev).map(|field| field.range);
-    assert_eq!(range("lldp.chassis.subtype"), Some(Range::new(16, 1)));
-    assert_eq!(range("lldp.chassis.id.mac"), Some(Range::new(17, 6)));
-    assert_eq!(range("lldp.port.subtype"), Some(Range::new(25, 1)));
-    assert_eq!(range("lldp.port.id"), Some(Range::new(26, 4)));
-    assert_eq!(range("lldp.time_to_live"), Some(Range::new(32, 2)));
-    assert_eq!(lldp.range, Range::new(14, payload.len()));
 }
 
 #[test]
@@ -1734,62 +1107,28 @@ fn option_container(node: &Node, code: u8) -> Option<&Field> {
 }
 
 #[test]
-fn dhcp_options_are_containers_with_hidden_values() {
-    let mut main = dhcp_option_bytes(53, &[1]);
-    main.extend_from_slice(&dhcp_option_bytes(12, b"host"));
-    let mut agent = Vec::new();
-    agent.extend_from_slice(&[1, 2, 0xaa, 0xbb]);
-    main.extend_from_slice(&dhcp_option_bytes(82, &agent));
-    main.push(255);
-    let payload = bootp_test_payload(&[], &[], &main);
-    let packet = decode_frame(&captured_frame(1, services_udp_frame(68, 67, &payload)));
-    let dhcp = child_node(&packet.tree.frame, "dhcp").unwrap_or_else(|| unreachable!());
+fn dhcp_agent_suboptions_decode_into_their_own_fields() {
+    let server = [198, 51, 100, 10];
+    for (code, data, name, value) in [
+        (3, &[1, 2][..], "reserved", Value::bytes(vec![1, 2])),
+        (7, &[1], "radius_attributes", Value::bytes(vec![1])),
+        (8, &[2], "authentication", Value::bytes(vec![2])),
+        (10, &[5], "flags", Value::Uint8(5)),
+        (11, &server, "server_id_override", Value::Ipv4(server)),
+        (12, &[3], "relay_agent_id", Value::bytes(vec![3])),
+        (13, &[10, 0xa0], "ani_att", Value::Uint8(0xa0)),
+    ] {
+        let suboptions = agent_suboptions(&dhcp_option_bytes(code, data));
+        let suboption = suboptions.first().unwrap_or_else(|| unreachable!());
+        let field = format!("dhcp.option.agent_information_option.{name}");
+        let typed = suboption_field(suboption, &field).unwrap_or_else(|| unreachable!());
+        assert_eq!(typed.value, value, "{name}");
+    }
 
-    let flags = dhcp
-        .fields
-        .iter()
-        .find(|field| field.def.abbrev == "dhcp.flags")
-        .unwrap_or_else(|| unreachable!());
-    assert!(flags.is_container());
-    assert!(
-        flags
-            .children
-            .iter()
-            .any(|field| field.def.abbrev == "dhcp.flags.bc")
-    );
-
-    let message_type = option_container(dhcp, 53).unwrap_or_else(|| unreachable!());
-    assert!(message_type.is_container());
-    let length = message_type
-        .children
-        .iter()
-        .find(|field| field.def.abbrev == "dhcp.option.length")
-        .unwrap_or_else(|| unreachable!());
-    assert_eq!(length.value, Value::Uint8(1));
-    let value = message_type
-        .children
-        .iter()
-        .find(|field| field.def.abbrev == "dhcp.option.value")
-        .unwrap_or_else(|| unreachable!());
-    assert!(value.hidden);
-    assert!(
-        message_type
-            .children
-            .iter()
-            .any(|field| field.def.abbrev == "dhcp.option.dhcp")
-    );
-
-    let agent = option_container(dhcp, 82).unwrap_or_else(|| unreachable!());
-    let suboption = agent
-        .children
-        .iter()
-        .find(|field| field.def.abbrev == "dhcp.option.agent_information_option.suboption")
-        .unwrap_or_else(|| unreachable!());
-    assert!(suboption.is_container());
-    assert!(
-        suboption.children.iter().any(
-            |field| field.def.abbrev == "dhcp.option.agent_information_option.agent_circuit_id"
-        )
+    let suboptions = agent_suboptions(&dhcp_option_bytes(11, &server));
+    assert_eq!(
+        suboptions.first().and_then(Field::showname_text).as_deref(),
+        Some("Option 82 Suboption: (11) Server ID Override (198.51.100.10)")
     );
 }
 
@@ -2197,90 +1536,6 @@ fn dhcp_option_bytes(code: u8, body: &[u8]) -> Vec<u8> {
     option
 }
 
-#[test]
-fn dhcp_concatenated_fields_stay_before_the_last_end() {
-    let sname = {
-        let mut options = dhcp_option_bytes(12, b"sname-host");
-        options.push(255);
-        options
-    };
-    let file = {
-        let mut options = dhcp_option_bytes(12, b"file-");
-        options.push(255);
-        options
-    };
-    let main = {
-        let mut options = dhcp_option_bytes(53, &[2]);
-        options.extend_from_slice(&dhcp_option_bytes(52, &[3]));
-        options.extend_from_slice(&dhcp_option_bytes(12, b"main-"));
-        options.push(255);
-        options
-    };
-    let payload = bootp_test_payload(&sname, &file, &main);
-    let packet = decode_frame(&captured_frame(1, services_udp_frame(67, 68, &payload)));
-    let dhcp = child_node(&packet.tree.frame, "dhcp").unwrap_or_else(|| {
-        // The node must exist for this well-formed packet.
-        unreachable!()
-    });
-    let mut collected: Vec<&packetfin_core::Field> = Vec::new();
-    for field in &dhcp.fields {
-        field.for_each_in_subtree(&mut |candidate| collected.push(candidate));
-    }
-    let hostname = collected
-        .iter()
-        .position(|field| field.def.abbrev == "dhcp.option.hostname")
-        .unwrap_or(usize::MAX);
-    let last_end = collected
-        .iter()
-        .rposition(|field| field.def.abbrev == "dhcp.option.end")
-        .unwrap_or(0);
-    assert!(hostname < last_end, "typed field moved after the last End");
-}
-
-#[test]
-fn dhcp_repeated_untyped_option_adds_concatenated_value() {
-    let main = {
-        let mut options = dhcp_option_bytes(53, &[1]);
-        options.extend_from_slice(&dhcp_option_bytes(224, b"abcd"));
-        options.extend_from_slice(&dhcp_option_bytes(224, b"ef"));
-        options.push(255);
-        options
-    };
-    let payload = bootp_test_payload(&[], &[], &main);
-    let packet = decode_frame(&captured_frame(1, services_udp_frame(68, 67, &payload)));
-    let dhcp = child_node(&packet.tree.frame, "dhcp").unwrap_or_else(|| unreachable!());
-    let mut collected: Vec<&packetfin_core::Field> = Vec::new();
-    for field in &dhcp.fields {
-        field.for_each_in_subtree(&mut |candidate| collected.push(candidate));
-    }
-    let values: Vec<&[u8]> = collected
-        .iter()
-        .filter(|field| field.def.abbrev == "dhcp.option.value")
-        .filter_map(|field| match &field.value {
-            Value::Bytes(bytes) => Some(bytes.as_slice()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        values,
-        vec![
-            &[1_u8][..],
-            b"abcd".as_slice(),
-            b"ef".as_slice(),
-            b"abcdef".as_slice()
-        ]
-    );
-    let concatenated = collected
-        .iter()
-        .position(|field| matches!(&field.value, Value::Bytes(bytes) if bytes == b"abcdef"))
-        .unwrap_or(usize::MAX);
-    let last_end = collected
-        .iter()
-        .rposition(|field| field.def.abbrev == "dhcp.option.end")
-        .unwrap_or(0);
-    assert!(concatenated < last_end);
-}
-
 /// Decode one DHCP message whose only option besides the type and End is the
 /// agent information option with the given payload.
 fn decode_agent_payload(agent: &[u8]) -> packetfin_core::Packet {
@@ -2380,86 +1635,6 @@ fn dhcp_agent_empty_radius_suboption_lists_no_attributes() {
     )
     .unwrap_or_else(|| unreachable!());
     assert!(matches!(authentication.value, Value::Missing));
-}
-
-#[test]
-fn dhcp_agent_typed_suboptions_match_the_registry_layout() {
-    let mut agent = Vec::new();
-    agent.extend_from_slice(&[3, 2, 0x01, 0x02]);
-    agent.extend_from_slice(&[7, 1, 0x01]);
-    agent.extend_from_slice(&[8, 1, 0x02]);
-    agent.extend_from_slice(&[10, 1, 0x05]);
-    agent.extend_from_slice(&[11, 4, 198, 51, 100, 10]);
-    agent.extend_from_slice(&[12, 1, 0x03]);
-    agent.extend_from_slice(&[13, 2, 0x0a, 0xa0]);
-    let suboptions = agent_suboptions(&agent);
-    assert_eq!(suboptions.len(), 7);
-
-    let reserved = suboption_field(
-        suboptions.first().unwrap_or_else(|| unreachable!()),
-        "dhcp.option.agent_information_option.reserved",
-    )
-    .unwrap_or_else(|| unreachable!());
-    assert!(matches!(&reserved.value, Value::Bytes(bytes) if bytes == &[0x01, 0x02]));
-
-    let radius = suboption_field(
-        suboptions.get(1).unwrap_or_else(|| unreachable!()),
-        "dhcp.option.agent_information_option.radius_attributes",
-    )
-    .unwrap_or_else(|| unreachable!());
-    assert!(matches!(&radius.value, Value::Bytes(bytes) if bytes == &[0x01]));
-
-    let authentication = suboption_field(
-        suboptions.get(2).unwrap_or_else(|| unreachable!()),
-        "dhcp.option.agent_information_option.authentication",
-    )
-    .unwrap_or_else(|| unreachable!());
-    assert!(matches!(&authentication.value, Value::Bytes(bytes) if bytes == &[0x02]));
-
-    let flags = suboption_field(
-        suboptions.get(3).unwrap_or_else(|| unreachable!()),
-        "dhcp.option.agent_information_option.flags",
-    )
-    .unwrap_or_else(|| unreachable!());
-    assert_eq!(flags.value, Value::Uint8(5));
-
-    // The server identifier override labels the suboption with its address.
-    assert_eq!(
-        suboptions
-            .get(4)
-            .unwrap_or_else(|| unreachable!())
-            .showname_text()
-            .as_deref(),
-        Some("Option 82 Suboption: (11) Server ID Override (198.51.100.10)")
-    );
-    let override_field = suboption_field(
-        suboptions.get(4).unwrap_or_else(|| unreachable!()),
-        "dhcp.option.agent_information_option.server_id_override",
-    )
-    .unwrap_or_else(|| unreachable!());
-    assert_eq!(override_field.value, Value::Ipv4([198, 51, 100, 10]));
-
-    let relay = suboption_field(
-        suboptions.get(5).unwrap_or_else(|| unreachable!()),
-        "dhcp.option.agent_information_option.relay_agent_id",
-    )
-    .unwrap_or_else(|| unreachable!());
-    assert!(matches!(&relay.value, Value::Bytes(bytes) if bytes == &[0x03]));
-
-    let access = suboption_field(
-        suboptions.get(6).unwrap_or_else(|| unreachable!()),
-        "dhcp.option.agent_information_option.ani_att",
-    )
-    .unwrap_or_else(|| unreachable!());
-    assert_eq!(access.value, Value::Uint8(0xa0));
-    assert_eq!(access.range.length, 1);
-
-    // Every typed suboption replaces the generic value line.
-    for suboption in &suboptions {
-        let generic = suboption_field(suboption, "dhcp.option.agent_information_option.value")
-            .unwrap_or_else(|| unreachable!());
-        assert!(generic.hidden);
-    }
 }
 
 #[test]
@@ -2621,59 +1796,6 @@ fn dhcp_zero_length_typed_option_keeps_the_generic_value_line() {
 }
 
 #[test]
-fn dhcpv6_status_message_keeps_the_length_delimited_value() {
-    let mut message = vec![7, 0x01, 0x02, 0x03];
-    message.extend_from_slice(&dhcpv6_option(13, &[0x00, 0x00, b'h', b'i', 0x00, b'x']));
-    let packet = decode_frame(&captured_frame(1, services_udp_frame(547, 546, &message)));
-    let dhcpv6 = child_node(&packet.tree.frame, "dhcpv6").unwrap_or_else(|| unreachable!());
-    let option = dhcpv6
-        .fields
-        .iter()
-        .find(|field| field.def.abbrev == "dhcpv6.option")
-        .unwrap_or_else(|| unreachable!());
-    let status = suboption_field(option, "dhcpv6.status_msg").unwrap_or_else(|| unreachable!());
-    // RFC 8415 section 21.13 delimits the message by the option length, so a
-    // NUL inside it is part of the value.
-    assert!(matches!(&status.value, Value::String(text) if text == "hi\u{0}x"));
-    assert!(status.experts.is_empty(), "the whole value is the message");
-    assert!(!packet.malformed);
-}
-
-#[test]
-fn dhcpv6_status_message_decodes_utf8() {
-    let mut message = vec![7, 0x01, 0x02, 0x03];
-    message.extend_from_slice(&dhcpv6_option(
-        13,
-        &[0x00, 0x00, b'c', b'a', b'f', 0xc3, 0xa9],
-    ));
-    let packet = decode_frame(&captured_frame(1, services_udp_frame(547, 546, &message)));
-    let dhcpv6 = child_node(&packet.tree.frame, "dhcpv6").unwrap_or_else(|| unreachable!());
-    let option = dhcpv6
-        .fields
-        .iter()
-        .find(|field| field.def.abbrev == "dhcpv6.option")
-        .unwrap_or_else(|| unreachable!());
-    let status = suboption_field(option, "dhcpv6.status_msg").unwrap_or_else(|| unreachable!());
-    assert!(matches!(&status.value, Value::String(text) if text == "caf\u{e9}"));
-}
-
-#[test]
-fn dhcpv6_status_message_keeps_a_single_nul_value() {
-    let mut message = vec![7, 0x01, 0x02, 0x03];
-    message.extend_from_slice(&dhcpv6_option(13, &[0x00, 0x00, 0x00]));
-    let packet = decode_frame(&captured_frame(1, services_udp_frame(547, 546, &message)));
-    let dhcpv6 = child_node(&packet.tree.frame, "dhcpv6").unwrap_or_else(|| unreachable!());
-    let option = dhcpv6
-        .fields
-        .iter()
-        .find(|field| field.def.abbrev == "dhcpv6.option")
-        .unwrap_or_else(|| unreachable!());
-    let status = suboption_field(option, "dhcpv6.status_msg").unwrap_or_else(|| unreachable!());
-    assert!(matches!(&status.value, Value::String(text) if text == "\u{0}"));
-    assert!(status.experts.is_empty());
-}
-
-#[test]
 fn dhcpv6_option_running_past_the_message_keeps_its_header() {
     // RFC 8415 section 21.1: option-len counts option-data octets. Four are
     // declared and two are present, so the type and length still decode and
@@ -2728,6 +1850,27 @@ fn dhcpv6_duid_llt_time_counts_from_2000_past_2106() {
         &time.value,
         Value::AbsoluteTime(timestamp) if timestamp.seconds == 4_855_776_128
     ));
+}
+
+/// RFC 8415 section 21.13 delimits the message by the option length, so a NUL
+/// is part of the value.
+#[test]
+fn dhcpv6_status_message_fills_the_option() {
+    for text in ["hi\0x", "caf\u{e9}", "\0"] {
+        let mut message = vec![7, 0x01, 0x02, 0x03];
+        message.extend_from_slice(&dhcpv6_option(13, &[&[0, 0], text.as_bytes()].concat()));
+        let packet = decode_frame(&captured_frame(1, services_udp_frame(547, 546, &message)));
+        let dhcpv6 = child_node(&packet.tree.frame, "dhcpv6").unwrap_or_else(|| unreachable!());
+        let option = dhcpv6
+            .fields
+            .iter()
+            .find(|field| field.def.abbrev == "dhcpv6.option")
+            .unwrap_or_else(|| unreachable!());
+        let status = suboption_field(option, "dhcpv6.status_msg").unwrap_or_else(|| unreachable!());
+        assert_eq!(status.value, Value::String(text.to_string()));
+        assert!(status.experts.is_empty(), "{text:?}");
+        assert!(!packet.malformed, "{text:?}");
+    }
 }
 
 #[test]

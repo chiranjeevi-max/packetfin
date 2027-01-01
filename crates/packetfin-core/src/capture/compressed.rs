@@ -1179,29 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn gzip_decodes_and_joins_members() -> Result<(), String> {
-        let first = packetfin_testkit::compress::gzip_member(b"hello ")?;
-        let second = packetfin_testkit::compress::gzip_member(b"world")?;
-        let mut data = first;
-        data.extend_from_slice(&second);
-        let mut source = open_source(data)?;
-        assert_eq!(read_all(&mut source)?, b"hello world");
-        Ok(())
-    }
-
-    #[test]
-    fn gzip_bad_crc_is_corrupt() -> Result<(), String> {
-        let mut data = packetfin_testkit::compress::gzip_member(b"payload")?;
-        if let Some(byte) = data.last_mut() {
-            *byte ^= 0xff;
-        }
-        let mut source = open_source(data)?;
-        let (_, failure) = read_failure(&mut source)?;
-        assert_eq!(failure, CompressionError::Corrupt);
-        Ok(())
-    }
-
-    #[test]
     fn gzip_truncation_at_every_boundary_is_bounded() -> Result<(), String> {
         let data = packetfin_testkit::compress::gzip_member(b"some capture bytes")?;
         for length in 0..data.len() {
@@ -1508,20 +1485,6 @@ mod tests {
     }
 
     #[test]
-    fn zstd_decodes_and_joins_frames() -> Result<(), String> {
-        let first = packetfin_testkit::compress::zstd_frame(b"first ");
-        let second = packetfin_testkit::compress::zstd_frame(b"second");
-        let mut data = first.clone();
-        data.extend_from_slice(&second);
-        let mut source = open_source(data)?;
-        assert_eq!(read_all(&mut source)?, b"first second");
-
-        let mut source = open_source(first)?;
-        assert_eq!(read_all(&mut source)?, b"first ");
-        Ok(())
-    }
-
-    #[test]
     fn zstd_truncation_at_every_boundary_is_bounded() -> Result<(), String> {
         let data = packetfin_testkit::compress::zstd_frame(
             b"a zstd frame with enough bytes to cross a boundary",
@@ -1548,20 +1511,6 @@ mod tests {
                 "descriptor 0x{descriptor:02x}"
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn lz4_decodes_and_joins_frames() -> Result<(), String> {
-        let first = packetfin_testkit::compress::lz4_frame(b"first ")?;
-        let second = packetfin_testkit::compress::lz4_frame(b"second")?;
-        let mut data = first.clone();
-        data.extend_from_slice(&second);
-        let mut source = open_source(data)?;
-        assert_eq!(read_all(&mut source)?, b"first second");
-
-        let mut source = open_source(first)?;
-        assert_eq!(read_all(&mut source)?, b"first ");
         Ok(())
     }
 

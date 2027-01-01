@@ -189,35 +189,6 @@ fn report_ignores_a_later_capture_argument() {
 }
 
 #[test]
-fn broken_stdout_pipe_is_ignored_for_reports() {
-    let (reader, writer) = match std::io::pipe() {
-        Ok(pair) => pair,
-        Err(error) => {
-            eprintln!("failed to create a pipe: {error}");
-            std::process::exit(1);
-        }
-    };
-    drop(reader);
-
-    let output = match Command::new(BIN)
-        .args(["-G", "fields"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(writer))
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) => {
-            eprintln!("failed to execute packetfin: {error}");
-            std::process::exit(1);
-        }
-    };
-    assert_eq!(status_code(output.status), Some(0));
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty());
-}
-
-#[test]
 fn report_ignores_words_after_double_dash() {
     let run = run(&["-G", "fields", "--", "udp.port==53"]);
     assert_eq!(

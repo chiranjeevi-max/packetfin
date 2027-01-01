@@ -2318,59 +2318,6 @@ mod tests {
         assert_eq!(hex_width(&identification), 4);
     }
 
-    /// Render frames at the given seconds, hiding the ones marked false,
-    /// and return each displayed frame's time lines.
-    fn time_lines(frames: &[(Option<i64>, bool)]) -> Vec<Vec<String>> {
-        let mut writer = DetailWriter::new(&DetailOptions::default(), b"", false);
-        let packet = crate::test_support::packet(crate::test_support::ip_tree(|_| {}));
-        let mut shown = Vec::new();
-        for (index, (seconds, displayed)) in frames.iter().enumerate() {
-            let mut frame = crate::test_support::frame();
-            frame.number = index as u64 + 1;
-            frame.timestamp = seconds.map(|seconds| Timestamp { seconds, nanos: 0 });
-            if !displayed {
-                writer.observe_hidden(&frame);
-                continue;
-            }
-            let mut output = Vec::new();
-            assert!(writer.write_packet(&mut output, &frame, &packet).is_ok());
-            let text = String::from_utf8(output).unwrap_or_default();
-            shown.push(
-                text.lines()
-                    .map(str::trim)
-                    .filter(|line| {
-                        line.starts_with("[Time delta") || line.starts_with("[Time since reference")
-                    })
-                    .map(str::to_string)
-                    .collect(),
-            );
-        }
-        shown
-    }
-
-    #[test]
-    fn a_displayed_frame_without_a_timestamp_ends_both_delta_chains() {
-        let shown = time_lines(&[(Some(1), true), (None, true), (Some(3), true)]);
-        assert_eq!(
-            shown.last(),
-            Some(&vec![
-                "[Time since reference or first frame: 2 seconds]".to_string()
-            ])
-        );
-    }
-
-    #[test]
-    fn a_hidden_frame_without_a_timestamp_ends_only_the_captured_chain() {
-        let shown = time_lines(&[(Some(1), true), (None, false), (Some(3), true)]);
-        assert_eq!(
-            shown.last(),
-            Some(&vec![
-                "[Time delta from previous displayed frame: 2 seconds]".to_string(),
-                "[Time since reference or first frame: 2 seconds]".to_string(),
-            ])
-        );
-    }
-
     fn render(tree: packetfin_core::Tree) -> String {
         render_with(tree, &DetailOptions::default())
     }

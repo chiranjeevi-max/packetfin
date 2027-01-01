@@ -437,28 +437,31 @@ fn annotation_budget_zero_omits_links_and_notices_once() {
 #[test]
 fn small_state_budget_loses_dns_links_without_failing() {
     let capture = fixture_path("dns-pairs.pcap");
-    let run = run(&[
-        "-n",
-        "-2",
-        "--pf-state-budget",
-        "1",
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-        "-e",
-        "dns.response_in",
-        "-e",
-        "dns.response_to",
-        "-r",
-        &capture,
-    ]);
-    assert_eq!(run.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&run.stdout),
-        "1\t\t\n2\t\t\n3\t\t\n4\t\t\n5\t\t\n6\t\t\n"
-    );
-    assert!(run.stderr.is_empty(), "stderr: {:?}", run.stderr);
+    // Zero turns retention off, and one byte holds nothing.
+    for budget in ["0", "1"] {
+        let run = run(&[
+            "-n",
+            "-2",
+            "--pf-state-budget",
+            budget,
+            "-T",
+            "fields",
+            "-e",
+            "frame.number",
+            "-e",
+            "dns.response_in",
+            "-e",
+            "dns.response_to",
+            "-r",
+            &capture,
+        ]);
+        assert_eq!(run.status.code(), Some(0), "budget {budget}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "1\t\t\n2\t\t\n3\t\t\n4\t\t\n5\t\t\n6\t\t\n"
+        );
+        assert!(run.stderr.is_empty(), "stderr: {:?}", run.stderr);
+    }
 }
 
 #[test]

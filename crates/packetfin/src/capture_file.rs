@@ -31,19 +31,17 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
     {
         return status;
     }
+    // Only -r and -w read `-` as a stream.
+    let keys = options.tls.export_session_keys.as_ref();
+    let keys = keys.map(|path| Path::new(".").join(path));
     #[cfg(unix)]
+    if [options.write.file.as_ref(), keys.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|output| same_fifo(read_file, output))
     {
-        // Only -r and -w read `-` as a stream.
-        let keys = options.tls.export_session_keys.as_ref();
-        let keys = keys.map(|path| Path::new(".").join(path));
-        if [options.write.file.as_ref(), keys.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|output| same_fifo(read_file, output))
-        {
-            diagnostic(SAME_FILE);
-            return 1;
-        }
+        diagnostic(SAME_FILE);
+        return 1;
     }
     let (mut file, start) = match open_input(read_file, options.write.two_pass) {
         Ok(file) => file,
@@ -53,7 +51,7 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
         }
     };
     // Refuse before creating any other output; `claim_output` checks again.
-    if let Some(keys) = &options.tls.export_session_keys
+    if let Some(keys) = &keys
         && names_input(keys, &file)
     {
         diagnostic(SAME_FILE);
@@ -408,10 +406,9 @@ fn path_metadata(path: &Path, output: bool) -> io::Result<std::fs::Metadata> {
 
 /// Whether `output` names the open capture `input`.
 ///
-/// The path is opened because macOS stat(2) reports the descriptor
-/// filesystem's device number for /dev/fd/N. Opening a FIFO could block.
+/// The type is checked first because opening a FIFO could block.
 fn names_input(output: &Path, input: &File) -> bool {
-    std::fs::metadata(output).is_ok_and(|metadata| metadata.is_file())
+    path_metadata(output, true).is_ok_and(|metadata| metadata.is_file())
         && File::options()
             .write(true)
             .open(output)

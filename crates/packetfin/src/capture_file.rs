@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use packetfin_core::{
-    AnnotationStore, CaptureError, CaptureEvent, CaptureReader, DecodeSession, KeyLog, PassMode,
-    RenumberMap,
+    AnnotationStore, CaptureError, CaptureEvent, CaptureReader, DecodeSession, Frame, KeyLog,
+    PassMode, RenumberMap,
 };
 
 use crate::capture_output::{
@@ -194,10 +194,10 @@ fn first_pass(
                     recording.selection.push(file_number);
                     recording.events = events_read;
                     // The recording pass stops after the accepted frame at
-                    // or past the -c limit; rejected frames never stop it,
-                    // so links are still recorded for a frame that will not
-                    // be displayed.
-                    if file_number >= packet_limit {
+                    // or past the -c or -a filesize limit; rejected frames
+                    // never stop it, so links are still recorded for a frame
+                    // that will not be displayed.
+                    if file_number >= packet_limit || reaches_source_limit(options, &frame) {
                         break None;
                     }
                 } else {
@@ -302,11 +302,7 @@ fn drive_frames<S: PacketSink>(
         let CaptureEvent::Frame(frame) = event else {
             continue;
         };
-        let at_source_limit = options
-            .write
-            .autostop
-            .filesize
-            .is_some_and(|limit| frame.source_offset >= limit);
+        let at_source_limit = reaches_source_limit(options, &frame);
         let next_number = dissected_packets.saturating_add(1);
         let selection = recording.as_ref().map(|recording| &recording.selection);
         if let Some(selection) = selection
@@ -316,11 +312,6 @@ fn drive_frames<S: PacketSink>(
             // long as a selected one follows.
             if Some(frame.number) < selection.last() {
                 output.observe_skipped(frame, next_number);
-                // The first read-filter match is processed even when an
-                // earlier, skipped frame crosses the source size limit.
-                if dissected_packets > 0 && at_source_limit {
-                    break;
-                }
             }
             continue;
         }
@@ -345,6 +336,12 @@ fn drive_frames<S: PacketSink>(
     }
 
     output.finish().err().unwrap_or(0)
+}
+
+/// Whether `-a filesize` ends reading after this frame.
+fn reaches_source_limit(options: &CaptureOptions<'_>, frame: &Frame) -> bool {
+    let limit = options.write.autostop.filesize;
+    limit.is_some_and(|limit| frame.source_offset >= limit)
 }
 
 /// Opening a FIFO can block before the handle check in `same_file`.

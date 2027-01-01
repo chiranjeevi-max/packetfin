@@ -963,12 +963,13 @@ fn pcapng_source_autostop_uses_block_offsets() {
     let directory = scratch("filesize-pcapng");
     must(fs::create_dir_all(&directory), "scratch directory");
     let output = directory.join("out.pcapng");
+    // The block of the first packet starts right at the limit.
     let run = invoke(&[
         "-n",
         "-r",
         &capture,
         "-a",
-        "filesize:200",
+        "filesize:240",
         "-w",
         must_some(output.to_str(), "utf-8 path"),
     ]);
@@ -1557,41 +1558,27 @@ fn two_pass_honours_the_autostop_packet_limit() {
 }
 
 #[test]
-fn two_pass_filesize_keeps_the_first_read_filter_match() {
-    let capture = fixture("rewrite-basic.pcap");
-    for limit in ["25", "100", "200"] {
-        let run = invoke(&[
-            "-n",
-            "-r",
-            &capture,
-            "-2",
-            "-R",
-            "tcp.flags.syn==0",
-            "-a",
-            &format!("filesize:{limit}"),
+fn two_pass_filesize_ends_at_a_selected_packet() {
+    let capture = fixture("dns-pairs.pcap");
+    for (filter, limit, expected) in [
+        // The first packet is past the limit and rejected.
+        ("dns.flags.response == 1", "filesize:24", "1\t\n"),
+        // So is the second. The answer to the third is never read.
+        ("dns.flags.response == 0", "filesize:100", "1\t2\n2\t\n"),
+    ] {
+        let fields = [
             "-T",
             "fields",
             "-e",
             "frame.number",
-        ]);
-        assert_eq!(run.status.code(), Some(0));
-        assert_eq!(run.stdout, b"1\n", "filesize:{limit}");
+            "-e",
+            "dns.response_in",
+        ];
+        let start = ["-n", "-r", &capture, "-2", "-R", filter, "-a", limit];
+        let run = invoke(&[&start[..], &fields].concat());
+        assert_eq!(run.status.code(), Some(0), "{limit}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected, "{limit}");
     }
-    let run = invoke(&[
-        "-n",
-        "-r",
-        &capture,
-        "-2",
-        "-R",
-        "tcp.flags.syn==0",
-        "-a",
-        "filesize:250",
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-    ]);
-    assert_eq!(run.stdout, b"1\n2\n");
 }
 
 #[test]

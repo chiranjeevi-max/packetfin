@@ -517,9 +517,10 @@ fn two_passes_report_a_capture_that_shrinks() {
     );
     let older = b"older capture";
     for (length, status, message, expected) in [
-        // In the file header and in the first packet.
+        // In the file header, in the first packet, and right after it.
         (10, 3, "malformed", Some(&older[..])),
         (100, 14, "in the middle", capture.get(..24)),
+        (110, 14, "shorter", capture.get(..110)),
     ] {
         must(std::fs::write(&path, &capture), "write capture");
         must(std::fs::write(&written, older), "write older output");

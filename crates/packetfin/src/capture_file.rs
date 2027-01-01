@@ -140,7 +140,8 @@ impl Recording {
             return self.error.take().map_or(Ok(None), Err);
         };
         self.events = left;
-        reader.next_event()
+        let event = reader.next_event()?;
+        event.map(Some).ok_or(CaptureError::Shortened)
     }
 }
 

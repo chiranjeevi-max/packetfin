@@ -824,7 +824,7 @@ fn run_report(report: Report) -> i32 {
 /// Map a capture-reader error to its exit status.
 fn capture_exit_code(error: &CaptureError) -> i32 {
     match error {
-        CaptureError::Truncated | CaptureError::FrameTooLarge => 14,
+        CaptureError::Truncated | CaptureError::Shortened | CaptureError::FrameTooLarge => 14,
         CaptureError::Io(_)
         | CaptureError::Unrecognized
         | CaptureError::Malformed(_)

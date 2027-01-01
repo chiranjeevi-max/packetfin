@@ -6,9 +6,8 @@ use std::io::{self, BufWriter, Read, Write};
 
 use packetfin_core::capture::{
     CaptureEvent, CaptureReader, CaptureWriter, Compression, Frame, InterfaceInfo, InterfaceOption,
-    MAX_FRAME_SIZE, MAX_PACKET_SIZE, OutputFormat, PacketOption, PacketOptions, PacketRecord,
-    Resolution, SectionInfo, SectionOption, Timestamp, TimestampResolution, WriteError,
-    WriterOptions,
+    MAX_FRAME_SIZE, OutputFormat, PacketOption, PacketOptions, PacketRecord, Resolution,
+    SectionInfo, SectionOption, Timestamp, TimestampResolution, WriteError, WriterOptions,
 };
 use packetfin_testkit::pcapng;
 use packetfin_testkit::{
@@ -411,41 +410,50 @@ fn obsolete_packets_gain_a_drop_count_and_simple_packets_stay_simple() -> Result
 }
 
 #[test]
-fn large_simple_packets_round_trip_with_an_unlimited_snapshot() -> Result<(), String> {
-    for length in [MAX_PACKET_SIZE + 1, 1 << 20, MAX_FRAME_SIZE] {
-        let mut file = pcapng::PcapNg::new(ByteOrder::Little);
-        file.add_interface(pcapng::Interface {
-            snap_len: 0,
-            ..pcapng::Interface::ethernet()
-        })?;
-        file.add_simple_packet(pcapng::SimplePacket::new(vec![0xaa; length]))?;
-        let output = rewrite(&file.to_bytes()?, OutputFormat::PcapNg)?;
-        let packets = frames(&output)?;
-        let [packet] = packets.as_slice() else {
-            return Err("expected one simple packet".to_string());
-        };
-        assert_eq!(packet.timestamp, None);
-        assert_eq!(packet.captured.len(), length);
-        assert!(packet.captured.iter().all(|byte| *byte == 0xaa));
-    }
+fn a_full_size_simple_packet_round_trips_with_an_unlimited_snapshot() -> Result<(), String> {
+    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
+    file.add_interface(pcapng::Interface {
+        snap_len: 0,
+        ..pcapng::Interface::ethernet()
+    })?;
+    file.add_simple_packet(pcapng::SimplePacket::new(vec![0xaa; MAX_FRAME_SIZE]))?;
+    let packets = frames(&rewrite(&file.to_bytes()?, OutputFormat::PcapNg)?)?;
+    let [packet] = packets.as_slice() else {
+        return Err("expected one simple packet".to_string());
+    };
+    assert_eq!(packet.timestamp, None);
+    assert!(packet.captured == vec![0xaa; MAX_FRAME_SIZE]);
     Ok(())
 }
 
 #[test]
-fn a_converted_drop_count_fits_after_a_full_option_list() -> Result<(), String> {
-    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
-    let interface = file.add_interface(pcapng::Interface::ethernet())?;
-    let mut packet = pcapng::ObsoletePacket::new(interface, BuilderTimestamp::new(1, 0), [0; 4])
-        .with_drop_count(7);
-    for _ in 0..4096 {
-        packet = packet.with_raw_option(1, b"x");
+fn obsolete_packets_convert_at_every_limit() -> Result<(), String> {
+    for (length, comments, drops, expected) in [
+        (MAX_FRAME_SIZE, 0, 7, Some(7)),
+        (4, 4096, 7, Some(7)),
+        // The value reserved for "not available" (Appendix A).
+        (4, 0, u16::MAX, None),
+    ] {
+        let mut file = pcapng::PcapNg::new(ByteOrder::Big);
+        let interface = file.add_interface(pcapng::Interface {
+            snap_len: 0,
+            ..pcapng::Interface::ethernet()
+        })?;
+        let time = BuilderTimestamp::new(1, 0);
+        let mut packet =
+            pcapng::ObsoletePacket::new(interface, time, vec![0xaa; length]).with_drop_count(drops);
+        for _ in 0..comments {
+            packet = packet.with_raw_option(1, b"x");
+        }
+        file.add_obsolete_packet(packet)?;
+        let packets = frames(&rewrite(&file.to_bytes()?, OutputFormat::PcapNg)?)?;
+        let [packet] = packets.as_slice() else {
+            return Err("expected one packet".to_string());
+        };
+        assert!(packet.captured == vec![0xaa; length]);
+        assert_eq!(packet.comments.len(), comments);
+        assert_eq!(packet.options.drop_count(), expected);
     }
-    file.add_obsolete_packet(packet)?;
-    let output = rewrite(&file.to_bytes()?, OutputFormat::PcapNg)?;
-    let packets = frames(&output)?;
-    let frame = packets.first().ok_or("missing packet")?;
-    assert_eq!(frame.comments.len(), 4096);
-    assert_eq!(frame.options.drop_count(), Some(7));
     Ok(())
 }
 
@@ -457,27 +465,28 @@ fn full_enhanced_packet_leaves_room_for_the_option_terminator() -> Result<(), St
         ..pcapng::Interface::ethernet()
     })?;
     for (length, comment, expected) in [
-        (MAX_FRAME_SIZE - 8, *b"edge", "edge"),
-        (MAX_FRAME_SIZE - 16, [0xff; 4], "����"),
-        (MAX_FRAME_SIZE - 8, [0xff; 4], "????"),
-        (MAX_FRAME_SIZE - 4, *b"edge", ""),
+        (MAX_FRAME_SIZE, b"12345678".as_slice(), Some("12345678")),
+        (MAX_FRAME_SIZE, b"123456789012", None),
+        // U+FFFD takes three bytes, and a full block has no room for it.
+        (MAX_FRAME_SIZE - 4, &[0xff; 4], Some("����")),
+        (MAX_FRAME_SIZE, &[0xff; 4], Some("????")),
     ] {
+        let captured = u32::try_from(length).map_err(|e| e.to_string())?;
+        let comment_len = u32::try_from(comment.len()).map_err(|e| e.to_string())?;
+        let total = 32 + captured + 4 + comment_len;
         let mut input = file.to_bytes()?;
-        let total = u32::try_from(length + 40).map_err(|e| e.to_string())?;
-        let captured = total - 40;
         for word in [6, total, 0, 0, 0, captured, captured] {
             input.extend_from_slice(&word.to_le_bytes());
         }
         input.resize(input.len() + length, 0xaa);
-        input.extend_from_slice(&[1, 0, 4, 0]);
-        input.extend_from_slice(&comment);
+        input.extend_from_slice(&(1 | comment_len << 16).to_le_bytes());
+        input.extend_from_slice(comment);
         input.extend_from_slice(&total.to_le_bytes());
-        if length + 8 > MAX_FRAME_SIZE {
+        let Some(expected) = expected else {
             assert!(frames(&input).is_err());
             continue;
-        }
-        let output = rewrite(&input, OutputFormat::PcapNg)?;
-        let packets = frames(&output)?;
+        };
+        let packets = frames(&rewrite(&input, OutputFormat::PcapNg)?)?;
         let [packet] = packets.as_slice() else {
             return Err("expected one enhanced packet".to_string());
         };

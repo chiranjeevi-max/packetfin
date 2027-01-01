@@ -43,6 +43,8 @@ const OPT_EPB_PACKETID: u16 = 5;
 const OPT_EPB_QUEUE: u16 = 6;
 const OPT_EPB_VERDICT: u16 = 7;
 const DROP_COUNT_SIZE: usize = 4 + 8;
+/// Block framing, the fixed packet fields and an end-of-options marker.
+const PACKET_OVERHEAD: usize = 12 + 20 + 4;
 
 const MIN_SECTION_LENGTH: u32 = 28;
 const MAX_OPTION_ENTRIES: usize = 4096;
@@ -239,8 +241,8 @@ fn parse_byte_order(byte_order: [u8; 4]) -> Result<Endian, CaptureError> {
 pub(super) fn block_limit(block_type: u32) -> usize {
     match block_type {
         SPB_TYPE => MAX_FRAME_SIZE + 16,
-        OPB_TYPE => MAX_FRAME_SIZE + 32 + 4,
-        EPB_TYPE => MAX_FRAME_SIZE + 32 + 4 + DROP_COUNT_SIZE,
+        OPB_TYPE => MAX_FRAME_SIZE + PACKET_OVERHEAD,
+        EPB_TYPE => MAX_FRAME_SIZE + PACKET_OVERHEAD + DROP_COUNT_SIZE,
         _ => MAX_FRAME_SIZE,
     }
 }
@@ -437,7 +439,10 @@ fn parse_packet(
     let endian = state.endian;
     let mut cursor = Cursor::new(fields);
     let (interface_id, drop_count) = if block_type == OPB_TYPE {
-        (u32::from(cursor.u16(endian)?), Some(cursor.u16(endian)?))
+        let interface_id = u32::from(cursor.u16(endian)?);
+        // 0xFFFF is reserved for "not available" (Appendix A).
+        let drop_count = Some(cursor.u16(endian)?).filter(|count| *count != u16::MAX);
+        (interface_id, drop_count)
     } else {
         (cursor.u32(endian)?, None)
     };
@@ -457,15 +462,7 @@ fn parse_packet(
         .iter()
         .map(|(_, v)| 4 + v.len().next_multiple_of(4))
         .sum::<usize>();
-    let mut budget = MAX_FRAME_SIZE - padded;
-    if block_type == EPB_TYPE
-        && raw
-            .iter()
-            .any(|(code, value)| *code == OPT_EPB_DROPCOUNT && value.len() == 8)
-    {
-        budget += DROP_COUNT_SIZE;
-    }
-    let spare = budget
+    let spare = (block_limit(block_type) - PACKET_OVERHEAD - padded)
         .checked_sub(options_len)
         .ok_or(CaptureError::LimitExceeded("pcapng block length"))?;
     let mut options = packet_options(&raw, endian, spare);
@@ -756,7 +753,8 @@ fn parse_options<'a>(
     block_type: u32,
 ) -> Result<Vec<(u16, &'a [u8])>, CaptureError> {
     let mut options = Vec::new();
-    let mut limit = MAX_OPTION_ENTRIES;
+    // A converted obsolete block can carry its drop count on top (Appendix A).
+    let limit = MAX_OPTION_ENTRIES + usize::from(block_type == EPB_TYPE);
     while cursor.remaining() >= 4 {
         let code = cursor.u16(endian)?;
         let length = cursor.u16(endian)?;
@@ -767,11 +765,6 @@ fn parse_options<'a>(
                 ));
             }
             return Ok(options);
-        }
-        // An obsolete block can already have the maximum number of options
-        // before its fixed counter becomes an epb_dropcount (Appendix A).
-        if block_type == EPB_TYPE && code == OPT_EPB_DROPCOUNT && length == 8 {
-            limit = MAX_OPTION_ENTRIES + 1;
         }
         if options.len() >= limit {
             return Err(CaptureError::LimitExceeded("pcapng options per block"));

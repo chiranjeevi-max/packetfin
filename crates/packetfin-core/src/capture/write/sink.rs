@@ -83,7 +83,6 @@ impl<W: Write> Output<W> {
         };
         let mut slices = parts.map(io::IoSlice::new);
         let mut remaining = slices.as_mut_slice();
-        io::IoSlice::advance_slices(&mut remaining, 0);
         while !remaining.is_empty() {
             match writer.write_vectored(remaining) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),

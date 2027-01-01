@@ -1922,7 +1922,12 @@ const ETHERNET_UDP_CASE_SPECS: &[CaseSpec] = &[
     },
     CaseSpec {
         id: "ek-x-extents",
-        suite: Suite::EkExtents(&[("eth_raw", 14), ("ip_raw", 20), ("udp_raw", 8)]),
+        suite: Suite::EkExtents(&[
+            ("eth_raw", 14),
+            ("ip_raw", 20),
+            ("ip_ip_version_raw", 1),
+            ("udp_raw", 8),
+        ]),
         args: &["-n", "-x", "-T", "ek", "-c", "1", "-r", "{fixture}"],
     },
 ];

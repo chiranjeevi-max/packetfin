@@ -1,11 +1,16 @@
 //! Registry, tree, formatting and Ethernet decoding tests.
 
-use packetfin_core::capture::{Frame, Timestamp};
-use packetfin_core::decode::{MAX_DECODE_DEPTH, decode_frame};
+use std::fs::File;
+use std::io::BufReader;
+
+use packetfin_core::DecodeSession;
+use packetfin_core::capture::{CaptureReader, Frame, Timestamp};
+use packetfin_core::decode::{DecodeOptions, MAX_DECODE_DEPTH, decode_frame};
 use packetfin_core::fields::{self, Display};
 use packetfin_core::tree::{
     ExpertInfo, Field, FieldSelection, Group, Node, Range, Severity, Value,
 };
+use packetfin_testkit::{fixtures, golden};
 
 const DESTINATION_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
 const SOURCE_IPV6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -155,6 +160,32 @@ fn every_field_is_found_by_its_abbreviation() {
     for unknown in ["", "eth", "frame.bogus"] {
         assert!(fields::field_by_abbrev(unknown).is_none(), "{unknown:?}");
     }
+}
+
+#[test]
+fn a_packet_is_malformed_only_where_an_expert_says_why() -> std::io::Result<()> {
+    for fixture in fixtures::all() {
+        let file = File::open(golden::fixtures_dir().join(fixture.file_name()))?;
+        // Key logs and damaged file headers hold no frames.
+        let Ok(mut reader) = CaptureReader::new(BufReader::new(file)) else {
+            continue;
+        };
+        let mut session = DecodeSession::new(DecodeOptions::default());
+        // One fixture holds over a million frames of the same kind.
+        for _ in 0..1_000 {
+            let Ok(Some(frame)) = reader.next_frame() else {
+                break;
+            };
+            let packet = session.decode(&frame);
+            assert!(
+                !packet.malformed || packet.tree.has_expert(Group::Malformed),
+                "{} frame {}",
+                fixture.name,
+                frame.number
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -502,6 +533,31 @@ fn ipv4_prefix() -> Vec<u8> {
         0x45, 0x00, 0x00, 0x14, 0x1c, 0x46, 0x40, 0x00, 0x40, 0xfd, 0x31, 0x70, 0xc0, 0x00, 0x02,
         0x01, 0xc6, 0x33, 0x64, 0x02,
     ]
+}
+
+#[test]
+fn snap_header_fields_have_exact_ranges() {
+    let mut llc = vec![0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00];
+    llc.extend_from_slice(&ipv4_prefix());
+    let packet = decode_frame(&link_frame(1, ethernet_8023(28, &llc)));
+    for (abbrev, offset, length) in [
+        ("eth.len", 12, 2),
+        ("llc.dsap", 14, 1),
+        ("llc.ssap", 15, 1),
+        ("llc.control", 16, 1),
+        ("llc.oui", 17, 3),
+        ("llc.type", 20, 2),
+    ] {
+        let field = packet
+            .tree
+            .fields()
+            .find(|field| field.def.abbrev == abbrev);
+        assert_eq!(
+            field.map(|field| field.range),
+            Some(Range::new(offset, length)),
+            "{abbrev}"
+        );
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@
 use packetfin_core::capture::{Frame, Timestamp};
 use packetfin_core::decode::{DecodeOptions, Packet};
 use packetfin_core::state::{DEFAULT_STATE_BUDGET, DecodeSession};
-use packetfin_core::tree::Value;
+use packetfin_core::tree::{ExpertInfo, Group, Severity, Value};
 
 const SOURCE_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 const DESTINATION_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
@@ -285,6 +285,30 @@ fn ipv6_fragments_reassemble_and_atomic_fragments_decode_directly() {
             .is_some_and(|packet| protocol(packet, "udp").is_some()),
         "an atomic fragment decodes its next header directly"
     );
+}
+
+#[test]
+fn a_misaligned_non_final_fragment_is_a_sequence_warning() {
+    let data = [0x44; 79];
+    for (name, header, bytes) in [
+        ("IPv4", "ip", ethernet(0x0800, &ipv4(1, 0x2000, &data))),
+        (
+            "IPv6",
+            "ipv6.fraghdr",
+            ethernet(0x86dd, &ipv6_fragment(1, 0, true, &data)),
+        ),
+    ] {
+        let mut session = DecodeSession::new(DecodeOptions::default());
+        let packet = session.decode(&frame(1, bytes));
+        assert_eq!(
+            protocol(&packet, header).map(|node| &node.experts),
+            Some(&vec![ExpertInfo {
+                severity: Severity::Warning,
+                group: Group::Sequence,
+                message: format!("{name} non-final fragment is not a multiple of 8 octets"),
+            }])
+        );
+    }
 }
 
 #[test]

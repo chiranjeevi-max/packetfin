@@ -297,6 +297,16 @@ fn extension_and_quote_raw_extents_exclude_transport() {
 }
 
 #[test]
+fn json_lists_every_quoted_layer() {
+    let run = run(&fixture_json_args(
+        fixture("icmp-quote-ipv6-ext"),
+        &["-j", "icmp", "-c", "1"],
+    ));
+    // The ICMP layer quotes IPv6 first, then UDP.
+    assert!(String::from_utf8_lossy(&run.stdout).contains("\"udp\": {"));
+}
+
+#[test]
 fn masked_raw_spans_use_storage_windows() {
     let ip = run(&[
         OsString::from("-n"),

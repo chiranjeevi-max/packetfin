@@ -5,7 +5,7 @@ use packetfin_core::capture::{Frame, Timestamp};
 use packetfin_core::decode::{
     DecodeOptions, NetworkContext, Preferences, decode_frame, decode_frame_with_options,
 };
-use packetfin_core::tree::{Group, Value};
+use packetfin_core::tree::{Group, Range, Value};
 
 const DESTINATION_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
 const SOURCE_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
@@ -302,6 +302,23 @@ fn udp_length_boundaries() {
     let no_payload = udp(4, 12_345, 9_999, PAYLOAD, 8, None);
     let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(17, 0x4000, &no_payload))));
     assert!(values(&packet, "udp.payload").is_empty());
+}
+
+#[test]
+fn tcp_sequence_and_header_length_have_exact_ranges() {
+    let segment = tcp(4, TcpFields::default());
+    let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(6, 0x4000, &segment))));
+    for (abbrev, offset, length) in [("tcp.seq", 38, 4), ("tcp.hdr_len", 46, 1)] {
+        let field = packet
+            .tree
+            .fields()
+            .find(|field| field.def.abbrev == abbrev);
+        assert_eq!(
+            field.map(|field| field.range),
+            Some(Range::new(offset, length)),
+            "{abbrev}"
+        );
+    }
 }
 
 #[test]

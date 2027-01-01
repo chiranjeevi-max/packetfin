@@ -1220,6 +1220,27 @@ mod tests {
     }
 
     #[test]
+    fn a_handshake_within_one_timestamp_has_no_initial_rtt() {
+        let mut state = TcpAnalysisState::default();
+        let syn_ack = TcpObservation {
+            syn: true,
+            ..ack(1, 5_000, 1_001)
+        };
+        for observation in [syn(0, 1_000), syn_ack, ack(0, 1_001, 5_001)] {
+            let outcome = state.observe(observation, options(), 0, 1, false);
+            assert_eq!(outcome.analysis.initial_rtt_ns, None);
+        }
+    }
+
+    #[test]
+    fn elapsed_time_counts_whole_seconds() {
+        assert_eq!(
+            elapsed(Some(time(3, 5)), Some(time(1, 9))),
+            Some(1_999_999_996)
+        );
+    }
+
+    #[test]
     fn an_out_of_order_segment_uses_the_irtt_threshold() {
         let mut state = TcpAnalysisState::default();
         let options = options();

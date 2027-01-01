@@ -344,8 +344,8 @@ fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
             (&mixed, &["--compress", "gzip"], 9),
             (large, &[], 15),
             (late, &["-Y", "frame.number == 2"], 9),
-            // The first pass fails, and closing the output must not write to it.
-            (cut, &["-2"], 14),
+            // The second pass fails before it can report the cut.
+            (cut, &["-2"], 9),
         ] {
             let start = ["-n", "-r", input, "-F", "pcap", "-w", output];
             let run = invoke(&[&start, extra].concat());
@@ -1249,38 +1249,49 @@ fn two_pass_replays_from_the_initial_offset() -> Result<(), Box<dyn std::error::
 }
 
 #[test]
+fn two_passes_end_where_one_pass_ends() {
+    let directory = scratch("two-pass-end");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let output = directory.join("out.pcapng");
+    let output_text = must_some(output.to_str(), "utf-8 path");
+    let sections = must(fs::read(fixture("rewrite-sections.pcapng")), "fixture");
+    // A section and its interface follow the fifth and last packet.
+    let good = [sections, pcapng_shb(), pcapng_idb_named(1, "late")].concat();
+    let cut = [&good[..], &pcapng_partial_epb()].concat();
+    // No block is 5 bytes long.
+    let start = [pcapng_shb_commented("hello"), pcapng_idb_named(1, "ethX")];
+    let broken = [&start.concat()[..], &[6, 0, 0, 0, 5, 0, 0, 0]].concat();
+    for (name, bytes, status) in [("good", good, 0), ("cut", cut, 14), ("broken", broken, 3)] {
+        let input = write_capture(&directory, name, &bytes);
+        let input = must_some(input.to_str(), "utf-8 path");
+        let read = |options: &[&str]| {
+            let _ = fs::remove_file(&output);
+            let start = ["-n", "-r", input, "-w", output_text, "-T", "json"];
+            let run = invoke(&[&start, options].concat());
+            let written = fs::read(&output).ok();
+            (run.status.code(), run.stdout, run.stderr, written)
+        };
+        assert_eq!(read(&[]).0, Some(status), "{name}");
+        let first = "frame.number == 1";
+        for (one, two) in [
+            (&["-z", "io,phs"][..], &["-2", "-z", "io,phs"][..]),
+            // Only packets that are not selected are past the size limit.
+            (&["-Y", first], &["-2", "-R", first, "-a", "filesize:300"]),
+            // This limit ends a run before the late blocks and the cut.
+            (&["-a", "packets:5"], &["-2", "-a", "packets:5"]),
+        ] {
+            assert!(read(two) == read(one), "{name} {two:?}");
+        }
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn two_pass_preserves_metadata_seen_before_a_pass_one_error() {
     let directory = scratch("metadata-error");
     must(fs::create_dir_all(&directory), "scratch directory");
-    let mut bytes = pcapng_shb_commented("hello");
-    bytes.extend_from_slice(&pcapng_idb_named(1, "ethX"));
-    bytes.extend_from_slice(&pcapng_partial_epb());
+    let bytes = [pcapng_shb(), pcapng_idb(1), pcapng_partial_epb()].concat();
     let input = write_capture(&directory, "trunc.pcapng", &bytes);
-    let pcapng = directory.join("out.pcapng");
-    let run = invoke(&[
-        "-n",
-        "-2",
-        "-r",
-        must_some(input.to_str(), "utf-8 path"),
-        "-w",
-        must_some(pcapng.to_str(), "utf-8 path"),
-    ]);
-    assert_eq!(
-        run.status.code(),
-        Some(14),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let written = must(fs::read(&pcapng), "read pcapng");
-    assert!(
-        written.windows(5).any(|window| window == b"hello"),
-        "SHB comment was dropped"
-    );
-    assert!(
-        written.windows(4).any(|window| window == b"ethX"),
-        "IDB name was dropped"
-    );
-
     let pcap = directory.join("out.pcap");
     let run = invoke(&[
         "-n",

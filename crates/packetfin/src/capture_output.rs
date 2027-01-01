@@ -84,16 +84,14 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
         mut session: Option<DecodeSession>,
         tls: PassTls<'_>,
         objects: ObjectExports,
-        mut capture: Option<WriterSession>,
+        capture: Option<WriterSession>,
         sink: S,
     ) -> Result<Self, i32> {
         objects.attach(session.as_mut());
         let tls_keys = match (&mut session, tls) {
             (Some(session), PassTls::Full { input }) => {
                 session.set_keylog(load_keylog(options.tls));
-                SessionKeys::attach(session, options.tls, input).inspect_err(|_| {
-                    let _ = finish_writer(&mut capture);
-                })?
+                SessionKeys::attach(session, options.tls, input)?
             }
             (Some(session), PassTls::Shared(keylog)) => {
                 session.set_keylog(keylog);
@@ -233,11 +231,7 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
     pub(super) fn abort(&mut self) -> Option<i32> {
         self.sink.abort(&mut self.stdout);
         let _ = self.stdout.flush();
-        let status = if self.session.is_some() {
-            self.render_statistics().err()
-        } else {
-            None
-        };
+        let status = self.render_statistics().err();
         let _ = finish_writer(&mut self.capture);
         status
     }
@@ -336,8 +330,8 @@ impl<W: io::Write> std::fmt::Write for FmtWriter<'_, W> {
     }
 }
 
-/// Finish capture writing, including on an error before the output pass.
-pub(super) fn finish_writer(capture: &mut Option<WriterSession>) -> Result<(), i32> {
+/// Finish capture writing and report a failure.
+fn finish_writer(capture: &mut Option<WriterSession>) -> Result<(), i32> {
     if let Some(capture) = capture {
         capture.finish().map_err(report_writer_failure)?;
     }

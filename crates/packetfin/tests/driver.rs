@@ -471,26 +471,91 @@ fn truncated_input_in_two_pass_mode_uses_the_truncation_status() {
     let directory = std::env::temp_dir().join(format!("packetfin-t25-{}", std::process::id()));
     must(std::fs::create_dir_all(&directory), "create temp dir");
     let path = directory.join("truncated.pcap");
-    let Some(truncated) = bytes.get(..30) else {
-        eprintln!("fixture is shorter than the truncation point");
-        std::process::exit(1);
-    };
-    must(std::fs::write(&path, truncated), "write truncated capture");
-    let run = run(&[
-        "-n",
-        "-2",
-        "-r",
-        must_some(path.to_str(), "input path"),
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-    ]);
+    for (length, expected) in [
+        (30, ""),
+        // The last packet, which is cut, answers the fifth.
+        (bytes.len() - 1, "1\t2\t\n2\t\t\n3\t4\t\n4\t\t\n5\t\t1\n"),
+    ] {
+        let Some(truncated) = bytes.get(..length) else {
+            eprintln!("fixture is shorter than the truncation point");
+            std::process::exit(1);
+        };
+        must(std::fs::write(&path, truncated), "write truncated capture");
+        let run = run(&[
+            "-n",
+            "-2",
+            "-r",
+            must_some(path.to_str(), "input path"),
+            "-T",
+            "fields",
+            "-e",
+            "frame.number",
+            "-e",
+            "dns.response_in",
+            "-e",
+            "dns.response_missing",
+        ]);
+        assert_eq!(run.status.code(), Some(14), "{length}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected, "{length}");
+        assert!(!run.stderr.is_empty(), "{length}");
+    }
     let _ = std::fs::remove_dir_all(&directory);
-    // A capture cut short mid-record exits 14 in both passes; the second
-    // pass must not retry or panic.
-    assert_eq!(run.status.code(), Some(14));
-    assert!(!run.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn two_passes_report_a_capture_that_shrinks() {
+    let directory = format!("packetfin-shrinks-{}", std::process::id());
+    let directory = std::env::temp_dir().join(directory);
+    must(std::fs::create_dir_all(&directory), "create directory");
+    let [path, keys, written] = ["in.pcap", "keys", "out.pcap"].map(|name| directory.join(name));
+    let mkfifo = Command::new("mkfifo").arg(&keys).status();
+    assert!(must(mkfifo, "mkfifo").success());
+    let capture = must(
+        std::fs::read(fixture_path("dns-pairs.pcap")),
+        "read fixture",
+    );
+    let older = b"older capture";
+    for (length, status, message, expected) in [
+        // In the file header and in the first packet.
+        (10, 3, "malformed", Some(&older[..])),
+        (100, 14, "in the middle", capture.get(..24)),
+    ] {
+        must(std::fs::write(&path, &capture), "write capture");
+        must(std::fs::write(&written, older), "write older output");
+        let objects = directory.join(format!("objects-{length}"));
+        let mut child = must(
+            Command::new(BIN)
+                .args(["-n", "-2", "-r"])
+                .arg(&path)
+                .args(["-F", "pcap", "-w"])
+                .arg(&written)
+                .args(["--export-objects", &format!("http,{}", objects.display())])
+                .arg("--export-tls-session-keys")
+                .arg(&keys)
+                .stderr(Stdio::piped())
+                .spawn(),
+            "run packetfin",
+        );
+        // The run makes this directory once the whole capture is in its
+        // buffer. The first pass then waits for a reader of the key pipe.
+        while !objects.exists() && must(child.try_wait(), "poll packetfin").is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        must(
+            std::fs::write(&path, capture.split_at(length).0),
+            "cut capture",
+        );
+        let reader = std::fs::File::options().read(true).write(true).open(&keys);
+        let _reader = must(reader, "open key pipe");
+        let output = must(child.wait_with_output(), "wait for packetfin");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(status), "{length}: {stderr}");
+        assert!(stderr.contains(message), "{length}: {stderr}");
+        let written = must(std::fs::read(&written), "read output");
+        assert_eq!(Some(&written[..]), expected, "{length}");
+    }
+    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[test]

@@ -630,7 +630,7 @@ fn export_refuses_to_overwrite_the_capture() {
     fs::write(&capture, &original).expect("capture");
     // The key export reads `-` as a file name, not as standard output.
     fs::hard_link(&capture, directory.join("-")).expect("hard link");
-    let written = directory.join("out.pcapng");
+    let objects = directory.join("objects");
     for keys in [
         capture.as_path(),
         Path::new("-"),
@@ -641,7 +641,7 @@ fn export_refuses_to_overwrite_the_capture() {
         let output = Command::new(BIN)
             .current_dir(&directory)
             .args([OsStr::new("-r"), capture.as_os_str()])
-            .args([OsStr::new("-w"), written.as_os_str()])
+            .args(["--export-objects", &format!("http,{}", objects.display())])
             .args([OsStr::new("--export-tls-session-keys"), keys.as_os_str()])
             .stdin(stdin.expect("open capture"))
             .output()
@@ -650,7 +650,7 @@ fn export_refuses_to_overwrite_the_capture() {
         assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert!(stderr.contains("same file"), "{stderr}");
         assert!(fs::read(&capture).expect("capture") == original);
-        assert!(!written.exists(), "refuse before creating other output");
+        assert!(!objects.exists(), "refuse before creating other output");
     }
     let _ = fs::remove_dir_all(&directory);
 }
@@ -679,7 +679,7 @@ fn export_checks_the_file_it_truncates() {
         assert_eq!(output.status.code(), Some(1), "{two_pass:?}: {stderr}");
         assert!(stderr.contains("same file"), "{two_pass:?}: {stderr}");
         assert!(fs::read(&capture).expect("capture") == original);
-        assert!(!fs::read(&written).expect("finished output").is_empty());
+        assert!(!written.exists(), "{two_pass:?}");
         fs::remove_dir(&objects).expect("directory made by the run");
     }
     let _ = fs::remove_dir_all(&directory);

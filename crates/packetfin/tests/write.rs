@@ -6,7 +6,7 @@
 //! documented normalisation of the SHB identity and name-resolution bodies.
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -291,6 +291,58 @@ fn a_zstd_capture_of_several_frames_reads_back_byte_for_byte() {
         must(fs::read(&again), "read-back capture") == plain,
         "the zstd capture read back differently"
     );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
+    let mixed = fixture("rewrite-mixed.pcapng");
+    let directory = scratch("nothing-written");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let mut bytes = must(fs::read(&mixed), "mixed capture");
+    bytes.truncate(bytes.len() - 1);
+    let cut = write_capture(&directory, "cut.pcapng", &bytes);
+    let cut = must_some(cut.to_str(), "utf-8 path");
+    #[cfg(unix)]
+    let link = |name: &str, target: &str| {
+        let link = directory.join(name);
+        must(std::os::unix::fs::symlink(target, &link), "link output");
+        link
+    };
+    let outputs = [
+        write_capture(&directory, "old.pcap", b"an earlier capture"),
+        write_capture(&directory, "empty.pcap", b""),
+        directory.join("new.pcap"),
+        #[cfg(unix)]
+        link("link.pcap", "old.pcap"),
+        #[cfg(unix)]
+        link("dangling.pcap", "new.pcap"),
+    ];
+    let state = || {
+        let mut entries: Vec<_> = must(fs::read_dir(&directory), "list outputs")
+            .flatten()
+            .map(|entry| entry.path())
+            .map(|path| (path.is_symlink(), fs::read(&path).ok(), path))
+            .collect();
+        entries.sort();
+        entries
+    };
+    let before = state();
+    for output in &outputs {
+        let output = must_some(output.to_str(), "utf-8 path");
+        for (input, extra, status) in [
+            (&*mixed, &[][..], 9),
+            // Dropping an unused gzip encoder writes an empty stream.
+            (&mixed, &["--compress", "gzip"], 9),
+            // The first pass fails, and closing the output must not write to it.
+            (cut, &["-2"], 14),
+        ] {
+            let start = ["-n", "-r", input, "-F", "pcap", "-w", output];
+            let run = invoke(&[&start, extra].concat());
+            assert_eq!(run.status.code(), Some(status), "{output} {extra:?}");
+            assert_eq!(state(), before, "{output} {extra:?}");
+        }
+    }
     let _ = fs::remove_dir_all(&directory);
 }
 
@@ -906,21 +958,26 @@ fn a_late_link_type_conflict_exits_fifteen_with_a_partial_file() {
     bytes.extend_from_slice(&pcapng_idb(101));
     bytes.extend_from_slice(&pcapng_epb(1, 1_700_000_001_000_000, &[0_u8; 40]));
     let input = write_capture(&directory, "late.pcapng", &bytes);
-    let output = directory.join("out.pcap");
-    let run = invoke(&[
-        "-n",
-        "-r",
-        must_some(input.to_str(), "utf-8 path"),
-        "-F",
-        "pcap",
-        "-w",
-        must_some(output.to_str(), "utf-8 path"),
-    ]);
-    // Packetfin's streaming writer opens pcap when the first interface is
-    // described and notices the second link type after writing frame one,
-    // so the run exits 15 with a partial file.
-    assert_eq!(run.status.code(), Some(15));
-    assert!(must(fs::metadata(&output), "stat output").len() > 24);
+    for name in ["out.pcap", "out.pcap.gz", "out.pcap.lz4", "out.pcap.zst"] {
+        let output = directory.join(name);
+        let output = must_some(output.to_str(), "utf-8 path");
+        let run = invoke(&[
+            "-n",
+            "-r",
+            must_some(input.to_str(), "utf-8 path"),
+            "-F",
+            "pcap",
+            "-w",
+            output,
+        ]);
+        // Packetfin's streaming writer opens pcap when the first interface is
+        // described and notices the second link type after writing frame one,
+        // so the run exits 15 with a partial file.
+        assert_eq!(run.status.code(), Some(15), "{name}");
+        let partial = invoke(&["-n", "-r", output]);
+        assert_eq!(partial.status.code(), Some(0), "{name}");
+        assert_eq!(partial.stdout.lines().count(), 1, "{name}");
+    }
     let _ = fs::remove_dir_all(&directory);
 }
 

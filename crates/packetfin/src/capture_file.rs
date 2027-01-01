@@ -50,7 +50,7 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
             return 3;
         }
     };
-    // Refuse before creating any other output; `claim_output` checks again.
+    // Refuse before creating any other output; `same_file` checks again.
     if let Some(keys) = &keys
         && names_input(keys, &file)
     {
@@ -364,7 +364,7 @@ fn drive_frames<S: PacketSink>(
     output.finish().err().unwrap_or(0)
 }
 
-/// Opening a FIFO can block before the handle check in `claim_output`.
+/// Opening a FIFO can block before the handle check in `same_file`.
 #[cfg(unix)]
 fn same_fifo(input: &Path, output: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;

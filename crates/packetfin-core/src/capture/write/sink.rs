@@ -33,6 +33,8 @@ pub enum Compression {
 pub(crate) const ZSTD_CHUNK: usize = 1024 * 1024;
 
 pub(crate) struct Output<W: Write> {
+    /// The destination before its first use.
+    unused: Option<(W, Compression)>,
     sink: Option<Sink<W>>,
     finished: Option<W>,
     logical_bytes: u64,
@@ -40,23 +42,33 @@ pub(crate) struct Output<W: Write> {
 
 impl<W: Write> Output<W> {
     pub(crate) fn new(inner: W, compression: Compression) -> Self {
-        let sink = match compression {
+        Self {
+            unused: Some((inner, compression)),
+            sink: None,
+            finished: None,
+            logical_bytes: 0,
+        }
+    }
+
+    /// Set up the sink on its first use. A gzip encoder ends its stream when
+    /// dropped, so an unused one would write to an output that was given up.
+    fn start(&mut self) {
+        let Some((inner, compression)) = self.unused.take() else {
+            return;
+        };
+        self.sink = Some(match compression {
             Compression::None => Sink::Plain(inner),
             Compression::Gzip => {
                 Sink::Gzip(GzBuilder::new().mtime(0).write(inner, GzipLevel::default()))
             }
             Compression::Lz4 => Sink::Lz4(FrameEncoder::new(inner)),
             Compression::Zstd => Sink::Zstd(ZstdFrames::new(inner)),
-        };
-        Self {
-            sink: Some(sink),
-            finished: None,
-            logical_bytes: 0,
-        }
+        });
     }
 
     /// Write uncompressed bytes and account for them.
     pub(crate) fn write_all(&mut self, bytes: &[u8]) -> Result<(), WriteError> {
+        self.start();
         let sink = self.sink.as_mut().ok_or(WriteError::Finished)?;
         match sink {
             Sink::Plain(inner) => inner.write_all(bytes),
@@ -75,6 +87,7 @@ impl<W: Write> Output<W> {
         &mut self,
         parts: [&[u8]; N],
     ) -> Result<(), WriteError> {
+        self.start();
         let Some(Sink::Plain(writer)) = self.sink.as_mut() else {
             for part in parts {
                 self.write_all(part)?;
@@ -104,6 +117,7 @@ impl<W: Write> Output<W> {
     /// Push already-written bytes to the underlying writer without ending the
     /// compression stream.
     pub(crate) fn flush(&mut self) -> Result<(), WriteError> {
+        self.start();
         let sink = self.sink.as_mut().ok_or(WriteError::Finished)?;
         match sink {
             Sink::Plain(inner) => inner.flush(),
@@ -116,6 +130,7 @@ impl<W: Write> Output<W> {
 
     /// Finish the compression stream and flush the underlying writer.
     pub(crate) fn finish(&mut self) -> Result<(), WriteError> {
+        self.start();
         let Some(sink) = self.sink.take() else {
             return Ok(());
         };

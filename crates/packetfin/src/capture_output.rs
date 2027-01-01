@@ -13,7 +13,7 @@ use packetfin_core::{
 use zeroize::Zeroize;
 
 use crate::cli::{ExportObjects, ExportProtocol, Input, TlsOptions};
-use crate::session::{SAME_FILE, WriteFailure, WriterSession, claim_output};
+use crate::session::{SAME_FILE, WriteFailure, WriterSession, same_file, truncate};
 use crate::{CaptureOptions, diagnostic, export};
 
 /// Format decoded packets and report which ones reached stdout.
@@ -468,11 +468,13 @@ fn open_tls_key_file(path: &Path, input: Option<&File>) -> Result<Option<File>, 
         options.mode(0o600);
     }
     let opened = options.open(path).and_then(|mut file| {
-        let claimed = match input {
-            Some(input) => claim_output(&mut file, input, true)?,
-            None => true,
-        };
-        Ok(claimed.then_some(file))
+        if let Some(input) = input {
+            if same_file(&file, input)? {
+                return Ok(None);
+            }
+            truncate(&mut file)?;
+        }
+        Ok(Some(file))
     });
     match opened {
         Ok(Some(file)) => {

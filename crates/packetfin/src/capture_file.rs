@@ -371,38 +371,39 @@ fn drive_frames<S: PacketSink>(
 fn same_fifo(input: &Path, output: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    fn metadata(path: &Path, output: bool) -> io::Result<std::fs::Metadata> {
-        if path == Path::new("-") {
-            let stream = if output {
-                duplicate_stdio(io::stdout())
-            } else {
-                duplicate_stdio(io::stdin())
-            };
-            return stream?.metadata();
-        }
-        // macOS stat(2) on /dev/fd/N reports the descriptor filesystem's
-        // device number and can mix in another process's file type. Opening it
-        // duplicates the descriptor without waiting on a peer.
-        #[cfg(target_os = "macos")]
-        if let Ok(fd) = path.canonicalize()
-            && fd.parent() == Some(Path::new("/dev/fd"))
-        {
-            return File::options()
-                .read(!output)
-                .write(output)
-                .open(path)?
-                .metadata();
-        }
-        std::fs::metadata(path)
-    }
-
     let identity = |path, output| {
-        metadata(path, output)
+        path_metadata(path, output)
             .ok()
             .filter(metadata_is_fifo)
             .map(|fifo| (fifo.dev(), fifo.ino()))
     };
     identity(input, false).is_some_and(|id| identity(output, true) == Some(id))
+}
+
+/// Look up an input or output path, where `-` is a standard stream.
+fn path_metadata(path: &Path, output: bool) -> io::Result<std::fs::Metadata> {
+    if path == Path::new("-") {
+        let stream = if output {
+            duplicate_stdio(io::stdout())
+        } else {
+            duplicate_stdio(io::stdin())
+        };
+        return stream?.metadata();
+    }
+    // macOS stat(2) on /dev/fd/N reports the descriptor filesystem's device
+    // number and can mix in another process's file type. Opening it duplicates
+    // the descriptor without waiting on a peer.
+    #[cfg(target_os = "macos")]
+    if let Ok(fd) = path.canonicalize()
+        && fd.parent() == Some(Path::new("/dev/fd"))
+    {
+        return File::options()
+            .read(!output)
+            .write(output)
+            .open(path)?
+            .metadata();
+    }
+    std::fs::metadata(path)
 }
 
 /// Whether `output` names the open capture `input`.
@@ -455,7 +456,7 @@ fn two_pass_input_status(read_file: &Path) -> Result<(), i32> {
         diagnostic(message);
         return Err(3);
     }
-    let metadata = match std::fs::metadata(read_file) {
+    let metadata = match path_metadata(read_file, false) {
         Ok(metadata) => metadata,
         Err(error) => {
             diagnostic(&format!("cannot open {}: {error}", read_file.display()));

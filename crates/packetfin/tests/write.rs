@@ -1129,11 +1129,14 @@ fn single_pass_rejects_fifo_aliases_before_reading() {
         fs::File::options().read(true).write(true).open(&fifo),
         "open FIFO",
     );
+    let copy = must(pipe.try_clone(), "clone FIFO");
     for (input, option, output, stdin) in [
         (input, "-w", output, Stdio::null()),
         // Only -r and -w read `-` as a stream.
         (input, "--export-tls-session-keys", "-", Stdio::null()),
         ("-", "-w", output, pipe.into()),
+        // On macOS, stat(2) gives this path another device number.
+        ("/dev/stdin", "-w", output, copy.into()),
     ] {
         let run = run_with_timeout(&["-n", "-r", input, option, output], &directory, stdin);
         assert_eq!(run.status.code(), Some(1), "{input} {option}");
@@ -1158,45 +1161,22 @@ fn two_pass_rejects_non_regular_and_fifo_inputs() {
     let output = directory.join("should-not-exist.pcapng");
     let fifo_text = must_some(fifo.to_str(), "utf-8 fifo path");
     let output_text = must_some(output.to_str(), "utf-8 output path");
-    let run = run_with_timeout(
-        &[
-            "-n",
-            "-2",
-            "-r",
-            fifo_text,
-            "-T",
-            "fields",
-            "-e",
-            "frame.number",
-            "-w",
-            output_text,
-        ],
-        &directory,
-        Stdio::null(),
-    );
-    assert_eq!(
-        run.status.code(),
-        Some(3),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert!(!output.exists(), "a rejected FIFO must not create output");
-
-    let run = run_with_timeout(
-        &[
-            "-n",
-            "-2",
-            "-r",
-            "/dev/null",
-            "-T",
-            "fields",
-            "-e",
-            "frame.number",
-        ],
-        &directory,
-        Stdio::null(),
-    );
-    assert_eq!(run.status.code(), Some(3));
+    for (input, stdin, reason) in [
+        (fifo_text, Stdio::null(), "pipe or FIFO"),
+        ("/dev/null", Stdio::null(), "special file"),
+        ("/dev/stdin", Stdio::piped(), "pipe or FIFO"),
+        ("/dev/stdin", Stdio::null(), "special file"),
+    ] {
+        let run = run_with_timeout(
+            &["-n", "-2", "-r", input, "-w", output_text],
+            &directory,
+            stdin,
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{input}: {stderr}");
+        assert!(stderr.contains(reason), "{input}: {stderr}");
+        assert!(!output.exists(), "{input} must not create output");
+    }
     let _ = fs::remove_dir_all(&directory);
 }
 
@@ -1214,21 +1194,23 @@ fn two_pass_replays_from_the_initial_offset() -> Result<(), Box<dyn std::error::
     let mut outer = pcap::Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
     outer.push(Timestamp::new(1, 0), inner)?;
     let path = write_capture(&directory, "nested.pcap", &outer.to_bytes()?);
-    let read = |flag: Option<&str>| -> std::io::Result<Vec<u8>> {
+    let read = |input: &str, flag: Option<&str>| -> std::io::Result<Vec<u8>> {
         let mut file = fs::File::open(&path)?;
         file.seek(std::io::SeekFrom::Start(24 + 16))?;
         let run = Command::new(BIN)
             .args(flag)
-            .args(["-n", "-r", "/dev/fd/0", "-w", "-"])
+            .args(["-n", "-r", input, "-w", "-"])
             .stdin(file)
             .output()?;
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success(), "{stderr}");
         Ok(run.stdout)
     };
-    let single = read(None)?;
+    let single = read("/dev/fd/0", None)?;
     assert!(!single.is_empty());
-    assert_eq!(read(Some("-2"))?, single);
+    for input in ["/dev/fd/0", "/dev/stdin"] {
+        assert_eq!(read(input, Some("-2"))?, single, "{input}");
+    }
     fs::remove_dir_all(directory)?;
     Ok(())
 }

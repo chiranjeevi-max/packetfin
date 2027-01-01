@@ -457,9 +457,10 @@ impl ObjectExports {
 /// Open `--export-tls-session-keys` output, truncating an existing file
 /// unless it is the capture being read.
 fn open_tls_key_file(path: &Path, input: Option<&File>) -> Result<Option<File>, i32> {
+    // macOS lstat(2) can report /dev/fd/N as a link while other processes
+    // look it up.
     #[cfg(unix)]
-    let symlink =
-        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    let symlink = std::fs::read_link(path).is_ok();
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(input.is_none());
     #[cfg(unix)]
@@ -479,10 +480,10 @@ fn open_tls_key_file(path: &Path, input: Option<&File>) -> Result<Option<File>, 
     match opened {
         Ok(Some(file)) => {
             #[cfg(unix)]
-            if !symlink {
+            if !symlink && file.metadata().is_ok_and(|metadata| metadata.is_file()) {
                 use std::os::unix::fs::PermissionsExt as _;
                 // Tighten a pre-existing regular file through its descriptor;
-                // never chmod a symlink target by path.
+                // never chmod a symlink target or a device such as /dev/null.
                 let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
             }
             Ok(Some(file))

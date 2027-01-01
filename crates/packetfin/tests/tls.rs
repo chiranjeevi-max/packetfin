@@ -580,61 +580,40 @@ fn export_truncates_an_existing_file() {
 
 #[cfg(unix)]
 #[test]
-fn export_file_is_private_and_does_not_chmod_a_symlink_target() {
+fn key_export_makes_only_a_regular_file_it_names_private() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     let directory = temp_path("export-mode");
     let capture = fixture("tls12-gcm.pcap");
-    let keylog = fixture("tls12-gcm-keys.log");
     let regular = directory.join("regular.log");
-    fs::write(&regular, b"PRESET\n").expect("preseed");
-    fs::set_permissions(&regular, fs::Permissions::from_mode(0o644)).expect("mode");
-    let args: Vec<OsString> = [
-        "-n",
-        "-r",
-        capture.to_string_lossy().as_ref(),
-        "-o",
-        &format!("tls.keylog_file:{}", keylog.display()),
-        "--export-tls-session-keys",
-        regular.to_string_lossy().as_ref(),
-    ]
-    .into_iter()
-    .map(OsString::from)
-    .collect();
-    let output = run(&args, &[], None);
-    assert!(output.status.success(), "status: {:?}", output.status);
-    let mode = fs::metadata(&regular)
-        .expect("metadata")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600, "regular export mode");
-
-    let victim = directory.join("victim.txt");
-    fs::write(&victim, b"ORIGINAL\n").expect("victim");
-    fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).expect("victim mode");
-    let link = directory.join("keys.log");
-    symlink(&victim, &link).expect("symlink");
-    let args: Vec<OsString> = [
-        "-n",
-        "-r",
-        capture.to_string_lossy().as_ref(),
-        "-o",
-        &format!("tls.keylog_file:{}", keylog.display()),
-        "--export-tls-session-keys",
-        link.to_string_lossy().as_ref(),
-    ]
-    .into_iter()
-    .map(OsString::from)
-    .collect();
-    let output = run(&args, &[], None);
-    assert!(output.status.success(), "status: {:?}", output.status);
-    let mode = fs::metadata(&victim)
-        .expect("metadata")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o644, "symlink target mode stays untouched");
+    fs::write(&regular, b"PRESET\n").expect("regular file");
+    let target = directory.join("target.txt");
+    fs::write(&target, b"ORIGINAL\n").expect("link target");
+    let link = directory.join("link.log");
+    symlink(&target, &link).expect("symlink");
+    let fifo = directory.join("keys.fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(status.success());
+    // The export would wait for a reader.
+    let reader = fs::File::options().read(true).write(true).open(&fifo);
+    let _reader = reader.expect("open FIFO");
+    for (keys, file, expected) in [
+        (&regular, &regular, 0o600),
+        (&link, &target, 0o644),
+        (&fifo, &fifo, 0o644),
+    ] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).expect("mode");
+        let args = [
+            OsStr::new("-r"),
+            capture.as_os_str(),
+            OsStr::new("--export-tls-session-keys"),
+            keys.as_os_str(),
+        ];
+        let output = run(&args.map(OsStr::to_os_string), &[], None);
+        assert!(output.status.success(), "{}", keys.display());
+        let mode = fs::metadata(file).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, expected, "{}", keys.display());
+    }
     let _ = fs::remove_dir_all(&directory);
 }
 

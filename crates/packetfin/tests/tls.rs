@@ -580,7 +580,7 @@ fn export_truncates_an_existing_file() {
 
 #[cfg(unix)]
 #[test]
-fn key_export_makes_only_a_regular_file_it_names_private() {
+fn key_export_makes_a_file_or_fifo_private_but_no_link_target_or_device() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     let directory = temp_path("export-mode");
@@ -597,12 +597,18 @@ fn key_export_makes_only_a_regular_file_it_names_private() {
     // The export would wait for a reader.
     let reader = fs::File::options().read(true).write(true).open(&fifo);
     let _reader = reader.expect("open FIFO");
+    for file in [&regular, &target, &fifo] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).expect("set mode");
+    }
+    let mode = |file: &Path| fs::metadata(file).expect("metadata").permissions().mode() & 0o777;
+    // Only root can change the mode of a device.
+    let device = PathBuf::from("/dev/null");
     for (keys, file, expected) in [
         (&regular, &regular, 0o600),
+        (&fifo, &fifo, 0o600),
         (&link, &target, 0o644),
-        (&fifo, &fifo, 0o644),
+        (&device, &device, mode(&device)),
     ] {
-        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).expect("mode");
         let args = [
             OsStr::new("-r"),
             capture.as_os_str(),
@@ -611,8 +617,7 @@ fn key_export_makes_only_a_regular_file_it_names_private() {
         ];
         let output = run(&args.map(OsStr::to_os_string), &[], None);
         assert!(output.status.success(), "{}", keys.display());
-        let mode = fs::metadata(file).expect("metadata").permissions().mode();
-        assert_eq!(mode & 0o777, expected, "{}", keys.display());
+        assert_eq!(mode(file), expected, "{}", keys.display());
     }
     let _ = fs::remove_dir_all(&directory);
 }

@@ -479,7 +479,7 @@ fn two_pass_input_status(read_file: &Path) -> Result<(), i32> {
 }
 
 #[cfg(unix)]
-fn metadata_is_fifo(metadata: &std::fs::Metadata) -> bool {
+pub(super) fn metadata_is_fifo(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::FileTypeExt;
 
     metadata.file_type().is_fifo()

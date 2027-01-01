@@ -12,6 +12,8 @@ use packetfin_core::{
 };
 use zeroize::Zeroize;
 
+#[cfg(unix)]
+use crate::capture_file::metadata_is_fifo;
 use crate::cli::{ExportObjects, ExportProtocol, Input, TlsOptions};
 use crate::session::{SAME_FILE, WriteFailure, WriterSession, same_file, truncate};
 use crate::{CaptureOptions, diagnostic, export};
@@ -480,10 +482,14 @@ fn open_tls_key_file(path: &Path, input: Option<&File>) -> Result<Option<File>, 
     match opened {
         Ok(Some(file)) => {
             #[cfg(unix)]
-            if !symlink && file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            if !symlink
+                && file
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.is_file() || metadata_is_fifo(&metadata))
+            {
                 use std::os::unix::fs::PermissionsExt as _;
-                // Tighten a pre-existing regular file through its descriptor;
-                // never chmod a symlink target or a device such as /dev/null.
+                // Any user who can open a FIFO could take the keys from it.
+                // Never chmod a symlink target or a device such as /dev/null.
                 let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
             }
             Ok(Some(file))

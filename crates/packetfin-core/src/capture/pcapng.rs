@@ -238,7 +238,7 @@ fn parse_byte_order(byte_order: [u8; 4]) -> Result<Endian, CaptureError> {
 /// Allow the fixed fields and an option terminator (draft-ietf-opsawg-pcapng
 /// §§3.5, 4.3–4.4). Rewriting an obsolete block (Appendix A) moves its
 /// fixed drop counter into an enhanced packet option.
-pub(super) fn block_limit(block_type: u32) -> usize {
+fn block_limit(block_type: u32) -> usize {
     match block_type {
         SPB_TYPE => MAX_FRAME_SIZE + 16,
         OPB_TYPE => MAX_FRAME_SIZE + PACKET_OVERHEAD,

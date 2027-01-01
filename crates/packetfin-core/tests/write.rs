@@ -427,6 +427,22 @@ fn a_full_size_simple_packet_round_trips_with_an_unlimited_snapshot() -> Result<
 }
 
 #[test]
+fn a_section_at_the_input_limit_can_grow_on_rewrite() -> Result<(), String> {
+    let mut comments = vec!["x".repeat(65_532); 255];
+    comments.push("x".repeat(65_500));
+    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
+    file.set_section_options(pcapng::SectionOptions {
+        comments,
+        ..pcapng::SectionOptions::default()
+    })?;
+    let input = file.to_bytes()?;
+    assert_eq!(input.len(), MAX_FRAME_SIZE);
+    // The rewrite adds the application option.
+    assert!(rewrite(&input, OutputFormat::PcapNg)?.len() > MAX_FRAME_SIZE);
+    Ok(())
+}
+
+#[test]
 fn obsolete_packets_convert_at_every_limit() -> Result<(), String> {
     for (length, comments, drops, expected) in [
         (MAX_FRAME_SIZE, 0, 7, Some(7)),

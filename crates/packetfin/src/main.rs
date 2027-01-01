@@ -198,7 +198,7 @@ fn drive_live<S: PacketSink>(
     );
     let mut output = match CaptureOutput::start(
         options,
-        Some(session),
+        session,
         PassTls::Full { input: None },
         ObjectExports::create(options.exports),
         writer_session,
@@ -237,8 +237,7 @@ fn drive_live<S: PacketSink>(
             Ok(Some(frame)) => {
                 captured = captured.saturating_add(1);
                 match output.process_frame(frame, captured, None) {
-                    Ok(Some(true)) => selected = selected.saturating_add(1),
-                    Ok(_) => {}
+                    Ok(matched) => selected = selected.saturating_add(u64::from(matched)),
                     Err(status) => return status,
                 }
             }

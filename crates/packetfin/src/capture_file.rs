@@ -242,37 +242,27 @@ fn drive_frames<S: PacketSink>(
 ) -> i32 {
     let (session, tls, objects, mut recording) = match pass {
         FilePass::Single(input) => (
-            Some(DecodeSession::with_pass(
+            DecodeSession::with_pass(
                 options.decode_options.clone(),
                 options.state_budget,
                 PassMode::One,
-            )),
+            ),
             PassTls::Full { input: Some(input) },
             ObjectExports::create(options.exports),
             None,
         ),
-        // A metadata-only replay still writes the capture headers. It has no
-        // packets to decode.
-        FilePass::Replay {
-            recording,
-            keylog,
-            objects,
-            ..
-        } if recording.selection.is_empty() => {
-            (None, PassTls::Shared(keylog), objects, Some(recording))
-        }
         FilePass::Replay {
             recording,
             annotations,
             keylog,
             objects,
         } => (
-            Some(DecodeSession::with_annotations(
+            DecodeSession::with_annotations(
                 options.decode_options.clone(),
                 options.state_budget,
                 annotations,
                 PassMode::Second,
-            )),
+            ),
             PassTls::Shared(keylog),
             objects,
             Some(recording),
@@ -335,8 +325,7 @@ fn drive_frames<S: PacketSink>(
             continue;
         }
         let matched = match output.process_frame(frame, next_number, selection) {
-            Ok(Some(matched)) => matched,
-            Ok(None) => continue,
+            Ok(matched) => matched,
             Err(status) => return status,
         };
         dissected_packets = next_number;

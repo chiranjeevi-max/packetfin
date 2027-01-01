@@ -308,6 +308,15 @@ fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
     let large = [pcapng_shb(), pcapng_idb(1), packet].concat();
     let large = write_capture(&directory, "large.pcapng", &large);
     let large = must_some(large.to_str(), "utf-8 path");
+    let late = [
+        pcapng_shb(),
+        pcapng_idb(1),
+        pcapng_epb(0, 0, &[0; 60]),
+        pcapng_idb(101),
+        pcapng_epb(1, 0, &[0; 40]),
+    ];
+    let late = write_capture(&directory, "late.pcapng", &late.concat());
+    let late = must_some(late.to_str(), "utf-8 path");
     let link = directory.join("link.pcap");
     #[cfg(unix)]
     must(std::os::unix::fs::symlink("old.pcap", &link), "link output");
@@ -334,8 +343,9 @@ fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
             // Dropping an unused gzip encoder writes an empty stream.
             (&mixed, &["--compress", "gzip"], 9),
             (large, &[], 15),
-            // The first pass fails, and closing the output must not write to it.
-            (cut, &["-2"], 14),
+            (late, &["-Y", "frame.number == 2"], 9),
+            // The refused output decides the status, not the cut.
+            (cut, &["-2"], 9),
         ] {
             let start = ["-n", "-r", input, "-F", "pcap", "-w", output];
             let run = invoke(&[&start, extra].concat());
@@ -910,34 +920,36 @@ fn run_with_timeout(args: &[&str], cwd: &Path, stdin: Stdio) -> Run {
 }
 
 #[test]
-fn a_late_link_type_conflict_exits_fifteen_with_a_partial_file() {
+fn classic_pcap_refuses_only_a_packet_of_another_link_type() {
     let directory = scratch("late-conflict");
     must(fs::create_dir_all(&directory), "scratch directory");
-    // The second interface description appears after the first packet, which
-    // is the only way a streaming writer can discover the conflict after it
-    // has opened the pcap output.
+    // The second link type is described after the first packet.
     let mut bytes = pcapng_shb();
     bytes.extend_from_slice(&pcapng_idb(1));
     bytes.extend_from_slice(&pcapng_epb(0, 1_700_000_000_000_000, &[0_u8; 60]));
     bytes.extend_from_slice(&pcapng_idb(101));
     bytes.extend_from_slice(&pcapng_epb(1, 1_700_000_001_000_000, &[0_u8; 40]));
+    bytes.extend_from_slice(&pcapng_epb(0, 1_700_000_002_000_000, &[0_u8; 60]));
     let input = write_capture(&directory, "late.pcapng", &bytes);
-    for name in ["out.pcap", "out.pcap.gz", "out.pcap.lz4", "out.pcap.zst"] {
+    let input = must_some(input.to_str(), "utf-8 path");
+    for (name, options, status) in [
+        ("out.pcap", &[][..], 15),
+        ("out.pcap.gz", &[], 15),
+        ("out.pcap.lz4", &[], 15),
+        ("out.pcap.zst", &[], 15),
+        // The interface is described before anything is written.
+        ("skipped.pcap", &["-Y", "frame.number == 3"], 0),
+        (
+            "nanoseconds.pcap",
+            &["-F", "nsecpcap", "-Y", "frame.number == 3"],
+            0,
+        ),
+    ] {
         let output = directory.join(name);
         let output = must_some(output.to_str(), "utf-8 path");
-        let run = invoke(&[
-            "-n",
-            "-r",
-            must_some(input.to_str(), "utf-8 path"),
-            "-F",
-            "pcap",
-            "-w",
-            output,
-        ]);
-        // Packetfin's streaming writer opens pcap when the first interface is
-        // described and notices the second link type after writing frame one,
-        // so the run exits 15 with a partial file.
-        assert_eq!(run.status.code(), Some(15), "{name}");
+        let start = ["-n", "-r", input, "-F", "pcap", "-w", output];
+        let run = invoke(&[&start, options].concat());
+        assert_eq!(run.status.code(), Some(status), "{name}");
         let partial = invoke(&["-n", "-r", output]);
         assert_eq!(partial.status.code(), Some(0), "{name}");
         assert_eq!(partial.stdout.lines().count(), 1, "{name}");
@@ -951,12 +963,13 @@ fn pcapng_source_autostop_uses_block_offsets() {
     let directory = scratch("filesize-pcapng");
     must(fs::create_dir_all(&directory), "scratch directory");
     let output = directory.join("out.pcapng");
+    // The block of the first packet starts right at the limit.
     let run = invoke(&[
         "-n",
         "-r",
         &capture,
         "-a",
-        "filesize:200",
+        "filesize:240",
         "-w",
         must_some(output.to_str(), "utf-8 path"),
     ]);
@@ -1237,38 +1250,63 @@ fn two_pass_replays_from_the_initial_offset() -> Result<(), Box<dyn std::error::
 }
 
 #[test]
+fn two_passes_end_where_one_pass_ends() {
+    let directory = scratch("two-pass-end");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let output = directory.join("out.pcapng");
+    let output_text = must_some(output.to_str(), "utf-8 path");
+    let sections = must(fs::read(fixture("rewrite-sections.pcapng")), "fixture");
+    // A section and its interface follow the fifth and last packet.
+    let good = [sections, pcapng_shb(), pcapng_idb_named(1, "late")].concat();
+    let cut = [&good[..], &pcapng_partial_epb()].concat();
+    let mut broken = pcapng_shb_commented("hello");
+    // No block is 5 bytes long. Without an interface, a pcap file is refused.
+    broken.extend([6, 0, 0, 0, 5, 0, 0, 0]);
+    for (name, bytes, status, pcap_status) in [
+        ("good", good, 0, 0),
+        ("cut", cut, 14, 14),
+        ("broken", broken, 3, 9),
+    ] {
+        let input = write_capture(&directory, name, &bytes);
+        let input = must_some(input.to_str(), "utf-8 path");
+        let read = |options: &[&str]| {
+            let _ = fs::remove_file(&output);
+            let start = ["-n", "-r", input, "-w", output_text, "-T", "json"];
+            let run = invoke(&[&start, options].concat());
+            let written = fs::read(&output).ok();
+            ((run.status.code(), run.stderr), (run.stdout, written))
+        };
+        let (ending, _) = read(&[]);
+        let first = "frame.number == 1";
+        for (one, two, status) in [
+            (&["-z", "io,phs"][..], &["-2", "-z", "io,phs"][..], status),
+            (&["-F", "pcap"], &["-2", "-F", "pcap"], pcap_status),
+            // Only packets that are not selected are past the size limit.
+            (
+                &["-Y", first],
+                &["-2", "-R", first, "-a", "filesize:300"],
+                status,
+            ),
+        ] {
+            let expected = read(one);
+            assert_eq!(expected.0.0, Some(status), "{name} {one:?}");
+            assert!(read(two) == expected, "{name} {two:?}");
+        }
+        // The output stops at this limit, before the late blocks and the cut.
+        // The first pass read on, so the run still has to report the damage.
+        let (_, limited) = read(&["-a", "packets:5"]);
+        let two = read(&["-2", "-a", "packets:5"]);
+        assert!(two == (ending, limited), "{name} {:?}", two.0);
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn two_pass_preserves_metadata_seen_before_a_pass_one_error() {
     let directory = scratch("metadata-error");
     must(fs::create_dir_all(&directory), "scratch directory");
-    let mut bytes = pcapng_shb_commented("hello");
-    bytes.extend_from_slice(&pcapng_idb_named(1, "ethX"));
-    bytes.extend_from_slice(&pcapng_partial_epb());
+    let bytes = [pcapng_shb(), pcapng_idb(1), pcapng_partial_epb()].concat();
     let input = write_capture(&directory, "trunc.pcapng", &bytes);
-    let pcapng = directory.join("out.pcapng");
-    let run = invoke(&[
-        "-n",
-        "-2",
-        "-r",
-        must_some(input.to_str(), "utf-8 path"),
-        "-w",
-        must_some(pcapng.to_str(), "utf-8 path"),
-    ]);
-    assert_eq!(
-        run.status.code(),
-        Some(14),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let written = must(fs::read(&pcapng), "read pcapng");
-    assert!(
-        written.windows(5).any(|window| window == b"hello"),
-        "SHB comment was dropped"
-    );
-    assert!(
-        written.windows(4).any(|window| window == b"ethX"),
-        "IDB name was dropped"
-    );
-
     let pcap = directory.join("out.pcap");
     let run = invoke(&[
         "-n",
@@ -1534,41 +1572,27 @@ fn two_pass_honours_the_autostop_packet_limit() {
 }
 
 #[test]
-fn two_pass_filesize_keeps_the_first_read_filter_match() {
-    let capture = fixture("rewrite-basic.pcap");
-    for limit in ["25", "100", "200"] {
-        let run = invoke(&[
-            "-n",
-            "-r",
-            &capture,
-            "-2",
-            "-R",
-            "tcp.flags.syn==0",
-            "-a",
-            &format!("filesize:{limit}"),
+fn two_pass_filesize_ends_at_a_selected_packet() {
+    let capture = fixture("dns-pairs.pcap");
+    for (filter, limit, expected) in [
+        // The first packet is past the limit and rejected.
+        ("dns.flags.response == 1", "filesize:24", "1\t\n"),
+        // So is the second. The answer to the third is never read.
+        ("dns.flags.response == 0", "filesize:100", "1\t2\n2\t\n"),
+    ] {
+        let fields = [
             "-T",
             "fields",
             "-e",
             "frame.number",
-        ]);
-        assert_eq!(run.status.code(), Some(0));
-        assert_eq!(run.stdout, b"1\n", "filesize:{limit}");
+            "-e",
+            "dns.response_in",
+        ];
+        let start = ["-n", "-r", &capture, "-2", "-R", filter, "-a", limit];
+        let run = invoke(&[&start[..], &fields].concat());
+        assert_eq!(run.status.code(), Some(0), "{limit}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected, "{limit}");
     }
-    let run = invoke(&[
-        "-n",
-        "-r",
-        &capture,
-        "-2",
-        "-R",
-        "tcp.flags.syn==0",
-        "-a",
-        "filesize:250",
-        "-T",
-        "fields",
-        "-e",
-        "frame.number",
-    ]);
-    assert_eq!(run.stdout, b"1\n2\n");
 }
 
 #[test]

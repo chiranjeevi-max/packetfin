@@ -63,7 +63,7 @@ pub(super) struct CaptureOutput<'a, S> {
     sink: S,
     statistics: StatsSet<'a>,
     tls_keys: Option<SessionKeys>,
-    session: Option<DecodeSession>,
+    session: DecodeSession,
     capture: Option<WriterSession>,
     reset: SessionReset,
 }
@@ -81,25 +81,22 @@ pub(super) enum PassTls<'a> {
 impl<'a, S: PacketSink> CaptureOutput<'a, S> {
     pub(super) fn start(
         options: &'a CaptureOptions<'a>,
-        mut session: Option<DecodeSession>,
+        mut session: DecodeSession,
         tls: PassTls<'_>,
         objects: ObjectExports,
-        mut capture: Option<WriterSession>,
+        capture: Option<WriterSession>,
         sink: S,
     ) -> Result<Self, i32> {
-        objects.attach(session.as_mut());
-        let tls_keys = match (&mut session, tls) {
-            (Some(session), PassTls::Full { input }) => {
+        objects.attach(&mut session);
+        let tls_keys = match tls {
+            PassTls::Full { input } => {
                 session.set_keylog(load_keylog(options.tls));
-                SessionKeys::attach(session, options.tls, input).inspect_err(|_| {
-                    let _ = finish_writer(&mut capture);
-                })?
+                SessionKeys::attach(&mut session, options.tls, input)?
             }
-            (Some(session), PassTls::Shared(keylog)) => {
+            PassTls::Shared(keylog) => {
                 session.set_keylog(keylog);
                 None
             }
-            (None, _) => None,
         };
         let mut statistics = StatsSet::new(options.stats);
         statistics.set_http_desegment(options.decode_options.preferences.tcp_desegment_tcp_streams);
@@ -125,12 +122,11 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
     }
 
     pub(super) fn add_capture_names(&mut self, names: Vec<(IpAddr, String)>) {
-        if let Some(session) = &mut self.session {
-            session.add_capture_names(names);
-        }
+        self.session.add_capture_names(names);
     }
 
-    pub(super) fn observe_metadata(&mut self, event: &CaptureEvent) -> Result<(), i32> {
+    /// Show an event to the capture writer. `process_frame` writes the frames.
+    pub(super) fn observe(&mut self, event: &CaptureEvent) -> Result<(), i32> {
         if let Some(capture) = &mut self.capture {
             capture.observe(event).map_err(report_writer_failure)?;
         }
@@ -139,24 +135,20 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
 
     /// Advance reassembly and the sink's time baselines during replay.
     pub(super) fn observe_skipped(&mut self, mut frame: Frame, number: u64) {
-        if let Some(session) = &mut self.session {
-            let file_number = frame.number;
-            frame.number = number;
-            let _ = session.decode_observation(&frame, file_number);
-            self.sink.observe_skipped(&frame);
-        }
+        let file_number = frame.number;
+        frame.number = number;
+        let _ = self.session.decode_observation(&frame, file_number);
+        self.sink.observe_skipped(&frame);
     }
 
-    /// Return the display-filter result, or `None` during a metadata-only replay.
+    /// Return the display-filter result.
     pub(super) fn process_frame(
         &mut self,
         mut frame: Frame,
         count: u64,
         renumber: Option<&RenumberMap>,
-    ) -> Result<Option<bool>, i32> {
-        let Some(session) = &mut self.session else {
-            return Ok(None);
-        };
+    ) -> Result<bool, i32> {
+        let session = &mut self.session;
         let file_number = frame.number;
         if renumber.is_some() {
             frame.number = count;
@@ -207,7 +199,7 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
         if !live && session.take_name_drop() {
             diagnostic("the name tables are full; some learned names were not retained");
         }
-        Ok(Some(matched))
+        Ok(matched)
     }
 
     pub(super) fn capture_should_stop(&self) -> bool {
@@ -228,17 +220,12 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
     }
 
     /// Close a partial document before rendering statistics after a read error.
-    /// A statistics write error takes precedence over the read error.
-    pub(super) fn abort(&mut self) -> Option<i32> {
+    /// A failed capture or statistics write takes precedence over the read error.
+    pub(super) fn abort(&mut self) -> Result<(), i32> {
         self.sink.abort(&mut self.stdout);
         let _ = self.stdout.flush();
-        let status = if self.session.is_some() {
-            self.render_statistics().err()
-        } else {
-            None
-        };
-        let _ = finish_writer(&mut self.capture);
-        status
+        let statistics = self.render_statistics();
+        finish_writer(&mut self.capture).and(statistics)
     }
 
     pub(super) fn finish(&mut self) -> Result<(), i32> {
@@ -335,8 +322,8 @@ impl<W: io::Write> std::fmt::Write for FmtWriter<'_, W> {
     }
 }
 
-/// Finish capture writing, including on an error before the output pass.
-pub(super) fn finish_writer(capture: &mut Option<WriterSession>) -> Result<(), i32> {
+/// Finish capture writing and report a failure.
+fn finish_writer(capture: &mut Option<WriterSession>) -> Result<(), i32> {
     if let Some(capture) = capture {
         capture.finish().map_err(report_writer_failure)?;
     }
@@ -433,13 +420,10 @@ impl ObjectExports {
         )
     }
 
-    /// Give the HTTP writer to the session that prints frames. A pass with
-    /// no frame to decode keeps only the directories.
-    fn attach(self, mut session: Option<&mut DecodeSession>) {
+    /// Give the HTTP writer to the session that prints frames.
+    fn attach(self, session: &mut DecodeSession) {
         for (protocol, writer) in self.0 {
-            if protocol == ExportProtocol::Http
-                && let Some(session) = session.as_deref_mut()
-            {
+            if protocol == ExportProtocol::Http {
                 session.set_object_sink(Box::new(writer));
             }
         }

@@ -108,6 +108,38 @@ fn an_unwritable_stdout_only_fails_a_packet_flush() -> io::Result<()> {
     Ok(())
 }
 
+/// A run that has met a cut reports it even if its output fails.
+#[test]
+fn a_failed_output_does_not_hide_a_cut() -> io::Result<()> {
+    let _guard = process_guard();
+    // Neither fits into the output buffer.
+    let tables = format!("-q {}", "-z io,phs ".repeat(400));
+    let fields = "-e frame.number ".repeat(6_000);
+    let header = format!("-2 -T fields -E header=y {fields}");
+    // This writer holds small output back until it is finished, after the tables.
+    let both = format!("{tables} -w - --compress zstd");
+    let mut runs = vec![
+        ("-2 -l -T fields -e frame.number", 16),
+        ("-2 -w -", 15),
+        (&tables, 16),
+        (&both, 15),
+    ];
+    if cfg!(unix) {
+        // Longer than a Windows command line can be.
+        runs.push((&header, 16));
+    }
+    for (options, status) in runs {
+        for (sink, stdout) in unwritable()? {
+            let args = format!("-r stats-truncated-read.pcap {options}");
+            let output = run(&args, Stdio::null(), stdout, Stdio::piped())?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(status), "{sink}: {stderr}");
+            assert!(stderr.contains("in the middle"), "{sink}: {stderr}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn frame_above_reader_limit_exits_fourteen() -> Result<(), Box<dyn Error>> {
     let _guard = process_guard();

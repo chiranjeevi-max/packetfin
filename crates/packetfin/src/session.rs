@@ -64,6 +64,7 @@ pub struct WriterSession {
     opened_at: Instant,
     ring_paths: VecDeque<PathBuf>,
     printname: Option<File>,
+    in_header: bool,
     metadata: Vec<CaptureEvent>,
     replay_metadata: bool,
     rotate_before_next: bool,
@@ -135,6 +136,7 @@ impl WriterSession {
             opened_at: Instant::now(),
             ring_paths: VecDeque::new(),
             printname: None,
+            in_header: true,
             metadata: Vec::new(),
             replay_metadata: !live && ring.rotates(),
             rotate_before_next: false,
@@ -168,10 +170,20 @@ impl WriterSession {
 
     /// Forward one metadata event to the current writer.
     ///
+    /// A frame is not written here. It only marks the end of the header.
+    ///
     /// The events are retained so a ring rotation can reproduce the section
     /// and interface descriptions in every file it opens.
     pub fn observe(&mut self, event: &CaptureEvent) -> Result<(), WriteFailure> {
-        if self.replay_metadata && !matches!(event, CaptureEvent::Frame(_)) {
+        if matches!(event, CaptureEvent::Frame(_)) {
+            self.in_header = false;
+            return Ok(());
+        }
+        // Classic pcap has no place for metadata after the first frame.
+        if !self.in_header && self.format != OutputFormat::PcapNg {
+            return Ok(());
+        }
+        if self.replay_metadata {
             self.metadata.push(event.clone());
         }
         let Some(writer) = &mut self.writer else {
@@ -196,6 +208,7 @@ impl WriterSession {
                 timestamp: frame.timestamp,
                 timestamp_units: frame.timestamp_units,
                 interface: frame.global_interface,
+                link_type: frame.link_type,
                 captured: &frame.captured,
                 original_len: frame.original_len,
                 options: &frame.options,
@@ -954,7 +967,7 @@ mod tests {
         let file = directory.join("live.pcap");
         let mut write = options(&file);
         write.format = OutputFormat::NsecPcap;
-        let interfaces = vec![live_interfaces().remove(0)];
+        let interfaces = vec![live_interfaces().remove(1)];
         let mut session = WriterSession::new_live(&write, &interfaces)
             .map_err(|failure| failure.message)?
             .ok_or("session missing")?;

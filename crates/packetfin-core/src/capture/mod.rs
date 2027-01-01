@@ -519,7 +519,8 @@ pub struct Frame {
 ///
 /// The variants map to process exit codes: [`Self::Unrecognized`],
 /// [`Self::Malformed`], [`Self::LimitExceeded`] and [`Self::Compressed`] are
-/// exit 3, and [`Self::Truncated`] and [`Self::FrameTooLarge`] are exit 14.
+/// exit 3, and [`Self::Truncated`], [`Self::Shortened`] and
+/// [`Self::FrameTooLarge`] are exit 14.
 /// [`Self::Io`] is reported by the caller.
 #[derive(Debug)]
 pub enum CaptureError {
@@ -529,6 +530,9 @@ pub enum CaptureError {
     Unrecognized,
     /// The stream ended after a valid header, inside a record or block body.
     Truncated,
+    /// The stream ended before a record or block that was read from it earlier.
+    /// The reader never returns this: only a caller that reads twice can tell.
+    Shortened,
     /// A pcap record declares more captured frame bytes than the reader
     /// supports. Such a file counts as damaged (exit 14).
     FrameTooLarge,
@@ -557,6 +561,9 @@ impl fmt::Display for CaptureError {
                     formatter,
                     "capture ended in the middle of a record or block"
                 )
+            }
+            Self::Shortened => {
+                write!(formatter, "capture became shorter while it was read")
             }
             Self::FrameTooLarge => {
                 write!(

@@ -459,16 +459,14 @@ impl Write for OutputFile {
 
 impl Drop for OutputFile {
     fn drop(&mut self) {
-        // Someone else may have written to the file or replaced it. Remove the
-        // file and not a link to it.
+        // Someone else may have written to the file, moved it or replaced it.
         if let Some(path) = &self.created
             && self
                 .file
                 .metadata()
                 .is_ok_and(|metadata| metadata.len() == 0)
-            && let Ok(path) = path.canonicalize()
             && let (Ok(Some(own)), Ok(Some(named))) =
-                (file_identity(&self.file), path_identity(&path))
+                (file_identity(&self.file), path_identity(path))
             && own == named
         {
             let _ = std::fs::remove_file(path);
@@ -525,17 +523,15 @@ fn create_output(
 }
 
 /// Open `path`, and tell whether that created the file.
+///
+/// Only an exclusive open proves it. That fails on a link, so a file created
+/// through a link counts as someone else's.
 fn open_or_create(path: &Path, options: &mut FsOpenOptions) -> io::Result<(File, bool)> {
-    match options.create_new(true).open(path) {
-        Ok(file) => Ok((file, true)),
-        Err(error) => {
-            // A link to a missing file exists too, but opening it creates the
-            // file it names.
-            let new = error.kind() == io::ErrorKind::AlreadyExists && !path.exists();
-            let file = options.create_new(false).create(true).open(path)?;
-            Ok((file, new))
-        }
+    if let Ok(file) = options.create_new(true).open(path) {
+        return Ok((file, true));
     }
+    let file = options.create_new(false).create(true).open(path)?;
+    Ok((file, false))
 }
 
 /// Whether two handles are open on the same regular file.
@@ -563,10 +559,10 @@ pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
 }
 
 /// Look the file up without opening it: a FIFO would wait for a writer, and
-/// the file may not be readable.
+/// the file may not be readable. A link is not the file it names.
 #[cfg(unix)]
 fn path_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
-    std::fs::metadata(path).map(|metadata| identity(&metadata))
+    std::fs::symlink_metadata(path).map(|metadata| identity(&metadata))
 }
 
 #[cfg(unix)]
@@ -592,8 +588,14 @@ pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
 fn path_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    // Ask for no access: the file may not be readable.
-    file_identity(&File::options().access_mode(0).open(path)?)
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    // Open a link itself. Ask for no access: the file may not be readable.
+    let file = File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    file_identity(&file)
 }
 
 #[cfg(unix)]
@@ -891,14 +893,21 @@ mod tests {
         let rename = |from, to| {
             fs::rename(directory.join(from), directory.join(to)).map_err(|error| error.to_string())
         };
+        let link = |target, name| {
+            std::os::unix::fs::symlink(target, directory.join(name))
+                .map_err(|error| error.to_string())
+        };
         let untouched = create("untouched")?;
         // A strict umask can leave the owner without read permission.
         let unreadable = create("unreadable")?;
         let write_only = fs::Permissions::from_mode(0o200);
         fs::set_permissions(directory.join("unreadable"), write_only)
             .map_err(|error| error.to_string())?;
-        // Someone else empties the output, fills it or puts a file or a FIFO in
-        // its place.
+        // The run can't prove that it created the file behind a link.
+        link("missing", "linked")?;
+        let linked = create("linked")?;
+        // Someone else empties the output, fills it or puts a file, a FIFO or a
+        // link in its place.
         let mut emptied = create("emptied")?;
         emptied
             .write_all(b"packets")
@@ -915,10 +924,15 @@ mod tests {
             .status();
         assert!(mkfifo.is_ok_and(|status| status.success()), "mkfifo");
         rename("fifo", "piped")?;
+        let moved = create("moved")?;
+        rename("moved", "elsewhere")?;
+        link("elsewhere", "moved")?;
         // Opening the FIFO would wait for a writer.
         let (done, cleaned) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            drop((untouched, unreadable, emptied, filled, replaced, piped));
+            drop((
+                untouched, unreadable, linked, emptied, filled, replaced, piped, moved,
+            ));
             done.send(())
         });
         let waited = cleaned.recv_timeout(std::time::Duration::from_secs(10));
@@ -926,10 +940,12 @@ mod tests {
         for (name, kept) in [
             ("untouched", false),
             ("unreadable", false),
+            ("linked", true),
             ("emptied", true),
             ("filled", true),
             ("replaced", true),
             ("piped", true),
+            ("moved", true),
         ] {
             assert_eq!(directory.join(name).exists(), kept, "{name}");
         }

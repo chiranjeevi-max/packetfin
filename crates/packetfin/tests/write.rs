@@ -308,20 +308,14 @@ fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
     let large = [pcapng_shb(), pcapng_idb(1), packet].concat();
     let large = write_capture(&directory, "large.pcapng", &large);
     let large = must_some(large.to_str(), "utf-8 path");
+    let link = directory.join("link.pcap");
     #[cfg(unix)]
-    let link = |name: &str, target: &str| {
-        let link = directory.join(name);
-        must(std::os::unix::fs::symlink(target, &link), "link output");
-        link
-    };
+    must(std::os::unix::fs::symlink("old.pcap", &link), "link output");
     let outputs = [
         write_capture(&directory, "old.pcap", b"an earlier capture"),
         write_capture(&directory, "empty.pcap", b""),
         directory.join("new.pcap"),
-        #[cfg(unix)]
-        link("link.pcap", "old.pcap"),
-        #[cfg(unix)]
-        link("dangling.pcap", "new.pcap"),
+        link,
     ];
     let state = || {
         let mut entries: Vec<_> = must(fs::read_dir(&directory), "list outputs")

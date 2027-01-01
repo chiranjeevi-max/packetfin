@@ -371,33 +371,37 @@ fn drive_frames<S: PacketSink>(
 fn same_fifo(input: &Path, output: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    fn identity(path: &Path, output: bool) -> Option<(u64, u64)> {
-        let path = if path == Path::new("-") {
-            Path::new(if output { "/dev/stdout" } else { "/dev/stdin" })
-        } else {
-            path
-        };
-        let metadata = std::fs::metadata(path).ok()?;
-        if !metadata_is_fifo(&metadata) {
-            return None;
+    fn metadata(path: &Path, output: bool) -> io::Result<std::fs::Metadata> {
+        if path == Path::new("-") {
+            let stream = if output {
+                duplicate_stdio(io::stdout())
+            } else {
+                duplicate_stdio(io::stdin())
+            };
+            return stream?.metadata();
         }
-        // macOS stat(2) reports the descriptor filesystem's device number.
-        // Opening /dev/fd/N duplicates the descriptor without waiting on a peer.
+        // macOS stat(2) on /dev/fd/N reports the descriptor filesystem's
+        // device number and can mix in another process's file type. Opening it
+        // duplicates the descriptor without waiting on a peer.
         #[cfg(target_os = "macos")]
         if let Ok(fd) = path.canonicalize()
             && fd.parent() == Some(Path::new("/dev/fd"))
         {
-            let file = File::options()
+            return File::options()
                 .read(!output)
                 .write(output)
-                .open(path)
-                .ok()?;
-            let metadata = file.metadata().ok()?;
-            return Some((metadata.dev(), metadata.ino()));
+                .open(path)?
+                .metadata();
         }
-        Some((metadata.dev(), metadata.ino()))
+        std::fs::metadata(path)
     }
 
+    let identity = |path, output| {
+        metadata(path, output)
+            .ok()
+            .filter(metadata_is_fifo)
+            .map(|fifo| (fifo.dev(), fifo.ino()))
+    };
     identity(input, false).is_some_and(|id| identity(output, true) == Some(id))
 }
 
@@ -488,9 +492,12 @@ fn metadata_is_fifo(_: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Ask the descriptor: macOS stat(2) can report a wrong type for /dev/stdin.
 #[cfg(unix)]
 fn stdin_is_fifo() -> bool {
-    std::fs::metadata("/dev/stdin").is_ok_and(|metadata| metadata_is_fifo(&metadata))
+    duplicate_stdio(io::stdin())
+        .and_then(|stdin| stdin.metadata())
+        .is_ok_and(|metadata| metadata_is_fifo(&metadata))
 }
 
 #[cfg(not(unix))]

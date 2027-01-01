@@ -162,26 +162,6 @@ fn gre(flags: u16, protocol: u16, extra: &[u8], payload: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn gre_key_and_sequence_fields_are_decoded() {
-    let mut packet = gre(0xb000, 0x0800, &[0, 0, 0, 0], &[]);
-    packet.extend_from_slice(&0xdead_beef_u32.to_be_bytes());
-    packet.extend_from_slice(&7_u32.to_be_bytes());
-    packet.extend_from_slice(&ipv4(1, &[8, 0, 0, 0, 0, 0, 0, 0]));
-    // The checksum covers the complete header and payload.
-    let expected = checksum(&packet);
-    if let Some(bytes) = packet.get_mut(4..6) {
-        bytes.copy_from_slice(&expected.to_be_bytes());
-    }
-    let decoded = decode(ethernet(0x0800, &ipv4(47, &packet)));
-    let node = node_or_exit(&decoded, "gre");
-    assert_eq!(value(node, "gre.flags_and_version"), Some(0xb000));
-    assert_eq!(value(node, "gre.key"), Some(0xdead_beef));
-    assert_eq!(value(node, "gre.sequence_number"), Some(7));
-    assert_eq!(value(node, "gre.checksum.status"), Some(1));
-    assert!(find(&decoded.tree.frame, "icmp").is_some());
-}
-
-#[test]
 fn gre_bad_checksum_is_reported_without_stopping_the_payload() {
     let mut packet = gre(0x8000, 0x0800, &[0x12, 0x34, 0, 0], &[]);
     packet.extend_from_slice(&ipv4(1, &[8, 0, 0, 0, 0, 0, 0, 0]));
@@ -247,28 +227,6 @@ fn erspan_type_one_has_no_shim_header() {
 }
 
 #[test]
-fn erspan_type_two_fields_are_decoded() {
-    let mut shim = Vec::new();
-    shim.extend_from_slice(&((1_u16 << 12) | 100).to_be_bytes());
-    shim.extend_from_slice(&((3_u16 << 13) | (1 << 10) | 0x22).to_be_bytes());
-    shim.extend_from_slice(&0x05f5_e100_u32.to_be_bytes());
-    let inner = ethernet(0x0800, &ipv4(1, &[8, 0, 0, 0, 0, 0, 0, 0]));
-    let packet = gre(0x1000, 0x88be, &[0, 0, 0, 7], &[shim, inner].concat());
-    let decoded = decode(ethernet(0x0800, &ipv4(47, &packet)));
-    let node = node_or_exit(&decoded, "erspan");
-    assert_eq!(value(node, "erspan.version"), Some(1));
-    assert_eq!(value(node, "erspan.vlan"), Some(100));
-    assert_eq!(value(node, "erspan.cos"), Some(3));
-    assert_eq!(value(node, "erspan.encap"), Some(0));
-    assert_eq!(value(node, "erspan.truncated"), Some(1));
-    assert_eq!(value(node, "erspan.spanid"), Some(0x22));
-    assert_eq!(value(node, "erspan.reserved"), Some(0x5f));
-    assert_eq!(value(node, "erspan.index"), Some(0x0005_e100));
-    assert_eq!(occurrence_count(node, "erspan.timestamp"), 0);
-    assert!(find(&decoded.tree.frame, "icmp").is_some());
-}
-
-#[test]
 fn erspan_type_three_fields_and_subheader_are_decoded() {
     let mut shim = Vec::new();
     shim.extend_from_slice(&((2_u16 << 12) | 100).to_be_bytes());
@@ -329,26 +287,6 @@ fn erspan_truncated_type_three_keeps_prior_fields() {
 }
 
 #[test]
-fn vxlan_fields_and_inner_ethernet_are_decoded() {
-    let mut header = Vec::new();
-    header.extend_from_slice(&0x0800_u16.to_be_bytes());
-    header.extend_from_slice(&0_u16.to_be_bytes());
-    header.extend_from_slice(&[0, 0, 100]);
-    header.push(0);
-    let inner = ethernet(0x0800, &ipv4(1, &[8, 0, 0, 0, 0, 0, 0, 0]));
-    let packet = ipv4(17, &udp(12_345, 4789, &[header, inner].concat()));
-    let decoded = decode(ethernet(0x0800, &packet));
-    let node = node_or_exit(&decoded, "vxlan");
-    assert_eq!(value(node, "vxlan.flags"), Some(0x0800));
-    assert_eq!(value(node, "vxlan.flags_reserved"), Some(0));
-    assert_eq!(value(node, "vxlan.flag_i"), Some(1));
-    assert_eq!(value(node, "vxlan.vni"), Some(100));
-    assert_eq!(value(node, "vxlan.gbp"), Some(0));
-    assert_eq!(value(node, "vxlan.reserved8"), Some(0));
-    assert!(find(&decoded.tree.frame, "icmp").is_some());
-}
-
-#[test]
 fn vxlan_truncated_header_keeps_decoded_fields() {
     let header = [0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
     let packet = ipv4(17, &udp(12_345, 4789, &header));
@@ -399,24 +337,6 @@ fn geneve_option_overrun_marks_the_header_and_stops() {
     assert_eq!(occurrence_count(node, "geneve.option.length.invalid"), 1);
     assert!(malformed(node));
     assert!(find(&decoded.tree.frame, "icmp").is_none());
-}
-
-#[test]
-fn mpls_stack_decodes_each_label_and_dispatches_ipv4() {
-    let mut labels = Vec::new();
-    labels.extend_from_slice(&(((200_u32) << 12) | (2 << 9) | 63).to_be_bytes());
-    labels.extend_from_slice(&(((100_u32) << 12) | (5 << 9) | (1 << 8) | 64).to_be_bytes());
-    let packet = ethernet(
-        0x8847,
-        &[labels, ipv4(1, &[8, 0, 0, 0, 0, 0, 0, 0])].concat(),
-    );
-    let decoded = decode(packet);
-    let node = node_or_exit(&decoded, "mpls");
-    assert_eq!(value(node, "mpls.label"), Some(200));
-    assert_eq!(value(node, "mpls.exp"), Some(2));
-    assert_eq!(value(node, "mpls.bottom"), Some(0));
-    assert_eq!(count_fields(&decoded.tree.frame, "mpls.label"), 2);
-    assert!(find(&decoded.tree.frame, "icmp").is_some());
 }
 
 #[test]

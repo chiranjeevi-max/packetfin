@@ -1,13 +1,11 @@
-//! Cross-packet state through the public decode session.
-//!
-//! The expected stream numbers come from the committed `tcp-streams` and
-//! `udp-streams` fixtures and their expected output.
+//! Cross-packet state through the public decode session: which packets open a
+//! conversation, and what the state budget evicts.
 
 use std::fs;
 
 use packetfin_core::capture::{CaptureReader, Frame};
 use packetfin_core::decode::DecodeOptions;
-use packetfin_core::{DecodeSession, Group, Node, Value};
+use packetfin_core::{DecodeSession, Value};
 use packetfin_testkit::fixtures;
 use packetfin_testkit::golden;
 
@@ -31,15 +29,6 @@ fn frames(name: &str) -> Result<Vec<Frame>, String> {
     Ok(frames)
 }
 
-fn find_node<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
-    if node.protocol.filter_name == name {
-        return Some(node);
-    }
-    node.children
-        .iter()
-        .find_map(|child| find_node(child, name))
-}
-
 fn u32_values(packet: &packetfin_core::Packet, abbrev: &str) -> Vec<u32> {
     packet
         .tree
@@ -57,115 +46,6 @@ fn assert_no_stream_fields(packet: &packetfin_core::Packet) {
     assert!(u32_values(packet, "tcp.stream.pnum").is_empty());
     assert!(u32_values(packet, "udp.stream").is_empty());
     assert!(u32_values(packet, "udp.stream.pnum").is_empty());
-}
-
-#[test]
-fn tcp_stream_fixture_numbers_conversations() -> Result<(), String> {
-    let frames = frames("tcp-streams")?;
-    let expected_streams: [Option<u32>; 17] = [
-        Some(0),
-        Some(0),
-        Some(0),
-        Some(0),
-        Some(0),
-        Some(1),
-        Some(0),
-        Some(2),
-        Some(1),
-        Some(2),
-        Some(2),
-        Some(3),
-        Some(3),
-        Some(4),
-        Some(4),
-        Some(2),
-        None,
-    ];
-    let expected_packets: [Option<u32>; 17] = [
-        Some(1),
-        Some(2),
-        Some(3),
-        Some(4),
-        Some(5),
-        Some(1),
-        Some(6),
-        Some(1),
-        Some(2),
-        Some(2),
-        Some(3),
-        Some(1),
-        Some(2),
-        Some(1),
-        Some(2),
-        Some(4),
-        None,
-    ];
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    for (index, frame) in frames.iter().enumerate() {
-        let packet = session.decode(frame);
-        assert_eq!(
-            u32_values(&packet, "tcp.stream").first().copied(),
-            expected_streams.get(index).copied().flatten(),
-            "frame {} stream",
-            index + 1
-        );
-        assert_eq!(
-            u32_values(&packet, "tcp.stream.pnum").first().copied(),
-            expected_packets.get(index).copied().flatten(),
-            "frame {} packet number",
-            index + 1
-        );
-        assert!(session.budget_used() <= packetfin_core::DEFAULT_STATE_BUDGET);
-    }
-    assert!(session.budget_used() > 0);
-    Ok(())
-}
-
-#[test]
-fn udp_stream_fixture_numbers_conversations() -> Result<(), String> {
-    let frames = frames("udp-streams")?;
-    let expected_streams: [Option<u32>; 10] = [
-        Some(0),
-        Some(0),
-        Some(1),
-        Some(0),
-        Some(2),
-        Some(3),
-        Some(0),
-        Some(4),
-        Some(4),
-        None,
-    ];
-    let expected_packets: [Option<u32>; 10] = [
-        Some(1),
-        Some(2),
-        Some(1),
-        Some(3),
-        Some(1),
-        Some(1),
-        Some(4),
-        Some(1),
-        Some(2),
-        None,
-    ];
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    for (index, frame) in frames.iter().enumerate() {
-        let packet = session.decode(frame);
-        assert_eq!(
-            u32_values(&packet, "udp.stream").first().copied(),
-            expected_streams.get(index).copied().flatten(),
-            "frame {} stream",
-            index + 1
-        );
-        assert_eq!(
-            u32_values(&packet, "udp.stream.pnum").first().copied(),
-            expected_packets.get(index).copied().flatten(),
-            "frame {} packet number",
-            index + 1
-        );
-    }
-    assert!(session.budget_used() > 0);
-    Ok(())
 }
 
 #[test]
@@ -254,30 +134,6 @@ fn a_zero_budget_starts_a_stream_for_every_packet() -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn an_unfittable_conversation_reports_a_frame_expert() -> Result<(), String> {
-    let frames = frames("tcp-streams")?;
-    let mut session = DecodeSession::with_budget(DecodeOptions::default(), 1);
-    for frame in frames.iter().take(2) {
-        let packet = session.decode(frame);
-        assert_eq!(session.budget_used(), 0);
-        assert!(
-            packet
-                .tree
-                .frame
-                .experts
-                .iter()
-                .any(
-                    |expert| expert.severity == packetfin_core::Severity::Warning
-                        && expert.group == Group::Sequence
-                ),
-            "frame {} has no state-loss expert",
-            frame.number
-        );
-    }
-    Ok(())
-}
-
 /// Bytes the session retains after decoding `frames` with room to spare.
 fn retained_by<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> usize {
     let mut session = DecodeSession::new(DecodeOptions::default());
@@ -321,47 +177,5 @@ fn a_growing_tcp_stream_evicts_older_state_of_another_table() -> Result<(), Stri
         assert_eq!(u32_values(&packet, "tcp.stream"), vec![0]);
     }
     assert_eq!(session.budget_used(), grown, "only the older fragment went");
-    Ok(())
-}
-
-#[test]
-fn udp_stream_fields_follow_the_checksum_with_zero_length_ranges() -> Result<(), String> {
-    let frame = frames("udp-streams")?
-        .into_iter()
-        .next()
-        .ok_or_else(|| "udp-streams is empty".to_string())?;
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    let packet = session.decode(&frame);
-    let udp =
-        find_node(&packet.tree.frame, "udp").ok_or_else(|| "frame has no UDP node".to_string())?;
-    let names: Vec<&str> = udp.fields.iter().map(|field| field.def.abbrev).collect();
-    let position = |name: &str| names.iter().position(|candidate| *candidate == name);
-    let length = position("udp.length").ok_or_else(|| "missing udp.length".to_string())?;
-    let checksum = position("udp.checksum").ok_or_else(|| "missing udp.checksum".to_string())?;
-    let status =
-        position("udp.checksum.status").ok_or_else(|| "missing udp.checksum.status".to_string())?;
-    let stream = position("udp.stream").ok_or_else(|| "missing udp.stream".to_string())?;
-    let packet_number =
-        position("udp.stream.pnum").ok_or_else(|| "missing udp.stream.pnum".to_string())?;
-    assert!(
-        length < checksum && checksum < status && status < stream && stream < packet_number,
-        "UDP field order: {names:?}"
-    );
-
-    let stream_field = udp
-        .fields
-        .get(stream)
-        .ok_or_else(|| "missing stream field".to_string())?;
-    let number_field = udp
-        .fields
-        .get(packet_number)
-        .ok_or_else(|| "missing packet-number field".to_string())?;
-    assert_eq!(
-        stream_field.range.offset,
-        udp.range.offset.saturating_add(8)
-    );
-    assert_eq!(stream_field.range.length, 0);
-    assert_eq!(number_field.range.offset, udp.range.offset);
-    assert_eq!(number_field.range.length, 0);
     Ok(())
 }

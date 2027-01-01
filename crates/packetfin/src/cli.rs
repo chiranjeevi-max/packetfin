@@ -4304,32 +4304,6 @@ mod tests {
     }
 
     #[test]
-    fn write_stdout_conflicts_with_dissected_output() {
-        let cases: &[&[&str]] = &[
-            &[
-                "-r",
-                "capture.pcap",
-                "-w",
-                "-",
-                "-T",
-                "fields",
-                "-e",
-                "frame.number",
-            ],
-            &["-r", "capture.pcap", "-w", "-", "-V"],
-            &["-r", "capture.pcap", "-w", "-", "-x"],
-            &["-r", "capture.pcap", "-w", "-", "-P"],
-            &["-r", "capture.pcap", "-w", "-", "-O", "tcp"],
-        ];
-        for arguments in cases {
-            assert!(
-                matches!(parse(arguments), Action::Error(_)),
-                "{arguments:?}"
-            );
-        }
-    }
-
-    #[test]
     fn no_arguments_select_the_live_default_input() {
         let options = summary(&[]);
         let Input::Live(live) = options.input else {

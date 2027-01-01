@@ -78,7 +78,7 @@ pub enum Suite {
     EkTree,
     /// The layer set and the named layer of one EK document.
     EkLayer(&'static str),
-    /// The named `_raw` protocol extents, in octets, of one EK document.
+    /// The named `_raw` values of one EK document and their lengths in octets.
     EkExtents(&'static [(&'static str, usize)]),
     /// The layer set of an EK document with a quoted header, and the
     /// header's nesting inside the ICMP layer; the layers themselves carry

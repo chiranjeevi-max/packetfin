@@ -39,92 +39,61 @@ fn fixture_path(name: &str) -> String {
 }
 
 #[test]
-fn help_exits_zero_and_prints_usage() {
-    let (status, stdout, stderr) = run(&["--help"]);
-    assert!(status.success(), "exit status: {status}");
-    assert!(
-        stdout.contains("Usage: packetfin [options]"),
-        "stdout: {stdout}"
-    );
-    assert!(stderr.is_empty(), "stderr must be empty: {stderr}");
+fn help_and_version_exit_zero() {
+    const USAGE: &str = "Usage: packetfin [options]";
+    const VERSION: &str = "packetfin 0.1.0 — a command-line packet analyzer.";
+    for (args, expected) in [
+        (&["--help"][..], USAGE),
+        (&["-h"], USAGE),
+        (&["-h", "--nonsense"], USAGE),
+        (&["--version"], VERSION),
+        (&["-v"], VERSION),
+    ] {
+        let (status, stdout, stderr) = run(args);
+        assert!(status.success(), "{args:?}: {stderr}");
+        assert!(stdout.starts_with(expected), "{args:?}: {stdout}");
+        assert!(stderr.is_empty(), "{args:?}: {stderr}");
+    }
 }
 
 #[test]
-fn short_help_exits_zero() {
-    let (status, stdout, _) = run(&["-h"]);
-    assert!(status.success());
-    assert!(stdout.contains("Usage: packetfin [options]"));
+fn unknown_options_exit_one_with_the_usage() {
+    // `-hv` is one unknown option, not two flags.
+    for option in ["--nonsense", "-Z", "-hv"] {
+        let (status, stdout, stderr) = run(&[option]);
+        assert_eq!(status.code(), Some(1), "{option}: {stderr}");
+        assert!(stdout.is_empty(), "{option}: {stdout}");
+        assert!(
+            stderr.starts_with(&format!(
+                "packetfin: unrecognized option: {option}\nUsage: packetfin [options]"
+            )),
+            "{option}: {stderr}"
+        );
+    }
 }
 
 #[test]
-fn version_exits_zero_and_prints_banner() {
-    let (status, stdout, stderr) = run(&["--version"]);
-    assert!(status.success(), "exit status: {status}");
-    assert!(stdout.contains("packetfin 0.1.0"), "stdout: {stdout}");
-    assert!(
-        stdout.contains("command-line packet analyzer"),
-        "stdout: {stdout}"
-    );
-    assert!(stderr.is_empty(), "stderr must be empty: {stderr}");
-}
-
-#[test]
-fn short_version_exits_zero() {
-    let (status, stdout, _) = run(&["-v"]);
-    assert!(status.success());
-    assert!(stdout.contains("packetfin 0.1.0"));
-}
-
-#[test]
-fn unknown_option_exits_one_with_stderr_prefix() {
-    let (status, stdout, stderr) = run(&["--nonsense"]);
-    assert!(!status.success(), "exit status: {status}");
-    assert!(
-        stderr.starts_with("packetfin: unrecognized option: --nonsense"),
-        "stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("Usage: packetfin [options]"),
-        "stderr must include usage: {stderr}"
-    );
-    assert!(stdout.is_empty(), "stdout must be empty: {stdout}");
-}
-
-#[test]
-fn short_unknown_option_exits_one() {
-    let (status, _, stderr) = run(&["-Z"]);
-    assert!(!status.success());
-    assert!(
-        stderr.starts_with("packetfin: unrecognized option: -Z"),
-        "stderr: {stderr}"
-    );
+fn an_option_without_its_value_exits_one() {
+    for option in [
+        "-O",
+        "-z",
+        "--pf-state-budget",
+        "--pf-stats-budget",
+        "--pf-annotation-budget",
+    ] {
+        let (status, stdout, stderr) = run(&[option]);
+        assert_eq!(status.code(), Some(1), "{option}: {stderr}");
+        assert!(stdout.is_empty(), "{option}: {stdout}");
+        assert!(
+            stderr.contains(&format!("option {option} requires a value")),
+            "{option}: {stderr}"
+        );
+    }
 }
 
 // No-argument invocation is a live capture on the default interface, which
 // cannot run in the test harness. The parser-level test in `cli.rs` pins that
 // the default input is live instead of the old usage error.
-
-#[test]
-fn first_help_flag_wins_over_unknown_option() {
-    let (status, stdout, stderr) = run(&["-h", "--nonsense"]);
-    assert!(status.success(), "exit status: {status}");
-    assert!(
-        stdout.contains("Usage: packetfin [options]"),
-        "stdout: {stdout}"
-    );
-    assert!(stderr.is_empty(), "stderr must be empty: {stderr}");
-}
-
-#[test]
-fn combined_short_flags_are_one_unknown_option() {
-    // `-hv` is not a recognised combined flag; it is one unknown option.
-    let (status, _, stderr) = run(&["-hv"]);
-    assert!(!status.success());
-    assert!(
-        stderr.starts_with("packetfin: unrecognized option: -hv"),
-        "stderr: {stderr}"
-    );
-}
 
 #[test]
 fn double_dash_ends_options() {
@@ -159,38 +128,19 @@ fn argument_after_double_dash_exits_one() {
 
 #[cfg(unix)]
 #[test]
-fn non_utf8_attached_read_file_exits_three() {
-    let mut argument = b"--read-file=".to_vec();
-    argument.extend_from_slice(b"/tmp/packetfin-missing-\xff.pcap");
-    let args = vec![
-        OsString::from("-T"),
-        OsString::from("fields"),
-        OsString::from("-e"),
-        OsString::from("frame.number"),
-        OsString::from_vec(argument),
-    ];
-    let (status, stdout, stderr) = run_os(&args);
-    assert_eq!(status.code(), Some(3), "stderr: {stderr}");
-    assert!(stdout.is_empty(), "stdout: {stdout}");
-    assert!(!stderr.is_empty(), "stderr must explain the open failure");
-}
-
-#[cfg(unix)]
-#[test]
-fn non_utf8_attached_short_read_file_exits_three() {
-    let mut argument = b"-r".to_vec();
-    argument.extend_from_slice(b"/tmp/packetfin-missing-\xff.pcap");
-    let args = vec![
-        OsString::from("-T"),
-        OsString::from("fields"),
-        OsString::from("-e"),
-        OsString::from("frame.number"),
-        OsString::from_vec(argument),
-    ];
-    let (status, stdout, stderr) = run_os(&args);
-    assert_eq!(status.code(), Some(3), "stderr: {stderr}");
-    assert!(stdout.is_empty(), "stdout: {stdout}");
-    assert!(!stderr.is_empty(), "stderr must explain the open failure");
+fn non_utf8_read_files_exit_three() {
+    let path = &b"/tmp/packetfin-missing-\xff.pcap"[..];
+    for args in [
+        vec![[b"--read-file=", path].concat()],
+        vec![[b"-r", path].concat()],
+        vec![b"-r".to_vec(), path.to_vec()],
+    ] {
+        let args: Vec<OsString> = args.into_iter().map(OsString::from_vec).collect();
+        let (status, stdout, stderr) = run_os(&args);
+        assert_eq!(status.code(), Some(3), "{args:?}: {stderr}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout}");
+        assert!(!stderr.is_empty(), "{args:?} must explain the open failure");
+    }
 }
 
 #[test]
@@ -252,126 +202,36 @@ fn help_documents_the_state_budget_option() {
     assert!(stderr.is_empty(), "stderr: {stderr}");
 }
 
+/// Each budget takes a decimal byte count, including zero, as a separate or an
+/// attached value.
 #[test]
-fn state_budget_accepts_zero_and_attached_values() {
+fn budget_values_are_decimal_byte_counts() {
     let capture = fixture_path("ethernet-udp-le-us.pcap");
-    for argument in ["--pf-state-budget", "--pf-state-budget="] {
-        let value = if argument.ends_with('=') {
-            format!("{argument}0")
-        } else {
-            argument.to_string()
-        };
-        let mut args = vec!["-T", "fields", "-e", "frame.number"];
-        if argument.ends_with('=') {
-            args.push(&value);
-        } else {
-            args.push(&value);
-            args.push("0");
+    for option in [
+        "--pf-state-budget",
+        "--pf-stats-budget",
+        "--pf-annotation-budget",
+    ] {
+        let attached = format!("{option}=0");
+        for zero in [&[option, "0"][..], &[&attached]] {
+            let args = [zero, &["-r", &capture, "-2", "-q", "-z", "io,phs"]].concat();
+            let (status, stdout, stderr) = run(&args);
+            assert!(status.success(), "{zero:?}: {stderr}");
+            assert!(
+                stdout.contains("Protocol Hierarchy Statistics"),
+                "{zero:?}: {stdout}"
+            );
         }
-        args.extend(["-r", &capture]);
-        let (status, stdout, stderr) = run(&args);
-        assert!(status.success(), "stderr: {stderr}");
-        assert_eq!(stdout, "1\n", "stderr: {stderr}");
-        assert!(stderr.is_empty(), "stderr: {stderr}");
-    }
-}
-
-#[test]
-fn stats_budget_accepts_zero_and_attached_values() {
-    let capture = fixture_path("ethernet-udp-le-us.pcap");
-    for argument in ["--pf-stats-budget", "--pf-stats-budget="] {
-        let value = if argument.ends_with('=') {
-            format!("{argument}0")
-        } else {
-            argument.to_string()
-        };
-        let mut args = vec!["-T", "fields", "-e", "frame.number", "-z", "io,phs"];
-        if argument.ends_with('=') {
-            args.push(&value);
-        } else {
-            args.push(&value);
-            args.push("0");
+        for value in ["", "-1", "+1", "1.5", "abc", "18446744073709551616"] {
+            let (status, stdout, stderr) = run(&[option, value, "-r", &capture]);
+            assert_eq!(status.code(), Some(1), "{option} {value:?}: {stderr}");
+            assert!(stdout.is_empty(), "{option} {value:?}: {stdout}");
+            assert!(
+                stderr.contains(&format!("{option} value {value:?}")),
+                "{option} {value:?}: {stderr}"
+            );
         }
-        args.extend(["-r", &capture]);
-        let (status, stdout, stderr) = run(&args);
-        assert!(status.success(), "stderr: {stderr}");
-        assert!(stdout.starts_with("1\n"), "stdout: {stdout}");
-        assert!(stdout.contains("Protocol Hierarchy Statistics"), "{stdout}");
     }
-}
-
-#[test]
-fn invalid_stats_budgets_exit_one_with_own_wording() {
-    let capture = fixture_path("ethernet-udp-le-us.pcap");
-    for value in ["", "-1", "+1", "1.5", "abc", "18446744073709551616"] {
-        let (status, stdout, stderr) = run(&[
-            "-T",
-            "fields",
-            "-e",
-            "frame.number",
-            "--pf-stats-budget",
-            value,
-            "-r",
-            &capture,
-        ]);
-        assert_eq!(status.code(), Some(1), "value {value:?}: {stderr}");
-        assert!(stdout.is_empty(), "value {value:?}: {stdout}");
-        assert!(
-            stderr.starts_with("packetfin: invalid --pf-stats-budget value")
-                || stderr.starts_with("packetfin: --pf-stats-budget value"),
-            "value {value:?}: {stderr}"
-        );
-    }
-}
-
-#[test]
-fn the_stats_option_requires_a_value() {
-    let (status, stdout, stderr) = run(&["-z"]);
-    assert_eq!(status.code(), Some(1), "stderr: {stderr}");
-    assert!(stdout.is_empty(), "stdout: {stdout}");
-    assert!(
-        stderr.contains("option -z requires a value"),
-        "stderr: {stderr}"
-    );
-}
-
-#[test]
-fn invalid_state_budgets_exit_one_with_own_wording() {
-    let capture = fixture_path("ethernet-udp-le-us.pcap");
-    for value in ["", "-1", "+1", "1.5", "abc", "18446744073709551616"] {
-        let (status, stdout, stderr) = run(&[
-            "-T",
-            "fields",
-            "-e",
-            "frame.number",
-            "--pf-state-budget",
-            value,
-            "-r",
-            &capture,
-        ]);
-        assert_eq!(status.code(), Some(1), "value {value:?}: {stderr}");
-        assert!(stdout.is_empty(), "value {value:?}: {stdout}");
-        assert!(
-            stderr.starts_with("packetfin: invalid --pf-state-budget value")
-                || stderr.starts_with("packetfin: --pf-state-budget value"),
-            "value {value:?}: {stderr}"
-        );
-        assert!(
-            stderr.contains("--pf-state-budget"),
-            "value {value:?}: {stderr}"
-        );
-    }
-}
-
-#[test]
-fn state_budget_requires_a_value() {
-    let (status, stdout, stderr) = run(&["--pf-state-budget"]);
-    assert_eq!(status.code(), Some(1), "stderr: {stderr}");
-    assert!(stdout.is_empty(), "stdout: {stdout}");
-    assert!(
-        stderr.contains("option --pf-state-budget requires a value"),
-        "stderr: {stderr}"
-    );
 }
 
 #[cfg(unix)]
@@ -432,40 +292,6 @@ fn reset_count_validation_uses_fixed_messages() {
         ]);
         assert_eq!(status.code(), Some(0), "value {value:?}: {stderr}");
         assert_eq!(stdout, "1\n", "value {value:?}: {stderr}");
-    }
-}
-
-#[test]
-fn two_pass_rejects_a_reset_count() {
-    let capture = fixture_path("ethernet-udp-le-us.pcap");
-    let (status, stdout, stderr) = run(&["-2", "-M", "2", "-r", &capture]);
-    assert_eq!(status.code(), Some(1), "stderr: {stderr}");
-    assert!(stdout.is_empty(), "stdout: {stdout}");
-    assert!(
-        stderr.contains("-M does not support two-pass analysis."),
-        "stderr: {stderr}"
-    );
-}
-
-#[test]
-fn annotation_budget_requires_a_value_and_validates() {
-    let capture = fixture_path("ethernet-udp-le-us.pcap");
-    let (status, stdout, stderr) = run(&["--pf-annotation-budget"]);
-    assert_eq!(status.code(), Some(1), "stderr: {stderr}");
-    assert!(stdout.is_empty(), "stdout: {stdout}");
-    assert!(
-        stderr.contains("option --pf-annotation-budget requires a value"),
-        "stderr: {stderr}"
-    );
-    for value in ["", "-1", "abc", "1.5"] {
-        let (status, stdout, stderr) =
-            run(&["-2", "--pf-annotation-budget", value, "-r", &capture]);
-        assert_eq!(status.code(), Some(1), "value {value:?}: {stderr}");
-        assert!(stdout.is_empty(), "value {value:?}: {stdout}");
-        assert!(
-            stderr.contains("--pf-annotation-budget"),
-            "value {value:?}: {stderr}"
-        );
     }
 }
 

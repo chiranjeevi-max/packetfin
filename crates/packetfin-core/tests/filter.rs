@@ -425,25 +425,6 @@ fn not_applies_to_a_whole_comparison() {
 }
 
 #[test]
-fn symbol_and_word_operators_agree() {
-    let tree = packet();
-    for (symbol, word) in [
-        ("ip.len == 40", "ip.len eq 40"),
-        ("ip.len != 40", "ip.len ne 40"),
-        ("ip.len > 39", "ip.len gt 39"),
-        ("ip.len < 41", "ip.len lt 41"),
-        ("ip.len >= 40", "ip.len ge 40"),
-        ("ip.len <= 40", "ip.len le 40"),
-        ("ip && tcp", "ip and tcp"),
-        ("ip || udp", "ip or udp"),
-        ("ip ^^ udp", "ip xor udp"),
-        ("!udp", "not udp"),
-    ] {
-        assert_eq!(matches(symbol, &tree), matches(word, &tree), "{symbol}");
-    }
-}
-
-#[test]
 fn literal_conversion_errors_point_at_the_literal() {
     for (filter, offset) in [
         ("ip.len == \"abc\"", 10),

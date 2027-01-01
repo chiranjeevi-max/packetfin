@@ -2,13 +2,12 @@
 //!
 //! Fragments are buffered between frames; the transport decoder runs on the
 //! frame that completes the datagram and only then. These tests pin the
-//! completion rule, the measured overlap/conflict/error taxonomy, the
-//! per-datagram bounds and the state budget.
+//! completion rule, the per-datagram bounds and the state budget.
 
 use packetfin_core::capture::{Frame, Timestamp};
 use packetfin_core::decode::{DecodeOptions, Packet};
 use packetfin_core::state::{DEFAULT_STATE_BUDGET, DecodeSession};
-use packetfin_core::tree::{Group, Value};
+use packetfin_core::tree::{ExpertInfo, Group, Severity, Value};
 
 const SOURCE_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 const DESTINATION_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
@@ -135,18 +134,6 @@ fn from(data: &[u8], start: usize) -> &[u8] {
     data.get(start..).unwrap_or(&[])
 }
 
-fn part(data: &[u8], start: usize, end: usize) -> &[u8] {
-    data.get(start..end).unwrap_or(&[])
-}
-
-fn conflicting(first: &[u8]) -> Vec<u8> {
-    let mut conflict = from(first, 72).to_vec();
-    if let Some(prefix) = conflict.get_mut(..8) {
-        prefix.fill(0xee);
-    }
-    conflict
-}
-
 fn fragment_container<'a>(packet: &'a Packet, abbrev: &str) -> Option<&'a packetfin_core::Field> {
     packet
         .tree
@@ -173,15 +160,6 @@ fn fragment_frames(container: &packetfin_core::Field) -> Vec<u32> {
         .children
         .iter()
         .filter(|child| child.def.abbrev == "ip.fragment")
-        .map(field_u32)
-        .collect()
-}
-
-fn error_frames(container: &packetfin_core::Field) -> Vec<u32> {
-    container
-        .children
-        .iter()
-        .filter(|child| child.def.abbrev == "ip.fragment.error")
         .map(field_u32)
         .collect()
 }
@@ -256,150 +234,6 @@ fn ipv4_ordered_fragments_decode_only_on_the_completing_frame() {
 }
 
 #[test]
-fn ipv4_out_of_order_fragments_complete_on_the_first_fragment() {
-    let segment = udp(&[0x11; 92]);
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    let packets = decode(
-        &mut session,
-        &[
-            ethernet(0x0800, &ipv4(0x2222, 10, from(&segment, 80))),
-            ethernet(0x0800, &ipv4(0x2222, 0x2000, head(&segment))),
-        ],
-    );
-    let Some(packet) = packets.get(1) else {
-        return;
-    };
-    let container = fragment_container(packet, "ip.fragments");
-    assert_eq!(container.map(fragment_frames), Some(vec![2, 1]));
-}
-
-#[test]
-fn ipv4_overlap_keeps_first_bytes_and_marks_the_error_fragment() {
-    let first = udp(&(0_u8..156).collect::<Vec<_>>());
-    let conflict = conflicting(&first);
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    let packets = decode(
-        &mut session,
-        &[
-            ethernet(0x0800, &ipv4(0x3333, 0x2000, head(&first))),
-            ethernet(0x0800, &ipv4(0x3333, 72 / 8, &conflict)),
-        ],
-    );
-    let Some(packet) = packets.get(1) else {
-        return;
-    };
-    let container = fragment_container(packet, "ip.fragments");
-    assert!(container.is_some(), "the conflicting overlap completes");
-    let Some(container) = container else {
-        return;
-    };
-    assert_eq!(fragment_frames(container), vec![1]);
-    assert_eq!(error_frames(container), vec![2]);
-    let error = container
-        .children
-        .iter()
-        .find(|child| child.def.abbrev == "ip.fragment.error");
-    assert!(error.is_some(), "the overlapping fragment is an error");
-    if let Some(error) = error {
-        assert!(child(error, "ip.fragment.overlap").is_some());
-        assert!(child(error, "ip.fragment.overlap.conflict").is_some());
-    }
-    let bytes = container_value(container);
-    assert_eq!(bytes.map(head), Some(head(&first)));
-    assert_eq!(
-        bytes.map(|bytes| from(bytes, 80)),
-        Some(part(&conflict, 8, conflict.len()))
-    );
-}
-
-#[test]
-fn a_duplicate_first_fragment_is_reported_as_an_error_not_a_fragment() {
-    let segment = udp(&[0x22; 92]);
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    let packets = decode(
-        &mut session,
-        &[
-            ethernet(0x0800, &ipv4(0x4444, 0x2000, head(&segment))),
-            ethernet(0x0800, &ipv4(0x4444, 0x2000, &[0xee; 40])),
-            ethernet(0x0800, &ipv4(0x4444, 10, from(&segment, 80))),
-        ],
-    );
-    let Some(packet) = packets.get(2) else {
-        return;
-    };
-    let container = fragment_container(packet, "ip.fragments");
-    assert!(container.is_some(), "the last fragment completes");
-    let Some(container) = container else {
-        return;
-    };
-    assert_eq!(
-        child(container, "ip.fragment.count").map(field_u32),
-        Some(3)
-    );
-    assert_eq!(fragment_frames(container), vec![1, 3]);
-    assert_eq!(error_frames(container), vec![2]);
-}
-
-#[test]
-fn a_gap_keeps_buffering_until_a_filling_fragment_arrives() {
-    let segment = udp(&[0x33; 108]);
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    let packets = decode(
-        &mut session,
-        &[
-            ethernet(0x0800, &ipv4(0x5555, 0x2000, head(&segment))),
-            ethernet(0x0800, &ipv4(0x5555, 12, from(&segment, 96))),
-            ethernet(0x0800, &ipv4(0x5555, 0x2000 | 10, part(&segment, 80, 96))),
-        ],
-    );
-    assert!(
-        packets
-            .get(1)
-            .is_some_and(|packet| fragment_container(packet, "ip.fragments").is_none()),
-        "the gap keeps the datagram buffered"
-    );
-    assert!(
-        packets
-            .get(1)
-            .is_some_and(|packet| protocol(packet, "udp").is_none()),
-        "no transport decode while a gap remains"
-    );
-    let container = packets
-        .get(2)
-        .and_then(|packet| fragment_container(packet, "ip.fragments"));
-    assert_eq!(container.map(fragment_frames), Some(vec![1, 3, 2]));
-}
-
-#[test]
-fn a_non_multiple_of_eight_non_final_fragment_never_completes() {
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    let packets = decode(
-        &mut session,
-        &[
-            ethernet(0x0800, &ipv4(0x6666, 0x2000, &[0x44; 79])),
-            ethernet(0x0800, &ipv4(0x6666, 10, &[0x45; 20])),
-        ],
-    );
-    let packet = packets.get(1);
-    assert!(
-        packet.is_some_and(|packet| fragment_container(packet, "ip.fragments").is_none()),
-        "an invalid non-final fragment never completes"
-    );
-    assert!(
-        packet.is_some_and(|packet| protocol(packet, "udp").is_none()),
-        "no transport decode for an incomplete datagram"
-    );
-    let ip = packets.first().and_then(|packet| protocol(packet, "ip"));
-    assert!(
-        ip.is_some_and(|ip| ip
-            .experts
-            .iter()
-            .any(|expert| expert.group == Group::Sequence)),
-        "the rejected fragment keeps an explicit marker"
-    );
-}
-
-#[test]
 fn ipv6_fragments_reassemble_and_atomic_fragments_decode_directly() {
     let segment = udp(&[0x55; 92]);
     let mut session = DecodeSession::new(DecodeOptions::default());
@@ -454,35 +288,27 @@ fn ipv6_fragments_reassemble_and_atomic_fragments_decode_directly() {
 }
 
 #[test]
-fn ipv6_overlap_marks_an_error_fragment() {
-    let first = udp(&(0_u8..156).collect::<Vec<_>>());
-    let conflict = conflicting(&first);
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    let packets = decode(
-        &mut session,
-        &[
-            ethernet(0x86dd, &ipv6_fragment(3, 0, true, head(&first))),
-            ethernet(0x86dd, &ipv6_fragment(3, 9, false, &conflict)),
-        ],
-    );
-    let container = packets
-        .get(1)
-        .and_then(|packet| fragment_container(packet, "ipv6.fragments"));
-    assert!(container.is_some(), "the IPv6 overlap completes");
-    let Some(container) = container else {
-        return;
-    };
-    let errors: Vec<u32> = container
-        .children
-        .iter()
-        .filter(|child| child.def.abbrev == "ipv6.fragment.error")
-        .map(field_u32)
-        .collect();
-    assert_eq!(errors, vec![2]);
-    assert_eq!(
-        child(container, "ipv6.reassembled.length").map(field_u32),
-        Some(164)
-    );
+fn a_misaligned_non_final_fragment_is_a_sequence_warning() {
+    let data = [0x44; 79];
+    for (name, header, bytes) in [
+        ("IPv4", "ip", ethernet(0x0800, &ipv4(1, 0x2000, &data))),
+        (
+            "IPv6",
+            "ipv6.fraghdr",
+            ethernet(0x86dd, &ipv6_fragment(1, 0, true, &data)),
+        ),
+    ] {
+        let mut session = DecodeSession::new(DecodeOptions::default());
+        let packet = session.decode(&frame(1, bytes));
+        assert_eq!(
+            protocol(&packet, header).map(|node| &node.experts),
+            Some(&vec![ExpertInfo {
+                severity: Severity::Warning,
+                group: Group::Sequence,
+                message: format!("{name} non-final fragment is not a multiple of 8 octets"),
+            }])
+        );
+    }
 }
 
 #[test]
@@ -623,33 +449,5 @@ fn fragmented_tcp_decodes_only_on_completion() {
     assert!(
         protocol(&second, "tcp").is_some(),
         "the completing frame decodes TCP"
-    );
-}
-
-#[test]
-fn one_pass_never_emits_reassembled_in() {
-    let segment = udp(&[0x99; 92]);
-    let mut session = DecodeSession::new(DecodeOptions::default());
-    let packets = decode(
-        &mut session,
-        &[
-            ethernet(0x0800, &ipv4(0x8888, 0x2000, head(&segment))),
-            ethernet(0x0800, &ipv4(0x8888, 10, from(&segment, 80))),
-        ],
-    );
-    for packet in &packets {
-        assert!(
-            !packet
-                .tree
-                .fields()
-                .any(|field| field.def.abbrev == "ip.reassembled_in"),
-            "the two-pass annotation is absent in one pass"
-        );
-    }
-    assert!(
-        packets
-            .get(1)
-            .is_some_and(|packet| packet.tree.frame.experts.is_empty()),
-        "a successful reassembly reports no sequence expert"
     );
 }

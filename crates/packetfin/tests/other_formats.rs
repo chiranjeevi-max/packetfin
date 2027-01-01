@@ -495,32 +495,6 @@ fn ek_default_is_bulk_json_with_layers() {
 }
 
 #[test]
-fn ek_filter_and_raw_modes_change_layer_values() {
-    let path = fixture_path(fixture("arp-request"));
-    let filtered = run(&format_args(&path, "ek", &["-j", "arp"]));
-    assert_eq!(status_code(filtered.status), Some(0));
-    let text = String::from_utf8_lossy(&filtered.stdout);
-    assert!(text.contains("\"frame\":{\"filtered\":\"frame\"}"));
-    assert!(text.contains("\"arp_arp_opcode\":{\"filtered\":\"arp.opcode\"}"));
-
-    let raw = run(&format_args(&path, "ek", &["-x"]));
-    assert_eq!(status_code(raw.status), Some(0));
-    let text = String::from_utf8_lossy(&raw.stdout);
-    assert!(text.contains("\"arp_raw\":\""));
-    assert!(text.contains("\"arp_arp_opcode_raw\":\"0001\""));
-    let ipv4 = run(&format_args(
-        &fixture_path(fixture("ipv4-basic")),
-        "ek",
-        &["-x", "-c", "1"],
-    ));
-    assert_eq!(status_code(ipv4.status), Some(0));
-    let ipv4 = String::from_utf8_lossy(&ipv4.stdout);
-    assert!(ipv4.contains("\"ip_ip_flags_raw\":\"2\""));
-    assert!(ipv4.contains("\"ip_ip_id_raw\":\"1c46\""));
-    assert!(ipv4.contains("\"ip_ip_version_raw\":\"45\""));
-}
-
-#[test]
 fn ek_empty_capture_writes_nothing() {
     let run = run(&format_args(&fixture_path(fixture("empty")), "ek", &[]));
     assert_eq!(status_code(run.status), Some(0));

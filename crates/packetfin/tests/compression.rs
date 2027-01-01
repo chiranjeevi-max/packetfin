@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use packetfin_testkit::fixtures::{self, Fixture};
-use packetfin_testkit::golden;
+use packetfin_testkit::{compress, golden};
 
 const BIN: &str = env!("CARGO_BIN_EXE_packetfin");
 
@@ -201,145 +201,6 @@ fn standard_input_matches_the_stored_golden_for_every_format() {
 }
 
 #[test]
-fn truncation_before_a_header_exits_three() {
-    for name in ["compressed-gzip-truncated", "compressed-zstd-truncated"] {
-        let run = run(&file_args(&fixture_path(fixture(name))), None);
-        assert_eq!(status_code(&run), 3, "{name}: {}", stderr_text(&run));
-        assert!(run.stdout.is_empty(), "{name} printed frames");
-        assert!(
-            stderr_text(&run).starts_with("packetfin:"),
-            "{name} used foreign diagnostic text: {}",
-            stderr_text(&run)
-        );
-    }
-}
-
-#[test]
-fn truncation_after_a_header_exits_fourteen_and_keeps_frames() {
-    let header_only = run(
-        &file_args(&fixture_path(fixture(
-            "compressed-gzip-truncated-after-header",
-        ))),
-        None,
-    );
-    assert_eq!(
-        status_code(&header_only),
-        14,
-        "{}",
-        stderr_text(&header_only)
-    );
-    assert!(
-        header_only.stdout.is_empty(),
-        "header-only truncation printed frames"
-    );
-
-    let zstd = run(
-        &file_args(&fixture_path(fixture(
-            "compressed-zstd-truncated-after-header",
-        ))),
-        None,
-    );
-    assert_eq!(status_code(&zstd), 14, "{}", stderr_text(&zstd));
-    assert_eq!(line_count(&zstd), 1, "zstd truncation lost decoded frames");
-
-    let lz4 = run(
-        &file_args(&fixture_path(fixture("compressed-lz4-truncated"))),
-        None,
-    );
-    assert_eq!(status_code(&lz4), 14, "{}", stderr_text(&lz4));
-    assert_eq!(line_count(&lz4), 3, "lz4 truncation lost decoded frames");
-}
-
-#[test]
-fn standard_input_truncation_after_frames_exits_fourteen() {
-    let fixture = fixture("compressed-lz4-truncated");
-    let run = run(&stdin_args(), Some(&fixture_bytes(fixture)));
-    assert_eq!(status_code(&run), 14, "{}", stderr_text(&run));
-    assert_eq!(line_count(&run), 3, "{}", stderr_text(&run));
-}
-
-#[test]
-fn gzip_trailer_corruption_after_frames_exits_fourteen() {
-    // A header-only stream never emitted a frame, so it is reported as
-    // "cannot be decompressed" (exit 3); both fixtures contain only the pcap
-    // global header.
-    for name in ["compressed-gzip-bad-crc", "compressed-gzip-bad-size"] {
-        let run = run(&file_args(&fixture_path(fixture(name))), None);
-        assert_eq!(status_code(&run), 3, "{name}: {}", stderr_text(&run));
-        assert!(run.stdout.is_empty(), "{name} printed frames");
-    }
-
-    // Once frames were decoded, CRC or ISIZE corruption is a damaged capture
-    // (exit 14) and the frames decoded before the failure are kept.
-    let expected = stored_frame_fields("compressed-gzip");
-    for name in [
-        "compressed-gzip-bad-crc-frames",
-        "compressed-gzip-bad-size-frames",
-    ] {
-        let run = run(&file_args(&fixture_path(fixture(name))), None);
-        assert_eq!(status_code(&run), 14, "{name}: {}", stderr_text(&run));
-        assert_eq!(
-            run.stdout, expected.stdout,
-            "{name}: frames decoded before the trailer failure were not printed"
-        );
-    }
-}
-
-#[test]
-fn gzip_deflate_corruption_after_frames_exits_fourteen() {
-    let run = run(
-        &file_args(&fixture_path(fixture("compressed-gzip-bad-deflate-frames"))),
-        None,
-    );
-    assert_eq!(status_code(&run), 14, "{}", stderr_text(&run));
-    assert_eq!(
-        line_count(&run),
-        1,
-        "frames decoded before the deflate failure were dropped"
-    );
-}
-
-#[test]
-fn trailing_data_exits_fourteen_after_frames() {
-    let run = run(
-        &file_args(&fixture_path(fixture("compressed-gzip-trailing"))),
-        None,
-    );
-    assert_eq!(status_code(&run), 14, "{}", stderr_text(&run));
-    let expected = stored_frame_fields("compressed-gzip");
-    assert_eq!(
-        run.stdout, expected.stdout,
-        "frames decoded before the trailing data were not printed"
-    );
-}
-
-#[test]
-fn oversized_zstd_window_and_legacy_lz4_exit_three() {
-    for name in ["compressed-zstd-window", "compressed-lz4-legacy"] {
-        let run = run(&file_args(&fixture_path(fixture(name))), None);
-        assert_eq!(status_code(&run), 3, "{name}: {}", stderr_text(&run));
-        assert!(run.stdout.is_empty(), "{name} printed frames");
-        assert!(
-            stderr_text(&run).starts_with("packetfin:"),
-            "{name} used foreign diagnostic text: {}",
-            stderr_text(&run)
-        );
-    }
-}
-
-#[test]
-fn detection_uses_the_magic_not_the_file_name() {
-    let fixture = fixture("compressed-gzip");
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("compressed-input.dat");
-    if let Err(error) = std::fs::write(&path, fixture_bytes(fixture)) {
-        eprintln!("cannot write {}: {error}", path.display());
-        std::process::exit(1);
-    }
-    let run = run(&file_args(&path), None);
-    assert_golden("compressed-gzip", &run);
-}
-
-#[test]
 fn unsupported_compression_magics_exit_three() {
     let bzip2 = b"BZh9\x31\x41\x59\x26\x53\x59\x00\x00\x00\x00";
     let xz = b"\xfd7zXZ\x00\x00\x04\xe6\xd6\xb4F";
@@ -356,6 +217,41 @@ fn two_byte_gzip_magic_is_recognized_as_truncated() {
     assert_eq!(status_code(&run), 3, "{}", stderr_text(&run));
     assert!(run.stdout.is_empty());
     assert!(stderr_text(&run).starts_with("packetfin:"));
+}
+
+/// The damaged fixtures that no golden case covers.
+#[test]
+fn damaged_streams_keep_the_frames_before_the_damage() {
+    for (name, status, frames) in [
+        ("compressed-gzip-bad-deflate-frames", 14, 1),
+        ("compressed-gzip-trailing-magic-byte", 14, 3),
+        ("compressed-zstd-truncated", 3, 0),
+        ("compressed-zstd-truncated-after-header", 14, 1),
+        ("compressed-zstd-bad-checksum", 3, 3),
+        ("compressed-zstd-content-size-bad", 3, 3),
+        ("compressed-zstd-content-size-zero", 3, 3),
+        ("compressed-skippable-truncated-header", 3, 0),
+        ("compressed-skippable-truncated-payload", 3, 0),
+        ("compressed-skippable-huge", 3, 0),
+    ] {
+        let run = run(&file_args(&fixture_path(fixture(name))), None);
+        let stderr = stderr_text(&run);
+        assert_eq!(status_code(&run), status, "{name}: {stderr}");
+        assert_eq!(line_count(&run), frames, "{name}: {stderr}");
+        assert!(stderr.starts_with("packetfin:"), "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn a_stream_without_data_is_an_empty_capture() {
+    for data in [
+        compress::zstd_frame_with_content_size(&[], 0),
+        compress::skippable_frame(14, b"seek table"),
+    ] {
+        let run = run(&stdin_args(), Some(&data));
+        assert_eq!(status_code(&run), 0, "{}", stderr_text(&run));
+        assert!(run.stdout.is_empty());
+    }
 }
 
 #[test]
@@ -409,77 +305,6 @@ fn unnamed_container_failures_follow_the_taxonomy() {
 }
 
 #[test]
-fn gzip_mid_deflate_truncation_keeps_decoded_frames() {
-    for name in [
-        "compressed-gzip-mid-deflate",
-        "compressed-gzip-multimember-truncated",
-    ] {
-        let run = run(&file_args(&fixture_path(fixture(name))), None);
-        assert_eq!(status_code(&run), 14, "{name}: {}", stderr_text(&run));
-        assert_eq!(
-            line_count(&run),
-            2,
-            "{name} dropped frames decoded before the cut"
-        );
-    }
-}
-
-#[test]
-fn corruption_mapping_is_per_container() {
-    // gzip CRC corruption after frames: exit 14.
-    let gzip = run(
-        &file_args(&fixture_path(fixture("compressed-gzip-bad-crc-frames"))),
-        None,
-    );
-    assert_eq!(status_code(&gzip), 14, "{}", stderr_text(&gzip));
-    assert_eq!(line_count(&gzip), 3);
-
-    // zstd content-size and checksum corruption stays exit 3, while the
-    // frames decoded before the mismatch are kept.
-    for name in [
-        "compressed-zstd-content-size-bad",
-        "compressed-zstd-bad-checksum",
-    ] {
-        let zstd = run(&file_args(&fixture_path(fixture(name))), None);
-        assert_eq!(status_code(&zstd), 3, "{name}: {}", stderr_text(&zstd));
-        assert_eq!(line_count(&zstd), 3, "{name} dropped decoded frames");
-    }
-
-    // lz4 corruption after the capture header: exit 14.
-    let lz4 = run(
-        &file_args(&fixture_path(fixture("compressed-lz4-bad-checksum"))),
-        None,
-    );
-    assert_eq!(status_code(&lz4), 14, "{}", stderr_text(&lz4));
-    assert_eq!(line_count(&lz4), 3);
-
-    // lz4 corruption in the frame header, before any capture data: exit 3.
-    let lz4_header = run(
-        &file_args(&fixture_path(fixture("compressed-lz4-bad-header"))),
-        None,
-    );
-    assert_eq!(status_code(&lz4_header), 3, "{}", stderr_text(&lz4_header));
-    assert!(lz4_header.stdout.is_empty());
-}
-
-#[test]
-fn zstd_declared_zero_content_size_with_data_exits_three() {
-    let observed = run(
-        &file_args(&fixture_path(fixture("compressed-zstd-content-size-zero"))),
-        None,
-    );
-    assert_eq!(status_code(&observed), 3, "{}", stderr_text(&observed));
-    assert_eq!(line_count(&observed), 3, "decoded frames were dropped");
-
-    // An empty frame with the same declaration is valid and produces no
-    // capture data (exit 0), distinguishing absent from declared-zero.
-    let empty = packetfin_testkit::compress::zstd_frame_with_content_size(&[], 0);
-    let observed = run(&stdin_args(), Some(&empty));
-    assert_eq!(status_code(&observed), 0, "{}", stderr_text(&observed));
-    assert!(observed.stdout.is_empty());
-}
-
-#[test]
 fn skippable_frames_decode_like_the_plain_stream() {
     let expected = stored_frame_fields("compressed-gzip");
     for name in [
@@ -498,56 +323,4 @@ fn skippable_frames_decode_like_the_plain_stream() {
             "{name}: skippable metadata changed the decoded frames"
         );
     }
-}
-
-#[test]
-fn skippable_frames_decode_from_standard_input() {
-    let expected = stored_frame_fields("compressed-gzip");
-    for name in [
-        "compressed-zstd-skippable-middle",
-        "compressed-lz4-skippable-middle",
-    ] {
-        let run = run(&stdin_args(), Some(&fixture_bytes(fixture(name))));
-        assert_eq!(status_code(&run), 0, "{name}: {}", stderr_text(&run));
-        assert_eq!(run.stdout, expected.stdout, "{name}: stdin differs");
-    }
-}
-
-#[test]
-fn malformed_skippable_frames_are_bounded() {
-    for name in [
-        "compressed-skippable-truncated-header",
-        "compressed-skippable-truncated-payload",
-        "compressed-skippable-huge",
-    ] {
-        let run = run(&file_args(&fixture_path(fixture(name))), None);
-        assert_eq!(status_code(&run), 3, "{name}: {}", stderr_text(&run));
-        assert!(run.stdout.is_empty(), "{name} printed frames");
-        assert!(
-            stderr_text(&run).starts_with("packetfin:"),
-            "{name} used foreign diagnostic text"
-        );
-    }
-}
-
-#[test]
-fn skippable_only_input_is_an_empty_capture() {
-    let data = packetfin_testkit::compress::skippable_frame(14, b"seek table");
-    let run = run(&stdin_args(), Some(&data));
-    assert_eq!(status_code(&run), 0, "{}", stderr_text(&run));
-    assert!(run.stdout.is_empty());
-}
-
-#[test]
-fn lone_trailing_gzip_magic_byte_is_exit_fourteen() {
-    // All frames still print, but the trailing byte is reported as a damaged
-    // stream instead of being ignored.
-    let observed = run(
-        &file_args(&fixture_path(fixture(
-            "compressed-gzip-trailing-magic-byte",
-        ))),
-        None,
-    );
-    assert_eq!(status_code(&observed), 14, "{}", stderr_text(&observed));
-    assert_eq!(line_count(&observed), 3);
 }

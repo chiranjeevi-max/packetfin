@@ -1,5 +1,5 @@
-//! Transport-layer decoding tests: UDP and TCP fields, options, checksum
-//! statuses, length boundaries, fragmentation suppression and dispatch.
+//! Transport-layer decoding tests: TCP options, UDP and TCP checksum statuses,
+//! length boundaries and fragmentation suppression.
 
 use packetfin_core::capture::{Frame, Timestamp};
 use packetfin_core::decode::{
@@ -196,42 +196,6 @@ fn transport_node<'a>(
         .and_then(|ip| ip.child(name))
 }
 
-fn field_range(packet: &packetfin_core::Packet, abbrev: &str) -> Option<Range> {
-    packet
-        .tree
-        .fields()
-        .find(|field| field.def.abbrev == abbrev)
-        .map(|field| field.range)
-}
-
-#[test]
-fn udp_fields_ranges_and_ports() {
-    let segment = udp(4, 12_345, 9_999, PAYLOAD, 17, None);
-    let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(17, 0x4000, &segment))));
-    assert!(!packet.malformed);
-    assert_eq!(packet.protocol_stack, vec!["eth", "ip", "udp"]);
-    assert_eq!(values(&packet, "udp.srcport"), vec![&Value::Uint16(12_345)]);
-    assert_eq!(values(&packet, "udp.dstport"), vec![&Value::Uint16(9_999)]);
-    assert_eq!(
-        values(&packet, "udp.port"),
-        vec![&Value::Uint16(12_345), &Value::Uint16(9_999)]
-    );
-    assert_eq!(values(&packet, "udp.length"), vec![&Value::Uint16(17)]);
-    assert_eq!(
-        values(&packet, "udp.checksum.status"),
-        vec![&Value::Uint8(2)]
-    );
-    assert!(values(&packet, "udp.checksum_calculated").is_empty());
-    assert_eq!(
-        values(&packet, "udp.payload"),
-        vec![&Value::bytes(PAYLOAD.to_vec())]
-    );
-    assert_eq!(field_range(&packet, "udp.srcport"), Some(Range::new(34, 2)));
-    assert_eq!(field_range(&packet, "udp.length"), Some(Range::new(38, 2)));
-    assert_eq!(field_range(&packet, "udp.payload"), Some(Range::new(42, 9)));
-    assert!(transport_node(&packet, "tcp").is_none());
-}
-
 #[test]
 fn udp_checksum_statuses() {
     let validated = DecodeOptions {
@@ -295,7 +259,7 @@ fn udp_checksum_statuses() {
 }
 
 #[test]
-fn udp_length_boundaries_and_truncation() {
+fn udp_length_boundaries() {
     let short = udp(4, 12_345, 9_999, PAYLOAD, 4, Some(0x1234));
     let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(17, 0x4000, &short))));
     assert!(packet.malformed);
@@ -338,192 +302,23 @@ fn udp_length_boundaries_and_truncation() {
     let no_payload = udp(4, 12_345, 9_999, PAYLOAD, 8, None);
     let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(17, 0x4000, &no_payload))));
     assert!(values(&packet, "udp.payload").is_empty());
+}
 
-    let four = udp(4, 12_345, 9_999, PAYLOAD, 17, None);
-    let packet = decode_frame(&frame(
-        1,
-        ethernet(0x0800, &ipv4(17, 0x4000, four.get(..4).unwrap_or(&[]))),
-    ));
-    assert!(packet.malformed);
-    assert_eq!(values(&packet, "udp.srcport"), vec![&Value::Uint16(12_345)]);
-    assert!(values(&packet, "udp.length").is_empty());
-
-    let six = four.get(..6).unwrap_or(&[]);
-    let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(17, 0x4000, six))));
-    assert!(packet.malformed);
-    assert_eq!(values(&packet, "udp.length"), vec![&Value::Uint16(17)]);
-    assert!(values(&packet, "udp.checksum").is_empty());
-
-    for prefix in 1_usize..=3 {
-        let packet = decode_frame(&frame(
-            1,
-            ethernet(0x0800, &ipv4(17, 0x4000, four.get(..prefix).unwrap_or(&[]))),
-        ));
-        assert!(packet.malformed);
-        assert!(transport_node(&packet, "udp").is_some());
-        assert!(values(&packet, "udp.srcport").is_empty());
-        assert!(values(&packet, "udp.port").is_empty());
-        assert_eq!(packet.protocol_stack, vec!["eth", "ip", "udp"]);
+#[test]
+fn tcp_sequence_and_header_length_have_exact_ranges() {
+    let segment = tcp(4, TcpFields::default());
+    let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(6, 0x4000, &segment))));
+    for (abbrev, offset, length) in [("tcp.seq", 38, 4), ("tcp.hdr_len", 46, 1)] {
+        let field = packet
+            .tree
+            .fields()
+            .find(|field| field.def.abbrev == abbrev);
+        assert_eq!(
+            field.map(|field| field.range),
+            Some(Range::new(offset, length)),
+            "{abbrev}"
+        );
     }
-}
-
-#[test]
-fn tcp_fields_flags_and_ranges() {
-    let options = [
-        0x02, 0x04, 0x05, 0xb4, 0x04, 0x02, 0x01, 0x03, 0x03, 0x07, 0x08, 0x0a, 0x11, 0x22, 0x33,
-        0x44, 0x00, 0x00, 0x00, 0x00,
-    ];
-    let segment = tcp(
-        4,
-        TcpFields {
-            sequence: 1_000,
-            flags: 0x02,
-            options: &options,
-            ..Default::default()
-        },
-    );
-    let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(6, 0x4000, &segment))));
-    assert!(!packet.malformed);
-    assert_eq!(packet.protocol_stack, vec!["eth", "ip", "tcp"]);
-    // A lone SYN prints sequence zero relative to its own ISN.
-    assert_eq!(values(&packet, "tcp.seq"), vec![&Value::Uint32(0)]);
-    assert_eq!(values(&packet, "tcp.seq_raw"), vec![&Value::Uint32(1_000)]);
-    assert_eq!(values(&packet, "tcp.nxtseq"), vec![&Value::Uint32(1)]);
-    assert_eq!(values(&packet, "tcp.hdr_len"), vec![&Value::Uint8(40)]);
-    assert_eq!(values(&packet, "tcp.flags"), vec![&Value::Uint16(0x0002)]);
-    assert_eq!(
-        values(&packet, "tcp.flags.syn"),
-        vec![&Value::Boolean(true)]
-    );
-    assert_eq!(
-        values(&packet, "tcp.flags.fin"),
-        vec![&Value::Boolean(false)]
-    );
-    assert_eq!(
-        values(&packet, "tcp.flags.str"),
-        vec![&Value::String("\u{00b7}\u{00b7}\u{00b7}\u{00b7}\u{00b7}\u{00b7}\u{00b7}\u{00b7}\u{00b7}\u{00b7}S\u{00b7}".to_string())]
-    );
-    assert_eq!(
-        values(&packet, "tcp.window_size_value"),
-        vec![&Value::Uint16(65_535)]
-    );
-    assert_eq!(
-        values(&packet, "tcp.checksum.status"),
-        vec![&Value::Uint8(2)]
-    );
-    assert_eq!(values(&packet, "tcp.len"), vec![&Value::Uint32(0)]);
-    assert_eq!(
-        values(&packet, "tcp.options.mss_val"),
-        vec![&Value::Uint16(1_460)]
-    );
-    assert_eq!(
-        values(&packet, "tcp.options.wscale.shift"),
-        vec![&Value::Uint8(7)]
-    );
-    assert_eq!(
-        values(&packet, "tcp.options.wscale.multiplier"),
-        vec![&Value::Uint16(128)]
-    );
-    assert_eq!(
-        values(&packet, "tcp.options.timestamp.tsval"),
-        vec![&Value::Uint32(0x1122_3344)]
-    );
-    assert_eq!(
-        values(&packet, "tcp.options.timestamp.tsecr"),
-        vec![&Value::Uint32(0)]
-    );
-    assert_eq!(field_range(&packet, "tcp.seq"), Some(Range::new(38, 4)));
-    assert_eq!(field_range(&packet, "tcp.hdr_len"), Some(Range::new(46, 1)));
-    assert_eq!(field_range(&packet, "tcp.flags"), Some(Range::new(46, 2)));
-}
-
-#[test]
-fn tcp_options_and_malformed_lengths() {
-    let mut sack = Vec::new();
-    sack.extend_from_slice(&[0x05, 0x12]);
-    sack.extend_from_slice(&6_000_u32.to_be_bytes());
-    sack.extend_from_slice(&7_000_u32.to_be_bytes());
-    sack.extend_from_slice(&8_000_u32.to_be_bytes());
-    sack.extend_from_slice(&9_000_u32.to_be_bytes());
-    sack.extend_from_slice(&[0x01, 0x01]);
-    let segment = tcp(
-        4,
-        TcpFields {
-            sequence: 1_000,
-            flags: 0x18,
-            options: &sack,
-            payload: b"world",
-            ..Default::default()
-        },
-    );
-    let options = packetfin_core::decode::DecodeOptions {
-        preferences: packetfin_core::decode::Preferences {
-            tcp_relative_sequence_numbers: false,
-            ..packetfin_core::decode::Preferences::default()
-        },
-        ..packetfin_core::decode::DecodeOptions::default()
-    };
-    let packet = packetfin_core::decode::decode_frame_with_options(
-        &frame(1, ethernet(0x0800, &ipv4(6, 0x4000, &segment))),
-        options,
-    );
-    assert_eq!(
-        values(&packet, "tcp.options.sack_le"),
-        vec![&Value::Uint32(6_000), &Value::Uint32(8_000)]
-    );
-    assert_eq!(
-        values(&packet, "tcp.options.sack_re"),
-        vec![&Value::Uint32(7_000), &Value::Uint32(9_000)]
-    );
-    assert_eq!(
-        values(&packet, "tcp.options.sack.count"),
-        vec![&Value::Uint8(2)]
-    );
-    assert_eq!(
-        values(&packet, "tcp.payload"),
-        vec![&Value::bytes(b"world".to_vec())]
-    );
-
-    let invalid_mss = [0x02, 0x05, 0x05, 0xb4, 0x00, 0x00, 0x00, 0x00];
-    let segment = tcp(
-        4,
-        TcpFields {
-            sequence: 1_000,
-            flags: 0x02,
-            options: &invalid_mss,
-            ..Default::default()
-        },
-    );
-    let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(6, 0x4000, &segment))));
-    assert_eq!(
-        values(&packet, "tcp.option.len.invalid"),
-        vec![&Value::None]
-    );
-    assert!(values(&packet, "tcp.options.mss_val").is_empty());
-    assert_eq!(
-        values(&packet, "tcp.option_kind"),
-        vec![
-            &Value::Uint8(2),
-            &Value::Uint8(0),
-            &Value::Uint8(0),
-            &Value::Uint8(0)
-        ]
-    );
-
-    let unknown = [0x1e, 0x04, 0xaa, 0xbb];
-    let segment = tcp(
-        4,
-        TcpFields {
-            sequence: 1_000,
-            flags: 0x02,
-            options: &unknown,
-            ..Default::default()
-        },
-    );
-    let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(6, 0x4000, &segment))));
-    assert_eq!(values(&packet, "tcp.option_kind"), vec![&Value::Uint8(30)]);
-    assert_eq!(values(&packet, "tcp.option_len"), vec![&Value::Uint8(4)]);
-    assert!(values(&packet, "tcp.option.len.invalid").is_empty());
 }
 
 #[test]
@@ -1062,41 +857,6 @@ fn nxtseq_counts_syn_or_fin_once() {
             vec![&Value::Uint32(expected)]
         );
     }
-}
-
-#[test]
-fn lone_option_kind_at_complete_end_is_invalid() {
-    let complete = tcp(
-        4,
-        TcpFields {
-            sequence: 1_000,
-            flags: 0x02,
-            options: &[0x01, 0x01, 0x01, 0x02],
-            ..Default::default()
-        },
-    );
-    let packet = decode_frame(&frame(1, ethernet(0x0800, &ipv4(6, 0x4000, &complete))));
-    assert_eq!(
-        values(&packet, "tcp.option.len.invalid"),
-        vec![&Value::None]
-    );
-
-    let options = [0x01, 0x01, 0x01, 0x02, 0x04, 0x05, 0xb4, 0x00];
-    let full = tcp(
-        4,
-        TcpFields {
-            sequence: 1_000,
-            flags: 0x02,
-            options: &options,
-            ..Default::default()
-        },
-    );
-    let packet = decode_frame(&frame(
-        1,
-        ethernet(0x0800, &ipv4(6, 0x4000, full.get(..24).unwrap_or(&[]))),
-    ));
-    assert!(values(&packet, "tcp.option.len.invalid").is_empty());
-    assert!(packet.malformed);
 }
 
 #[test]

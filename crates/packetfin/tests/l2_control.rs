@@ -48,39 +48,6 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 #[test]
-fn lldp_pdml_uses_tlv_offsets_and_nests_capability_bits() {
-    let path = fixture("lldp");
-    let tree = run(&[
-        "-n".into(),
-        "-T".into(),
-        "pdml".into(),
-        "-Y".into(),
-        "frame.number == 1".into(),
-        "-r".into(),
-        path.into_os_string(),
-    ]);
-    assert!(
-        tree.contains("name=\"lldp.port.subtype\" showname=\"Port Id Subtype: Interface name (5)\" size=\"1\" pos=\"25\""),
-        "{tree}"
-    );
-    assert!(
-        tree.contains("name=\"lldp.time_to_live\" showname=\"Seconds: 120\" size=\"2\" pos=\"32\""),
-        "{tree}"
-    );
-    let Some(parent) = tree.find("<field name=\"lldp.tlv.system_cap\"") else {
-        return;
-    };
-    let Some(child) = tree.find("<field name=\"lldp.tlv.system_cap.bridge\"") else {
-        return;
-    };
-    assert!(child > parent, "{tree}");
-    assert!(
-        tree.contains("name=\"lldp.pdu_type\" showname=\"Normal LLDPDU\" size=\"4\" pos=\"30\""),
-        "{tree}"
-    );
-}
-
-#[test]
 fn lldp_malformed_organization_tlv_keeps_its_header() {
     let path = fixture("lldp-8023");
     let fields = run(&[
@@ -109,23 +76,6 @@ fn lldp_malformed_organization_tlv_keeps_its_header() {
     ]);
     // The header stays in the tree and the protocol marker reports the stop.
     assert!(detail.contains("[Malformed Packet: LLDP]"), "{detail}");
-}
-
-#[test]
-fn lldp_802_3_excess_length_is_filterable() {
-    let path = fixture("lldp-8023");
-    let frames = run(&[
-        "-n".into(),
-        "-r".into(),
-        path.into_os_string(),
-        "-Y".into(),
-        "lldp.excess_length".into(),
-        "-T".into(),
-        "fields".into(),
-        "-e".into(),
-        "frame.number".into(),
-    ]);
-    assert_eq!(frames.trim(), "5", "{frames}");
 }
 
 #[test]

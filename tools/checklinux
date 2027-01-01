@@ -56,8 +56,9 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
 
 image="rust:1.100.0-slim-bookworm"
-# The inode tells apart checkouts that have used the same path.
-checkout_id="$(ls -di "$repo_root")"
+# A new checkout can get the path and inode of a deleted one, but not its
+# creation time. GNU and BSD stat take different options.
+checkout_id="$(stat -c '%n %i %W' "$repo_root" 2>/dev/null || stat -f '%N %i %B' "$repo_root")"
 target_volume="packetfin-linux-target-$(cksum <<<"$checkout_id" | cut -d ' ' -f 1)"
 registry_volume="packetfin-linux-registry"
 

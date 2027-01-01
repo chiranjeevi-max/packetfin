@@ -269,7 +269,8 @@ pub struct DecodeContext<'a> {
     /// The enclosing IP header declares how long its payload is, while the
     /// frame may hold fewer bytes. The minimum is the length the transport
     /// layer reports; a capture cut inside the payload is not a malformed
-    /// message and its checksum is unverified.
+    /// message and its checksum is unverified. Inside a UDP payload, this is
+    /// the UDP Length minus the 8-byte header.
     pub reported_length: usize,
     /// Original length of the whole frame on the wire.
     pub frame_reported_length: usize,

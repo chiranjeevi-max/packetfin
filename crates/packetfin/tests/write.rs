@@ -717,7 +717,7 @@ fn timestamp_beyond_pcap_seconds_exits_fifteen_with_a_header_only_file() {
 }
 
 #[test]
-fn oversized_frame_exits_fifteen() {
+fn oversized_classic_pcap_frame_exits_fifteen() {
     let directory = scratch("oversize");
     must(fs::create_dir_all(&directory), "scratch directory");
     let mut file = pcapng::PcapNg::new(ByteOrder::Little);
@@ -738,11 +738,13 @@ fn oversized_frame_exits_fifteen() {
         "oversize.pcapng",
         &must(file.to_bytes(), "build pcapng"),
     );
-    let output = directory.join("out.pcapng");
+    let output = directory.join("out.pcap");
     let run = invoke(&[
         "-n",
         "-r",
         must_some(input.to_str(), "utf-8 path"),
+        "-F",
+        "pcap",
         "-w",
         must_some(output.to_str(), "utf-8 path"),
     ]);
@@ -843,11 +845,12 @@ fn pcapng_partial_epb() -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn run_with_timeout(args: &[&str], timeout: std::time::Duration) -> Run {
+fn run_with_timeout(args: &[&str], cwd: &Path, stdin: Stdio) -> Run {
+    let timeout = std::time::Duration::from_secs(5);
     let mut child = match Command::new(BIN)
         .args(args)
-        .current_dir(golden::repo_root())
-        .stdin(Stdio::null())
+        .current_dir(cwd)
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1113,6 +1116,34 @@ fn compressed_sources_use_decompressed_source_offsets() {
 
 #[cfg(unix)]
 #[test]
+fn single_pass_rejects_fifo_aliases_before_reading() {
+    let directory = scratch("fifo-alias");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let fifo = directory.join("capture.fifo");
+    assert!(must(Command::new("mkfifo").arg(&fifo).status(), "mkfifo").success());
+    let alias = directory.join("-");
+    must(std::os::unix::fs::symlink(&fifo, &alias), "link FIFO");
+    let input = must_some(fifo.to_str(), "FIFO");
+    let output = must_some(alias.to_str(), "alias");
+    let pipe = must(
+        fs::File::options().read(true).write(true).open(&fifo),
+        "open FIFO",
+    );
+    for (input, option, output, stdin) in [
+        (input, "-w", output, Stdio::null()),
+        // Only -r and -w read `-` as a stream.
+        (input, "--export-tls-session-keys", "-", Stdio::null()),
+        ("-", "-w", output, pipe.into()),
+    ] {
+        let run = run_with_timeout(&["-n", "-r", input, option, output], &directory, stdin);
+        assert_eq!(run.status.code(), Some(1), "{input} {option}");
+        assert!(String::from_utf8_lossy(&run.stderr).contains("same file"));
+    }
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
 fn two_pass_rejects_non_regular_and_fifo_inputs() {
     let directory = scratch("two-pass-special");
     must(fs::create_dir_all(&directory), "scratch directory");
@@ -1140,7 +1171,8 @@ fn two_pass_rejects_non_regular_and_fifo_inputs() {
             "-w",
             output_text,
         ],
-        std::time::Duration::from_secs(5),
+        &directory,
+        Stdio::null(),
     );
     assert_eq!(
         run.status.code(),
@@ -1161,7 +1193,8 @@ fn two_pass_rejects_non_regular_and_fifo_inputs() {
             "-e",
             "frame.number",
         ],
-        std::time::Duration::from_secs(5),
+        &directory,
+        Stdio::null(),
     );
     assert_eq!(run.status.code(), Some(3));
     let _ = fs::remove_dir_all(&directory);
@@ -1169,28 +1202,35 @@ fn two_pass_rejects_non_regular_and_fifo_inputs() {
 
 #[cfg(unix)]
 #[test]
-fn two_pass_reads_a_regular_file_through_dev_stdin() {
-    let capture = golden::fixtures_dir().join("rewrite-basic.pcap");
-    for path in ["/dev/stdin", "/dev/fd/0"] {
-        let file = must(fs::File::open(&capture), "open capture");
-        let output = must(
-            Command::new(BIN)
-                .args(["-n", "-2", "-r", path, "-T", "fields", "-e", "frame.number"])
-                .current_dir(golden::repo_root())
-                .stdin(Stdio::from(file))
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output(),
-            "run packetfin",
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{path}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, b"1\n2\n3\n4\n5\n6\n", "{path}");
-    }
+fn two_pass_replays_from_the_initial_offset() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Seek as _;
+
+    // /dev/fd/0 inherits the offset on macOS and opens at zero on Linux.
+    // Embed one capture as the only packet of another, after its file and
+    // packet headers, so both are readable.
+    let directory = scratch("input-offset");
+    fs::create_dir_all(&directory)?;
+    let inner = fs::read(golden::fixtures_dir().join("rewrite-basic.pcap"))?;
+    let mut outer = pcap::Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
+    outer.push(Timestamp::new(1, 0), inner)?;
+    let path = write_capture(&directory, "nested.pcap", &outer.to_bytes()?);
+    let read = |flag: Option<&str>| -> std::io::Result<Vec<u8>> {
+        let mut file = fs::File::open(&path)?;
+        file.seek(std::io::SeekFrom::Start(24 + 16))?;
+        let run = Command::new(BIN)
+            .args(flag)
+            .args(["-n", "-r", "/dev/fd/0", "-w", "-"])
+            .stdin(file)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{stderr}");
+        Ok(run.stdout)
+    };
+    let single = read(None)?;
+    assert!(!single.is_empty());
+    assert_eq!(read(Some("-2"))?, single);
+    fs::remove_dir_all(directory)?;
+    Ok(())
 }
 
 #[test]
@@ -1311,87 +1351,74 @@ fn two_pass_with_no_matches_writes_metadata_without_exports() {
 }
 
 #[test]
-fn two_pass_refuses_to_overwrite_its_input() {
-    let directory = scratch("same-path");
+fn the_output_cannot_overwrite_the_capture_being_read() {
+    let directory = scratch("same-file");
     must(fs::create_dir_all(&directory), "scratch directory");
-    let path = directory.join("same.pcap");
     let original = must(
         fs::read(golden::fixtures_dir().join("rewrite-basic.pcap")),
         "read fixture",
     );
-    must(fs::write(&path, &original), "write input");
-    let path_text = must_some(path.to_str(), "utf-8 path");
-    let run = invoke(&["-n", "-2", "-r", path_text, "-w", path_text]);
-    assert_eq!(
-        run.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert_eq!(must(fs::read(&path), "read input"), original);
-    let _ = fs::remove_dir_all(&directory);
-}
-
-#[test]
-fn single_pass_refuses_to_overwrite_its_input() {
-    // A capture small enough to fit the read buffer was silently replaced:
-    // the whole input was already in memory when the writer truncated the
-    // path, so the run finished with exit 14 and a rewritten file instead of
-    // leaving the input intact.
-    let directory = scratch("same-path-single");
-    must(fs::create_dir_all(&directory), "scratch directory");
-    for fixture in ["rewrite-basic.pcap", "arp-request.pcap"] {
-        let path = directory.join(fixture);
-        let original = must(
-            fs::read(golden::fixtures_dir().join(fixture)),
-            "read fixture",
+    let path = write_capture(&directory, "in.pcap", &original);
+    let path = must_some(path.to_str(), "utf-8 path");
+    // Standard input and output are both open on the capture.
+    for (flags, input, output) in [
+        (None, path, path),
+        (Some("-2"), path, path),
+        (None, "-", path),
+        (None, path, "-"),
+        #[cfg(unix)]
+        (None, path, "/dev/fd/0"),
+    ] {
+        let open = || fs::File::options().read(true).append(true).open(path);
+        let run = must(
+            Command::new(BIN)
+                .args(flags)
+                // Without a limit, a run that reads its own output never ends.
+                .args(["-c", "1", "-r", input, "-w", output])
+                .stdin(must(open(), "open stdin"))
+                .stdout(must(open(), "open stdout"))
+                .output(),
+            "run packetfin",
         );
-        must(fs::write(&path, &original), "write input");
-        let path_text = must_some(path.to_str(), "utf-8 path");
-        let run = invoke(&["-n", "-r", path_text, "-w", path_text]);
-        assert_eq!(
-            run.status.code(),
-            Some(1),
-            "{}",
+        let case = format!(
+            "{flags:?} {input} to {output}: {}",
             String::from_utf8_lossy(&run.stderr)
         );
-        assert_eq!(must(fs::read(&path), "read input"), original, "{fixture}");
+        assert_eq!(run.status.code(), Some(1), "{case}");
+        assert_eq!(must(fs::read(path), "read input"), original, "{case}");
     }
     let _ = fs::remove_dir_all(&directory);
 }
 
+#[cfg(unix)]
 #[test]
-fn stdin_redirect_refuses_to_overwrite_its_input() {
-    // `-r -` names standard input by a sentinel that does not exist on disk,
-    // so the identity check looked up a file called `-` and found nothing.
-    // A shell redirect from a regular file therefore rewrote that file: the
-    // writer truncated it while the reader had already buffered its bytes.
-    let directory = scratch("stdin-same");
-    must(fs::create_dir_all(&directory), "scratch directory");
-    let path = directory.join("in.pcapng");
-    let original = must(
-        fs::read(golden::fixtures_dir().join("rewrite-basic.pcap")),
-        "read fixture",
-    );
-    must(fs::write(&path, &original), "write input");
-    let path_text = must_some(path.to_str(), "utf-8 path");
-    let input = must(fs::File::open(&path), "open input");
-    let output = Command::new(BIN)
-        .args(["-n", "-r", "-", "-w", path_text])
-        .current_dir(golden::repo_root())
-        .stdin(Stdio::from(input))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-    let output = must(output, "run");
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(must(fs::read(&path), "read input"), original);
-    let _ = fs::remove_dir_all(&directory);
+fn a_named_output_starts_over_and_redirected_stdout_appends() -> std::io::Result<()> {
+    use std::io::Seek as _;
+
+    let directory = scratch("output-offset");
+    fs::create_dir_all(&directory)?;
+    let input = golden::fixtures_dir().join("rewrite-basic.pcap");
+    let write_to = |output: &str| {
+        let mut command = Command::new(BIN);
+        command.arg("-r").arg(&input).args(["-w", output]);
+        command
+    };
+    // A pipe cannot be rewound or truncated.
+    let piped = write_to("/dev/stdout").output()?;
+    assert!(piped.status.success());
+
+    // On macOS, opening /dev/fd/0 inherits the offset.
+    let path = directory.join("out.pcapng");
+    let mut file = fs::File::create(&path)?;
+    file.write_all(&[0; 4096])?;
+    file.seek(std::io::SeekFrom::Start(48))?;
+    assert!(write_to("/dev/fd/0").stdin(file).status()?.success());
+    assert_eq!(fs::read(&path)?, piped.stdout);
+
+    let file = fs::File::options().append(true).open(&path)?;
+    assert!(write_to("-").stdout(file).status()?.success());
+    assert_eq!(fs::read(&path)?, piped.stdout.repeat(2));
+    fs::remove_dir_all(directory)
 }
 
 #[test]

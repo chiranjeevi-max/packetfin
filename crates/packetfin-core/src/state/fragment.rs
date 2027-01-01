@@ -20,7 +20,7 @@
 
 use std::mem::size_of;
 
-use super::StateValue;
+use super::{StateValue, timestamp_delta};
 use crate::capture::Timestamp;
 use crate::tree::{ExpertInfo, Group, Severity};
 
@@ -33,7 +33,7 @@ use crate::tree::{ExpertInfo, Group, Severity};
 /// timeout and merge the later datagram into the stale one.  Times are
 /// compared in whole nanoseconds, the finest resolution a capture records, so
 /// one nanosecond past the timeout is already stale.
-const REASSEMBLY_TIMEOUT_NANOS: i128 = 60_000_000_000;
+const REASSEMBLY_TIMEOUT_NANOS: i64 = 60_000_000_000;
 
 /// Most fragments retained for one datagram.
 pub(crate) const MAX_FRAGMENTS: usize = 128;
@@ -200,8 +200,7 @@ impl FragmentOutcome {
 pub(crate) struct FragmentBuffer {
     parts: Vec<FragmentRecord>,
     total_len: Option<usize>,
-    /// The first stored fragment's capture time in nanoseconds since the epoch.
-    first_seen: Option<i128>,
+    first_seen: Option<Timestamp>,
 }
 
 impl FragmentBuffer {
@@ -279,7 +278,7 @@ impl FragmentBuffer {
         };
 
         if self.first_seen.is_none() {
-            self.first_seen = part.timestamp.map(timestamp_nanos);
+            self.first_seen = part.timestamp;
         }
         self.parts.push(FragmentRecord {
             offset: part.offset,
@@ -346,7 +345,7 @@ impl FragmentBuffer {
         let (Some(first), Some(now)) = (self.first_seen, now) else {
             return;
         };
-        if timestamp_nanos(now).saturating_sub(first) > REASSEMBLY_TIMEOUT_NANOS {
+        if timestamp_delta(first, now) > REASSEMBLY_TIMEOUT_NANOS {
             self.parts.clear();
             self.total_len = None;
             self.first_seen = None;
@@ -420,14 +419,6 @@ impl FragmentBuffer {
             parts,
         }
     }
-}
-
-/// A capture time in nanoseconds since the epoch. `i128` holds every
-/// `i64` second count exactly, so no capture date saturates.
-fn timestamp_nanos(timestamp: Timestamp) -> i128 {
-    i128::from(timestamp.seconds)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(i128::from(timestamp.nanos))
 }
 
 impl StateValue for FragmentBuffer {
@@ -549,6 +540,31 @@ mod tests {
             complete(buffer.insert(timed(80, &last, 20, 2, false, 1_060), MAX_IPV4_DATAGRAM));
         assert_eq!(reassembled.total_len, 100);
         assert_eq!(&reassembled.data[80..], &last);
+    }
+
+    #[test]
+    fn expiry_handles_clock_extremes_and_missing_timestamps() {
+        let time = |seconds, nanos| Some(Timestamp { seconds, nanos });
+        let earliest = time(i64::MIN, 0);
+        let latest = time(i64::MAX, 999_999_999);
+        for (start, end, expired) in [
+            (earliest, latest, true),
+            (latest, earliest, false),
+            (None, latest, false),
+            (earliest, None, false),
+            (time(-1, 999_999_999), time(59, 999_999_999), false),
+            (time(-1, 999_999_999), time(60, 0), true),
+        ] {
+            let mut buffer = FragmentBuffer::default();
+            let mut first = part(0, &[1; 8], 8, 1, true);
+            first.timestamp = start;
+            assert!(matches!(
+                buffer.insert(first, MAX_IPV4_DATAGRAM),
+                FragmentOutcome::Buffered
+            ));
+            buffer.expire(end);
+            assert_eq!(buffer.is_empty(), expired, "{start:?} to {end:?}");
+        }
     }
 
     #[test]

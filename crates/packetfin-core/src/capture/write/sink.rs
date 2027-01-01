@@ -69,6 +69,34 @@ impl<W: Write> Output<W> {
         Ok(())
     }
 
+    /// Keep packet bytes borrowed and submit the block in one write when
+    /// the sink supports scatter/gather I/O.
+    pub(crate) fn write_slices<const N: usize>(
+        &mut self,
+        parts: [&[u8]; N],
+    ) -> Result<(), WriteError> {
+        let Some(Sink::Plain(writer)) = self.sink.as_mut() else {
+            for part in parts {
+                self.write_all(part)?;
+            }
+            return Ok(());
+        };
+        let mut slices = parts.map(io::IoSlice::new);
+        let mut remaining = slices.as_mut_slice();
+        while !remaining.is_empty() {
+            match writer.write_vectored(remaining) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => {
+                    io::IoSlice::advance_slices(&mut remaining, n);
+                    self.logical_bytes = self.logical_bytes.saturating_add(n as u64);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn logical_bytes(&self) -> u64 {
         self.logical_bytes
     }
@@ -203,7 +231,52 @@ mod tests {
     use std::io::{self, Read, Write};
     use std::rc::Rc;
 
-    use super::{Compression, Output, ZSTD_CHUNK};
+    use super::{Compression, Output, WriteError, ZSTD_CHUNK};
+
+    #[test]
+    fn interrupted_and_short_writes_resume_at_the_next_byte() -> Result<(), WriteError> {
+        struct ShortWriter {
+            interrupted: bool,
+            bytes: Vec<u8>,
+        }
+
+        impl Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.bytes.write(bytes.get(..2).unwrap_or(bytes))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let writer = ShortWriter {
+            interrupted: false,
+            bytes: Vec::new(),
+        };
+        let mut output = Output::new(writer, Compression::None);
+        output.write_slices([b"", b"abc", b"", b"def", b""])?;
+        assert_eq!(output.logical_bytes(), 6);
+        assert_eq!(output.into_inner()?.bytes, b"abcdef");
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_sink_counts_only_the_bytes_written() {
+        let mut bytes = [0; 4];
+        let mut output = Output::new(bytes.as_mut_slice(), Compression::None);
+        assert!(matches!(
+            output.write_slices([b"abc", b"def"]),
+            Err(WriteError::Io(error)) if error.kind() == io::ErrorKind::WriteZero
+        ));
+        assert_eq!(output.logical_bytes(), 4);
+        drop(output);
+        assert_eq!(&bytes, b"abcd");
+    }
 
     /// Decode every zstd frame in `bytes`, in order.
     fn decompress(mut bytes: &[u8]) -> Result<Vec<u8>, String> {

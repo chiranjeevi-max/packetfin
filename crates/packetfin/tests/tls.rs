@@ -553,7 +553,8 @@ fn export_truncates_an_existing_file() {
     let capture = fixture("tls12-gcm.pcap");
     let keylog = fixture("tls12-gcm-keys.log");
     let exported = directory.join("keys.log");
-    fs::write(&exported, b"PRESET\n").expect("preseed");
+    // Longer than the exported keys, so a leftover would show.
+    fs::write(&exported, "PRESET\n".repeat(100)).expect("preseed");
     let args: Vec<OsString> = [
         "-n",
         "-r",
@@ -634,6 +635,68 @@ fn export_file_is_private_and_does_not_chmod_a_symlink_target() {
         .mode()
         & 0o777;
     assert_eq!(mode, 0o644, "symlink target mode stays untouched");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn export_refuses_to_overwrite_the_capture() {
+    let directory = temp_path("export-alias");
+    let capture = directory.join("in.pcap");
+    let original = fs::read(fixture("tls12-gcm.pcap")).expect("fixture");
+    fs::write(&capture, &original).expect("capture");
+    let hard_link = directory.join("keys.log");
+    fs::hard_link(&capture, &hard_link).expect("hard link");
+    let written = directory.join("out.pcapng");
+    for keys in [
+        capture.as_path(),
+        hard_link.as_path(),
+        #[cfg(unix)]
+        Path::new("/dev/fd/0"),
+    ] {
+        let stdin = fs::File::options().read(true).write(true).open(&capture);
+        let output = Command::new(BIN)
+            .args([OsStr::new("-r"), capture.as_os_str()])
+            .args([OsStr::new("-w"), written.as_os_str()])
+            .args([OsStr::new("--export-tls-session-keys"), keys.as_os_str()])
+            .stdin(stdin.expect("open capture"))
+            .output()
+            .expect("run packetfin");
+        let (_, stderr) = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("same file"), "{stderr}");
+        assert!(fs::read(&capture).expect("capture") == original);
+        assert!(!written.exists(), "refuse before creating other output");
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn export_checks_the_file_it_truncates() {
+    let directory = temp_path("export-late-alias");
+    let capture = directory.join("in.pcap");
+    let original = fs::read(fixture("tls12-gcm.pcap")).expect("fixture");
+    fs::write(&capture, &original).expect("capture");
+    // This path names the capture only once the run has created `objects`.
+    let objects = directory.join("objects");
+    let keys = objects.join("../in.pcap");
+    let written = directory.join("out.pcapng");
+    for two_pass in [None, Some("-2")] {
+        let output = Command::new(BIN)
+            .args(two_pass)
+            .args([OsStr::new("-r"), capture.as_os_str()])
+            .args([OsStr::new("-w"), written.as_os_str()])
+            .args(["--export-objects", &format!("http,{}", objects.display())])
+            .args([OsStr::new("--export-tls-session-keys"), keys.as_os_str()])
+            .output()
+            .expect("run packetfin");
+        let (_, stderr) = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{two_pass:?}: {stderr}");
+        assert!(stderr.contains("same file"), "{two_pass:?}: {stderr}");
+        assert!(fs::read(&capture).expect("capture") == original);
+        assert!(!fs::read(&written).expect("finished output").is_empty());
+        fs::remove_dir(&objects).expect("directory made by the run");
+    }
     let _ = fs::remove_dir_all(&directory);
 }
 

@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions as FsOpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -26,6 +26,9 @@ use packetfin_core::{
 };
 
 use crate::cli::{CREATOR, WriteOptions};
+
+pub(super) const SAME_FILE: &str =
+    "the input and output name the same file; refusing to overwrite the capture it is reading";
 
 /// A writer failure with the exit status the read path must return.
 #[derive(Debug)]
@@ -53,10 +56,10 @@ pub struct WriterSession {
     comments: Vec<String>,
     ring_packets: Option<u64>,
     ring_filesize: Option<u64>,
-    ring_duration: Option<std::time::Duration>,
+    ring_duration: std::time::Duration,
     ring_files: Option<u64>,
     stop_after_files: Option<u64>,
-    writer: Option<CaptureWriter<Destination>>,
+    writer: Option<CaptureWriter<File>>,
     current: Option<PathBuf>,
     sequence: u64,
     packets_in_file: u64,
@@ -78,8 +81,8 @@ impl WriterSession {
     /// `None` means the command line did not request capture output. An open
     /// failure is exit 9: the output is created before the first record is
     /// read, and a path error wins over a later capture read error.
-    pub fn new(write: &WriteOptions) -> Result<Option<Self>, WriteFailure> {
-        Self::create(write, false, &[])
+    pub fn new(write: &WriteOptions, input: &File) -> Result<Option<Self>, WriteFailure> {
+        Self::create(write, Some(input), &[])
     }
 
     /// Create the session for a live capture, opening the output eagerly.
@@ -94,17 +97,18 @@ impl WriterSession {
         if interfaces.is_empty() {
             return Err(WriteFailure::new(1, "no capture interfaces were opened"));
         }
-        Self::create(write, true, interfaces)
+        Self::create(write, None, interfaces)
     }
 
     fn create(
         write: &WriteOptions,
-        live: bool,
+        input: Option<&File>,
         interfaces: &[InterfaceInfo],
     ) -> Result<Option<Self>, WriteFailure> {
         let Some(file) = write.file.clone() else {
             return Ok(None);
         };
+        let live = !interfaces.is_empty();
         let ring = &write.ring;
         let mut session = Self {
             file: file.clone(),
@@ -122,9 +126,8 @@ impl WriterSession {
             comments: write.comments.clone(),
             ring_packets: ring.packets,
             ring_filesize: ring.filesize,
-            // `-b duration:0` is accepted but never rotates, so a zero
-            // duration is inert rather than immediate.
-            ring_duration: ring.duration.filter(|duration| !duration.is_zero()),
+            // A zero duration disables timed rotation.
+            ring_duration: ring.duration.unwrap_or_default(),
             ring_files: ring.files,
             stop_after_files: write.autostop.files,
             writer: None,
@@ -143,7 +146,8 @@ impl WriterSession {
             interfaces: interfaces.to_vec(),
         };
         if file == Path::new("-") {
-            session.writer = Some(session.make_writer(Destination::Stdout(io::stdout())));
+            let stdout = create_output(&file, live, input)?;
+            session.writer = Some(session.make_writer(stdout));
             session.open_live_writer()?;
         } else {
             let first = if ring.rotates() {
@@ -153,7 +157,7 @@ impl WriterSession {
             } else {
                 file.clone()
             };
-            session.open(&first)?;
+            session.open(&first, input)?;
         }
         if let Some(path) = &ring.printname {
             let status = if session.live { 1 } else { 9 };
@@ -198,7 +202,7 @@ impl WriterSession {
             self.sequence = self.sequence.saturating_add(1);
             let path = ring_path(&self.file, self.sequence, &local_timestamp());
             self.rotate_before_next = false;
-            self.open(&path)?;
+            self.open(&path, None)?;
         }
         let Some(writer) = &mut self.writer else {
             return Ok(());
@@ -267,7 +271,7 @@ impl WriterSession {
         Ok(())
     }
 
-    fn make_writer(&self, destination: Destination) -> CaptureWriter<Destination> {
+    fn make_writer(&self, destination: File) -> CaptureWriter<File> {
         CaptureWriter::new(
             destination,
             WriterOptions {
@@ -280,14 +284,9 @@ impl WriterSession {
     }
 
     /// Open `path` as the current output file.
-    fn open(&mut self, path: &Path) -> Result<(), WriteFailure> {
-        let file = create_output(path, self.live).map_err(|error| {
-            // A path failure before capture is read-mode 9 and live 1; the
-            // later writer-failure mapping does not apply to creation.
-            let status = if self.live { 1 } else { 9 };
-            WriteFailure::new(status, format!("cannot create {}: {error}", path.display()))
-        })?;
-        self.writer = Some(self.make_writer(Destination::File(file)));
+    fn open(&mut self, path: &Path, input: Option<&File>) -> Result<(), WriteFailure> {
+        let file = create_output(path, self.live, input)?;
+        self.writer = Some(self.make_writer(file));
         self.current = Some(path.to_path_buf());
         self.packets_in_file = 0;
         self.opened_at = Instant::now();
@@ -363,12 +362,7 @@ impl WriterSession {
         {
             return true;
         }
-        if let Some(duration) = self.ring_duration
-            && self.opened_at.elapsed() >= duration
-        {
-            return true;
-        }
-        false
+        !self.ring_duration.is_zero() && self.opened_at.elapsed() >= self.ring_duration
     }
 
     fn rotate(&mut self, eager: bool) -> Result<(), WriteFailure> {
@@ -387,7 +381,7 @@ impl WriterSession {
         if eager {
             self.sequence = self.sequence.saturating_add(1);
             let path = ring_path(&self.file, self.sequence, &local_timestamp());
-            self.open(&path)?;
+            self.open(&path, None)?;
         } else {
             // A packet-driven rotation creates the next member only when
             // another packet arrives, so a run that ends exactly on the
@@ -453,45 +447,86 @@ impl WriterSession {
 /// The mode is requested at creation so no window exposes a new live capture
 /// at the umask default. A later chmod is limited to regular files: devices
 /// such as `/dev/null` and FIFOs must keep their own permissions.
-fn create_output(path: &Path, live: bool) -> io::Result<File> {
+fn create_output(path: &Path, live: bool, input: Option<&File>) -> Result<File, WriteFailure> {
+    let failure = |error: io::Error| {
+        let status = if live { 1 } else { 9 };
+        WriteFailure::new(status, format!("cannot create {}: {error}", path.display()))
+    };
+    let stdout = path == Path::new("-");
     let mut options = FsOpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create(true).truncate(input.is_none());
     #[cfg(unix)]
     if live {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    if live && file.metadata()?.is_file() {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let mut file = if stdout {
+        duplicate_stdio(io::stdout())
+    } else {
+        options.open(path)
     }
-    #[cfg(not(unix))]
-    let _ = live;
+    .map_err(failure)?;
+    if let Some(input) = input
+        && !claim_output(&mut file, input, !stdout).map_err(failure)?
+    {
+        return Err(WriteFailure::new(1, SAME_FILE));
+    }
+    #[cfg(unix)]
+    if live && !stdout && file.metadata().map_err(failure)?.is_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(failure)?;
+    }
     Ok(file)
 }
 
-/// One output destination: a file or standard output.
-enum Destination {
-    File(File),
-    Stdout(io::Stdout),
+/// Take `output` for writing, or return `false` if it is the open `input`.
+///
+/// Check and truncate the very handle the output will use. Either path can
+/// be replaced between a metadata lookup and an open.
+pub(crate) fn claim_output(output: &mut File, input: &File, truncate: bool) -> io::Result<bool> {
+    let Some(identity) = file_identity(output)? else {
+        return Ok(true);
+    };
+    if file_identity(input)? == Some(identity) {
+        return Ok(false);
+    }
+    if truncate {
+        // Opening /dev/fd/N can inherit a nonzero file offset.
+        output.rewind()?;
+        output.set_len(0)?;
+    }
+    Ok(true)
 }
 
-impl Write for Destination {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::File(file) => file.write(buffer),
-            Self::Stdout(stdout) => stdout.write(buffer),
-        }
-    }
+#[cfg(unix)]
+pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
 
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::File(file) => file.flush(),
-            Self::Stdout(stdout) => stdout.flush(),
-        }
+    let metadata = file.metadata()?;
+    Ok(metadata.is_file().then(|| (metadata.dev(), metadata.ino())))
+}
+
+#[cfg(windows)]
+pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
+    use winapi_util::file;
+
+    let kind = file::typ(file)?;
+    if kind.is_pipe() || kind.is_char() {
+        return Ok(None);
     }
+    let info = file::information(file)?;
+    Ok(Some((info.volume_serial_number(), info.file_index())))
+}
+
+#[cfg(unix)]
+pub(crate) fn duplicate_stdio(stream: impl std::os::fd::AsFd) -> io::Result<File> {
+    stream.as_fd().try_clone_to_owned().map(File::from)
+}
+
+#[cfg(windows)]
+pub(crate) fn duplicate_stdio(stream: impl std::os::windows::io::AsHandle) -> io::Result<File> {
+    stream.as_handle().try_clone_to_owned().map(File::from)
 }
 
 /// Build a ring member name: `stem_00001_YYYYmmddHHMMSS.ext`.
@@ -669,7 +704,7 @@ mod tests {
         let file = directory.join("r.pcapng");
         let mut write = options(&file);
         write.format = OutputFormat::PcapNg;
-        let mut session = WriterSession::new(&write)
+        let mut session = WriterSession::create(&write, None, &[])
             .map_err(|failure| failure.message)?
             .ok_or("session missing")?;
         session
@@ -744,7 +779,7 @@ mod tests {
             let result = if live {
                 WriterSession::new_live(&write, &interfaces)
             } else {
-                WriterSession::new(&write)
+                WriterSession::create(&write, None, &[])
             };
             assert!(result.is_err(), "the log cannot be created");
             let size = fs::metadata(&capture).map(|metadata| metadata.len());
@@ -842,7 +877,7 @@ mod tests {
             files: Some(2),
             ..AutostopOptions::default()
         };
-        let mut session = WriterSession::new(&write)
+        let mut session = WriterSession::create(&write, None, &[])
             .map_err(|failure| failure.message)?
             .ok_or("session missing")?;
         session
@@ -909,7 +944,7 @@ mod tests {
             files: Some(1),
             ..RingOptions::default()
         };
-        let mut session = WriterSession::new(&write)
+        let mut session = WriterSession::create(&write, None, &[])
             .map_err(|failure| failure.message)?
             .ok_or("session missing")?;
         session
@@ -1112,7 +1147,7 @@ mod tests {
             printname: Some(PathBuf::from("names.txt")),
             ..RingOptions::default()
         };
-        let session = WriterSession::new(&write)
+        let session = WriterSession::create(&write, None, &[])
             .map_err(|failure| failure.message)?
             .ok_or("session missing")?;
         drop(session);

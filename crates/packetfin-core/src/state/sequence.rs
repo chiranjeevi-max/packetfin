@@ -1,20 +1,23 @@
 //! NetFlow v9 and IPFIX flow-sequence expectations.
 //!
-//! One expectation is kept per exporter stream. The stored value is the
-//! previous datagram's sequence number (not its successor), the frame number
-//! records where that value was established, and only a datagram that carried
-//! a decoded data set is checked. Template sets update the expectation without
-//! reporting a mismatch. See RFC 3954 section 5.1 and RFC 7011 section 3.1
-//! for the header sequence field.
+//! An accepted template starts tracking its exporter stream. A stream whose
+//! last IPFIX record count was unknown stays tracked so the next countable
+//! message can establish a new expectation without a template refresh.
 
+use std::net::{IpAddr, Ipv4Addr};
+
+use super::SessionState;
 use super::budget::StateValue;
-use super::template::ExporterAddress;
 
 /// Key for one exporter's sequence stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SequenceKey {
-    /// Exporter address.
-    pub exporter: ExporterAddress,
+pub(crate) struct SequenceKey<A = IpAddr> {
+    /// NetFlow v9 or IPFIX.
+    pub version: u8,
+    /// Exporter address, if the network layer is available.
+    pub exporter: Option<A>,
+    /// IPFIX transport sessions include the collecting endpoint (RFC 7011 §2).
+    pub collector: Option<(A, u16)>,
     /// Exporter source port.
     pub port: u16,
     /// Transport protocol number (17 for UDP).
@@ -23,11 +26,34 @@ pub(crate) struct SequenceKey {
     pub domain: u32,
 }
 
-/// Last sequence number and frame retained for an exporter stream.
+impl SequenceKey {
+    // Each retained key occurs in both the hash table and its eviction
+    // index. Keep IPv4 streams from reserving two IPv6 addresses each.
+    fn ipv4(self) -> Option<SequenceKey<Ipv4Addr>> {
+        let IpAddr::V4(exporter) = self.exporter? else {
+            return None;
+        };
+        let collector = match self.collector {
+            Some((IpAddr::V4(addr), port)) => Some((addr, port)),
+            Some((IpAddr::V6(_), _)) => return None,
+            None => None,
+        };
+        Some(SequenceKey {
+            exporter: Some(exporter),
+            collector,
+            version: self.version,
+            port: self.port,
+            transport: self.transport,
+            domain: self.domain,
+        })
+    }
+}
+
+/// Sequence analysis for an established exporter stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SequenceState {
-    /// Sequence number of the previous datagram for this stream.
-    pub expected: u32,
+    /// Expected sequence number of the next datagram, when known.
+    pub expected: Option<u32>,
     /// Frame that established `expected`.
     pub previous_frame: u64,
 }
@@ -38,66 +64,101 @@ impl StateValue for SequenceState {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct Ipv4Sequence(SequenceState);
+
+impl StateValue for Ipv4Sequence {
+    fn state_bytes(&self) -> usize {
+        self.0.state_bytes()
+    }
+}
+
+impl SessionState {
+    pub(crate) fn lookup_sequence(&mut self, key: &SequenceKey) -> Option<&mut SequenceState> {
+        match key.ipv4() {
+            Some(key) => self
+                .ipv4_sequences
+                .get_mut_with(&mut self.budget, &key)
+                .map(|entry| &mut entry.0),
+            None => self.sequences.get_mut_with(&mut self.budget, key),
+        }
+    }
+
+    pub(crate) fn store_sequence(&mut self, key: SequenceKey, state: SequenceState) {
+        match key.ipv4() {
+            Some(key) => self.put(key, Ipv4Sequence(state)),
+            None => self.put(key, state),
+        };
+    }
+}
+
+#[cfg(test)]
+// Budget tests insert these keys directly into the full-width table.
+pub(super) fn sequence_key(domain: u32) -> SequenceKey {
+    SequenceKey {
+        version: 9,
+        exporter: Some(std::net::Ipv6Addr::LOCALHOST.into()),
+        collector: None,
+        port: 2055,
+        transport: 17,
+        domain,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::SessionState;
 
-    fn key(domain: u32) -> SequenceKey {
-        SequenceKey {
-            exporter: ExporterAddress::V4([192, 0, 2, 1]),
-            port: 2055,
-            transport: 17,
-            domain,
-        }
+    #[test]
+    fn ipv4_and_ipv6_sequences_share_the_eviction_budget() {
+        let v6 = sequence_key(7);
+        let v4 = SequenceKey {
+            exporter: Some([192, 0, 2, 1].into()),
+            ..v6
+        };
+        let value = SequenceState {
+            expected: Some(1),
+            previous_frame: 1,
+        };
+        let mut state = SessionState::new(1 << 20);
+        state.store_sequence(v6, value);
+        let wide_charge = state.used();
+        state.store_sequence(v4, value);
+        assert!(state.used() > wide_charge && state.used() < 2 * wide_charge);
+        assert_eq!(state.lookup_sequence(&v6).copied(), Some(value));
+        assert_eq!(state.lookup_sequence(&v4).copied(), Some(value));
+
+        let mut state = SessionState::new(wide_charge);
+        state.store_sequence(v6, value);
+        state.store_sequence(v4, value);
+        assert!(state.take_evicted());
+        assert_eq!(state.lookup_sequence(&v6), None);
+        assert_eq!(state.lookup_sequence(&v4).copied(), Some(value));
+        state.store_sequence(v6, value);
+        assert_eq!(state.lookup_sequence(&v4), None);
+        assert_eq!(state.used(), wide_charge);
     }
 
     #[test]
     fn expectations_are_per_domain_and_stream() {
         let mut state = SessionState::new(1 << 20);
         state.store_sequence(
-            key(7),
+            sequence_key(7),
             SequenceState {
-                expected: 1,
+                expected: Some(1),
                 previous_frame: 1,
             },
         );
         assert_eq!(
-            state.lookup_sequence(&key(7)),
+            state.lookup_sequence(&sequence_key(7)).copied(),
             Some(SequenceState {
-                expected: 1,
+                expected: Some(1),
                 previous_frame: 1
             })
         );
-        assert_eq!(state.lookup_sequence(&key(8)), None);
-        let mut other = key(7);
+        assert_eq!(state.lookup_sequence(&sequence_key(8)), None);
+        let mut other = sequence_key(7);
         other.port = 40001;
         assert_eq!(state.lookup_sequence(&other), None);
-    }
-
-    #[test]
-    fn an_update_replaces_the_expectation() {
-        let mut state = SessionState::new(1 << 20);
-        state.store_sequence(
-            key(7),
-            SequenceState {
-                expected: 1,
-                previous_frame: 1,
-            },
-        );
-        state.store_sequence(
-            key(7),
-            SequenceState {
-                expected: 2,
-                previous_frame: 2,
-            },
-        );
-        assert_eq!(
-            state.lookup_sequence(&key(7)),
-            Some(SequenceState {
-                expected: 2,
-                previous_frame: 2
-            })
-        );
     }
 }

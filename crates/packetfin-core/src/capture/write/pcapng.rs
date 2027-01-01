@@ -9,14 +9,11 @@ use std::io::Write;
 
 use super::options;
 use super::sink::Output;
-use super::{MAX_PACKET_SIZE, PacketRecord, WriteError};
-use crate::capture::{InterfaceInfo, InterfaceOption, SectionInfo, TimestampResolution};
-
-const SHB_TYPE: u32 = 0x0a0d_0d0a;
-const IDB_TYPE: u32 = 0x0000_0001;
-const SPB_TYPE: u32 = 0x0000_0003;
-const NRB_TYPE: u32 = 0x0000_0004;
-const EPB_TYPE: u32 = 0x0000_0006;
+use super::{PacketRecord, WriteError};
+use crate::capture::pcapng::{EPB_TYPE, IDB_TYPE, NRB_TYPE, SHB_TYPE, SPB_TYPE, block_limit};
+use crate::capture::{
+    InterfaceInfo, InterfaceOption, MAX_FRAME_SIZE, SectionInfo, TimestampResolution,
+};
 
 const LINKTYPE_ERF: u32 = 197;
 const SNAP_LEN: u32 = 262_144;
@@ -64,7 +61,7 @@ impl<W: Write> Writer<W> {
 
     pub(crate) fn observe_name_resolution(&mut self, body: &[u8]) -> Result<(), WriteError> {
         self.open()?;
-        write_block(&mut self.out, NRB_TYPE, body)
+        write_block(&mut self.out, NRB_TYPE, body, &[], &[])
     }
 
     /// Open the output eagerly, as a live capture does after its devices and
@@ -82,36 +79,50 @@ impl<W: Write> Writer<W> {
         if record.timestamp.is_some() && record.timestamp_units.is_none() {
             return Err(WriteError::MissingTimestampUnits);
         }
-        if record.captured.len() > MAX_PACKET_SIZE {
-            return Err(WriteError::PacketTooLarge {
-                length: record.captured.len(),
-            });
-        }
+        let captured_len = record.captured_len(MAX_FRAME_SIZE)?;
         self.open()?;
         let known = usize::try_from(record.interface).is_ok_and(|index| index < self.interfaces);
         if !known {
             return Err(WriteError::InvalidInterface(record.interface));
         }
 
-        match record.timestamp_units {
-            Some(units) => write_enhanced(&mut self.out, record, units),
-            // A simple packet block cannot record a captured length smaller
-            // than the original packet, so a truncated packet becomes an
-            // enhanced block with timestamp zero.
-            None if record.captured.len()
-                < usize::try_from(record.original_len).unwrap_or(usize::MAX) =>
-            {
-                write_enhanced(&mut self.out, record, 0)
+        // A simple block implies interface zero and has no captured-length
+        // field. Use an enhanced block to preserve a different interface or
+        // a truncated capture (draft-ietf-opsawg-pcapng sections 4.3-4.4).
+        if record.timestamp_units.is_none() && record.interface == 0 {
+            if captured_len > record.original_len {
+                return Err(WriteError::InvalidBlock(
+                    "simple packet data is longer than the original packet",
+                ));
             }
-            // A simple packet block also has no interface field: it always
-            // belongs to the first interface of its section
-            // (draft-ietf-opsawg-pcapng section 4.4). Another interface, such
-            // as one appended by a section merge, needs an enhanced block,
-            // whose Interface ID names it (section 4.3), with no timestamp so
-            // its own link type stays attached.
-            None if record.interface != 0 => write_enhanced(&mut self.out, record, 0),
-            None => write_simple(&mut self.out, record),
+            if captured_len == record.original_len {
+                return write_block(
+                    &mut self.out,
+                    SPB_TYPE,
+                    &record.original_len.to_le_bytes(),
+                    record.captured,
+                    &[],
+                );
+            }
         }
+        let units = record.timestamp_units.unwrap_or(0);
+        let header = [
+            record.interface,
+            (units >> 32) as u32,
+            units as u32,
+            captured_len,
+            record.original_len,
+        ]
+        .map(u32::to_le_bytes);
+        let mut options = Vec::new();
+        options::push_packet(&mut options, &record.options.options)?;
+        write_block(
+            &mut self.out,
+            EPB_TYPE,
+            header.as_flattened(),
+            record.captured,
+            &options,
+        )
     }
 
     pub(crate) fn finish(&mut self) -> Result<(), WriteError> {
@@ -167,7 +178,7 @@ impl<W: Write> Writer<W> {
             &self.application,
             &self.capture_comments,
         )?;
-        write_block(&mut self.out, SHB_TYPE, &body)?;
+        write_block(&mut self.out, SHB_TYPE, &body, &[], &[])?;
         self.opened = true;
         self.section = None;
         Ok(())
@@ -183,80 +194,42 @@ impl<W: Write> Writer<W> {
         body.extend_from_slice(&0_u16.to_le_bytes());
         body.extend_from_slice(&interface.snap_len.to_le_bytes());
         options::push_interface(&mut body, &interface.options)?;
-        write_block(&mut self.out, IDB_TYPE, &body)
+        write_block(&mut self.out, IDB_TYPE, &body, &[], &[])
     }
-}
-
-fn write_enhanced<W: Write>(
-    out: &mut Output<W>,
-    record: &PacketRecord<'_>,
-    timestamp_units: u64,
-) -> Result<(), WriteError> {
-    let captured_len =
-        u32::try_from(record.captured.len()).map_err(|_| WriteError::PacketTooLarge {
-            length: record.captured.len(),
-        })?;
-    let mut body = Vec::with_capacity(32 + record.captured.len());
-    body.extend_from_slice(&record.interface.to_le_bytes());
-    body.extend_from_slice(&((timestamp_units >> 32) as u32).to_le_bytes());
-    body.extend_from_slice(&(timestamp_units as u32).to_le_bytes());
-    body.extend_from_slice(&captured_len.to_le_bytes());
-    body.extend_from_slice(&record.original_len.to_le_bytes());
-    body.extend_from_slice(record.captured);
-    while !body.len().is_multiple_of(4) {
-        body.push(0);
-    }
-    options::push_packet(&mut body, &record.options.options)?;
-    write_block(out, EPB_TYPE, &body)
-}
-
-fn write_simple<W: Write>(
-    out: &mut Output<W>,
-    record: &PacketRecord<'_>,
-) -> Result<(), WriteError> {
-    // A simple packet block has no captured-length field: the body length
-    // carries it. The reader supplies exactly min(original length, snap
-    // length), so forward those bytes and reject data that claims to be
-    // longer than the original packet.
-    if record.captured.len() > usize::try_from(record.original_len).unwrap_or(usize::MAX) {
-        return Err(WriteError::InvalidBlock(
-            "simple packet data is longer than the original packet",
-        ));
-    }
-    let mut body = Vec::with_capacity(4 + record.captured.len());
-    body.extend_from_slice(&record.original_len.to_le_bytes());
-    body.extend_from_slice(record.captured);
-    while !body.len().is_multiple_of(4) {
-        body.push(0);
-    }
-    write_block(out, SPB_TYPE, &body)
 }
 
 fn write_block<W: Write>(
     out: &mut Output<W>,
     block_type: u32,
-    body: &[u8],
+    fields: &[u8],
+    packet: &[u8],
+    options: &[u8],
 ) -> Result<(), WriteError> {
-    if !body.len().is_multiple_of(4) {
+    if !fields.len().is_multiple_of(4) {
         return Err(WriteError::InvalidBlock(
             "a pcapng block body is not 4-byte aligned",
         ));
     }
-    let total = body
+    let padded = packet.len().next_multiple_of(4);
+    let total = fields
         .len()
-        .checked_add(12)
+        .checked_add(padded)
+        .and_then(|n| n.checked_add(options.len()))
+        .and_then(|n| n.checked_add(12))
+        // A rewrite can lengthen section and interface text past the input limit.
+        .filter(|n| matches!(block_type, SHB_TYPE | IDB_TYPE) || *n <= block_limit(block_type))
         .and_then(|length| u32::try_from(length).ok())
         .ok_or(WriteError::InvalidBlock("a pcapng block is too large"))?;
-    let mut header = [0_u8; 8];
-    for (slot, value) in header
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip([block_type, total])
-    {
-        slot.copy_from_slice(&value.to_le_bytes());
-    }
-    out.write_all(&header)?;
-    out.write_all(body)?;
-    out.write_all(&total.to_le_bytes())
+    let header = [block_type, total].map(u32::to_le_bytes);
+    let padding = [0; 3]
+        .get(..padded - packet.len())
+        .ok_or(WriteError::InvalidBlock("invalid packet padding"))?;
+    out.write_slices([
+        header.as_flattened(),
+        fields,
+        packet,
+        padding,
+        options,
+        &total.to_le_bytes(),
+    ])
 }

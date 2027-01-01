@@ -229,6 +229,8 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
             destination_port,
             protocol: 17,
         });
+        let saved_reported = context.reported_length;
+        context.reported_length = declared_length.saturating_sub(HEADER_LENGTH);
         decode::dispatch_udp_ports(
             context,
             &mut node,
@@ -237,6 +239,7 @@ pub(crate) fn decode(context: &mut DecodeContext<'_>, parent: &mut Node, data: &
             payload,
             base + HEADER_LENGTH,
         );
+        context.reported_length = saved_reported;
         context.udp_ports = previous_ports;
         *context.transport = saved;
     }

@@ -11,7 +11,7 @@ use super::conversation::{ConversationKey, ConversationState, ConversationStateK
 use super::dns::{DnsTransaction, DnsTransactionKey};
 use super::fragment::{FragmentBuffer, FragmentKey};
 use super::http2::{Http2Direction, Http2Key, Http2Streams};
-use super::sequence::{SequenceKey, SequenceState};
+use super::sequence::{Ipv4Sequence, SequenceKey, SequenceState};
 use super::snmp::{SnmpTransaction, SnmpTransactionKey};
 use super::stream::{
     DnsConversation, HttpConversation, TlsConversation, TlsHandshake, TlsHandshakeKey,
@@ -65,6 +65,7 @@ session_tables! {
     Conversations => conversations: ConversationStateKey => ConversationState;
     Fragments => fragments: FragmentKey => FragmentBuffer;
     Templates => templates: TemplateKey => TemplateEntry;
+    Ipv4Sequences => ipv4_sequences: SequenceKey<std::net::Ipv4Addr> => Ipv4Sequence;
     Sequences => sequences: SequenceKey => SequenceState;
     Dns => dns: DnsTransactionKey => DnsTransaction;
     Snmp => snmp: SnmpTransactionKey => SnmpTransaction;

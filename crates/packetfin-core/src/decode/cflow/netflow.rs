@@ -7,8 +7,7 @@
 //! field bounds how many sets the exporter declared, so extra bytes beyond
 //! that count stay undecoded; IPFIX has no such guard.
 //!
-//! Templates are cached per exporter address, source port, transport and
-//! observation domain (see `state::template`). A template carried by the
+//! Templates are cached per stream (see `state::template`). A template in the
 //! same datagram is used directly, so template and data may share one
 //! datagram. Field counts and widths are checked against the set length
 //! before any allocation.
@@ -21,8 +20,8 @@ use crate::decode::DecodeContext;
 use crate::decode::bytes::{read_ipv4, read_ipv6, read_u16_be, read_u32_be};
 use crate::fields::{self, add_flag_bit, add_masked_hex};
 use crate::state::{
-    ExporterAddress, MAX_TEMPLATE_FIELDS, SequenceKey, SequenceState, TemplateEntry, TemplateField,
-    TemplateKey, TemplateKind,
+    MAX_TEMPLATE_FIELDS, SequenceKey, SequenceState, TemplateEntry, TemplateField, TemplateKey,
+    TemplateKind,
 };
 use crate::tree::{ExpertInfo, Field, Group, Node, Range, Severity, Value};
 
@@ -47,11 +46,7 @@ const MAX_FIELDS_PER_MESSAGE: usize = 65_536;
 
 /// Header fields shared by the set parser and the sequence analysis.
 struct Message {
-    version: u8,
-    exporter: ExporterAddress,
-    port: u16,
-    transport: u8,
-    domain: u32,
+    stream: SequenceKey,
     frame: u64,
     sequence: u32,
 }
@@ -116,8 +111,8 @@ struct ParseState {
     /// A template record was complete and accepted by the field cap.
     accepted_template: bool,
     decoded_fields: usize,
-    /// Data records the templates describe, before the decode caps.
-    sequence_records: usize,
+    /// IPFIX records before decode caps. One unknown set invalidates the total.
+    ipfix_records: Option<usize>,
 }
 
 /// Parse a complete v9 header and its sets.
@@ -168,17 +163,7 @@ pub(super) fn parse_v9(
         Value::Uint32(source_id),
     );
     let message = Message {
-        version: 9,
-        exporter: exporter(context),
-        port: context
-            .transport
-            .as_ref()
-            .map_or(0, |transport| transport.source_port),
-        transport: context
-            .transport
-            .as_ref()
-            .map_or(17, |transport| transport.protocol),
-        domain: source_id,
+        stream: sequence_key(context, 9, source_id),
         frame: context.frame.number,
         sequence,
     };
@@ -250,17 +235,7 @@ pub(super) fn parse_ipfix(
         Value::Uint32(domain),
     );
     let message = Message {
-        version: 10,
-        exporter: exporter(context),
-        port: context
-            .transport
-            .as_ref()
-            .map_or(0, |transport| transport.source_port),
-        transport: context
-            .transport
-            .as_ref()
-            .map_or(17, |transport| transport.protocol),
-        domain,
+        stream: sequence_key(context, 10, domain),
         frame: context.frame.number,
         sequence,
     };
@@ -276,7 +251,10 @@ pub(super) fn parse_ipfix(
         }
         return true;
     }
-    let mut state = ParseState::default();
+    let mut state = ParseState {
+        ipfix_records: Some(0),
+        ..ParseState::default()
+    };
     parse_sets(
         context,
         node,
@@ -286,6 +264,15 @@ pub(super) fn parse_ipfix(
         None,
         &mut state,
     );
+    // A cut datagram can hide a Data Set; the UDP length shows the cut even
+    // when a mirror port truncated the frame. A bad Length also leaves the
+    // record count unknown, except that templates count zero records
+    // (RFC 7011 §3.1).
+    let cut = context.reported_length > data.len();
+    let only_templates = state.accepted_template && !state.saw_data_set;
+    if cut || (usize::from(declared) != data.len() && !only_templates) {
+        state.ipfix_records = None;
+    }
     finish_sequence(context, node, base, &message, &state);
     !state.malformed
 }
@@ -430,8 +417,6 @@ fn parse_sets(
         };
         let set_length = usize::from(set_length);
         if set_length > data.len() - offset {
-            // Stop silently when a set announces more bytes than the datagram
-            // holds.
             break;
         }
         set_index += 1;
@@ -522,6 +507,11 @@ fn parse_sets(
         }
         offset = offset.saturating_add(set_length);
     }
+    // A short or overlong Data Set stops the loop before its records
+    // can be counted. Template Sets never contribute to the sequence.
+    if read_u16_be(data, offset).is_some_and(|id| id >= FIRST_DATA_SET) {
+        state.ipfix_records = None;
+    }
 }
 
 /// Add the flow-set ID and length fields.
@@ -579,7 +569,7 @@ fn set_kind_name(set_id: u16) -> &'static str {
 }
 
 fn set_name(message: &Message) -> &'static str {
-    if message.version == 10 {
+    if message.stream.version == 10 {
         "Set"
     } else {
         "FlowSet"
@@ -1380,14 +1370,17 @@ fn decode_data_set(
             .state
             .lookup_template(&template_key(message, set_id))
     });
-    let Some(template) = template else {
-        let flowset = node.add_container(
-            &fields::CFLOW_FLOWSET,
-            Range::new(base + offset, set_length),
-            Some(format!("{} {set_index} [id={set_id}]", set_name(message))),
-        );
-        add_set_header(context, flowset, base, offset, set_id, set_length, false);
-        if data_length == 0 {
+    let flowset = node.add_container(
+        &fields::CFLOW_FLOWSET,
+        Range::new(base + offset, set_length),
+        None,
+    );
+    add_set_header(context, flowset, base, offset, set_id, set_length, false);
+    let record_length = template.as_ref().and_then(TemplateEntry::record_length);
+    let (Some(template), Some(record_length)) = (&template, record_length) else {
+        state.ipfix_records = None;
+        flowset.showname = Some(format!("{} {set_index} [id={set_id}]", set_name(message)));
+        if data_length == 0 || template.is_some() {
             let marker = flowset.add_field(
                 &fields::CFLOW_NO_FLOW_INFORMATION,
                 Range::new(base + data_start, 0),
@@ -1402,55 +1395,37 @@ fn decode_data_set(
                 "No flow information".to_string(),
             );
         }
-        let empty = format!("Data ({data_length} bytes), no template found");
-        let data_field = flowset.add_container(
-            &fields::CFLOW_DATA,
-            Range::new(base + data_start, data_length),
-            Some(empty.clone()),
-        );
-        let marker = data_field.add_field(
-            &fields::CFLOW_NO_TEMPLATE_FOUND,
-            Range::new(base + data_start, 0),
-            Value::None,
-        );
-        marker.showname = Some(empty.clone());
-        add_expert(context, marker, Severity::Warning, Group::Malformed, empty);
+        if template.is_none() {
+            let empty = format!("Data ({data_length} bytes), no template found");
+            let data_field = flowset.add_container(
+                &fields::CFLOW_DATA,
+                Range::new(base + data_start, data_length),
+                Some(empty.clone()),
+            );
+            let marker = data_field.add_field(
+                &fields::CFLOW_NO_TEMPLATE_FOUND,
+                Range::new(base + data_start, 0),
+                Value::None,
+            );
+            marker.showname = Some(empty.clone());
+            add_expert(context, marker, Severity::Warning, Group::Malformed, empty);
+        }
         return;
     };
-    let record_length = template.record_length();
-    let available_records = record_length.map_or(0, |length| data_length / length);
-    state.sequence_records = state.sequence_records.saturating_add(available_records);
+
+    let available_records = data_length / record_length;
+    // A Data Set must contain at least one record (RFC 7011 §2).
+    // A truncated record or a variable-length field (§7) can defeat the
+    // fixed-width count.
+    state.ipfix_records = state
+        .ipfix_records
+        .filter(|_| available_records > 0)
+        .and_then(|total| total.checked_add(available_records));
     let record_count = available_records.min(MAX_RECORDS_PER_SET);
-    let showname = if record_length.is_some() {
-        format!(
-            "{} {set_index} [id={set_id}] ({record_count} flows)",
-            set_name(message)
-        )
-    } else {
-        format!("{} {set_index} [id={set_id}]", set_name(message))
-    };
-    let flowset = node.add_container(
-        &fields::CFLOW_FLOWSET,
-        Range::new(base + offset, set_length),
-        Some(showname),
-    );
-    add_set_header(context, flowset, base, offset, set_id, set_length, false);
-    let Some(record_length) = record_length else {
-        let marker = flowset.add_field(
-            &fields::CFLOW_NO_FLOW_INFORMATION,
-            Range::new(base + data_start, 0),
-            Value::None,
-        );
-        marker.showname = Some("No flow information".to_string());
-        add_expert(
-            context,
-            marker,
-            Severity::Warning,
-            Group::Malformed,
-            "No flow information".to_string(),
-        );
-        return;
-    };
+    flowset.showname = Some(format!(
+        "{} {set_index} [id={set_id}] ({record_count} flows)",
+        set_name(message)
+    ));
     let template_frame = flowset.add_field(
         &fields::CFLOW_TEMPLATE_FRAME,
         Range::new(base.saturating_add(offset), 0),
@@ -1474,7 +1449,7 @@ fn decode_data_set(
             message,
         );
     }
-    let offsets = record_offsets(&template);
+    let offsets = record_offsets(template);
     let mut record_offset = data_start;
     let mut field_budget_stopped = false;
     for index in 0..record_count {
@@ -1493,7 +1468,7 @@ fn decode_data_set(
             base + record_offset,
             record_offset,
             &offsets,
-            &template,
+            template,
         );
         state.decoded_fields = state.decoded_fields.saturating_add(template.fields.len());
         record_offset += record_length;
@@ -2193,21 +2168,30 @@ fn hex_space_text(bytes: &[u8]) -> String {
     text
 }
 
-/// The exporter address for the current innermost network layer.
-fn exporter(context: &DecodeContext<'_>) -> ExporterAddress {
-    match *context.network {
-        Some(crate::decode::NetworkContext::Ipv4 { source, .. }) => ExporterAddress::V4(source),
-        Some(crate::decode::NetworkContext::Ipv6 { source, .. }) => ExporterAddress::V6(source),
-        None => ExporterAddress::Unknown,
+fn sequence_key(context: &DecodeContext<'_>, version: u8, domain: u32) -> SequenceKey {
+    let exporter = context.network.map(|network| match network {
+        crate::decode::NetworkContext::Ipv4 { source, .. } => source.into(),
+        crate::decode::NetworkContext::Ipv6 { source, .. } => source.into(),
+    });
+    let collector = match (version, *context.network, *context.transport) {
+        (10, Some(network), Some(transport)) => {
+            Some((network.destination_ip(), transport.destination_port))
+        }
+        _ => None,
+    };
+    SequenceKey {
+        version,
+        exporter,
+        collector,
+        port: context.transport.map_or(0, |t| t.source_port),
+        transport: context.transport.map_or(17, |t| t.protocol),
+        domain,
     }
 }
 
 fn template_key(message: &Message, template_id: u16) -> TemplateKey {
     TemplateKey {
-        exporter: message.exporter,
-        port: message.port,
-        transport: message.transport,
-        domain: message.domain,
+        stream: message.stream,
         template_id,
     }
 }
@@ -2260,31 +2244,38 @@ fn finish_sequence(
     message: &Message,
     state: &ParseState,
 ) {
-    // Check and update the expectation after every datagram whose header and
-    // set loop were parsed, including template-only, header-only, short-set,
-    // overrun, missing-template and rejected-template cases. The one
-    // exception is an abort on an incomplete template with no data set in the
-    // same datagram.
+    // An incomplete template aborts analysis unless a data set was seen.
     if state.malformed && !state.saw_data_set {
         return;
     }
-    let key = sequence_key(message);
-    let previous = context.state.lookup_sequence(&key);
-    // Establish the expectation only from an accepted template record. A
-    // header-only, short, overrun, missing-template or rejected-template
-    // datagram does not create state, though it checks and updates an
-    // expectation that already exists.
-    if previous.is_none() && !state.accepted_template {
+    // NetFlow v9 counts packets (RFC 3954 section 5.1). IPFIX counts
+    // records (RFC 7011 section 3.1), so a missing template prevents only
+    // the next comparison. The current header was still checkable.
+    let increment = if message.stream.version == 9 {
+        Some(1)
+    } else {
+        state
+            .ipfix_records
+            .and_then(|count| u32::try_from(count).ok())
+    };
+    let next = SequenceState {
+        expected: increment.map(|n| message.sequence.wrapping_add(n)),
+        previous_frame: message.frame,
+    };
+    let Some(current) = context.state.lookup_sequence(&message.stream) else {
+        if state.accepted_template {
+            context.state.store_sequence(message.stream, next);
+        }
         return;
-    }
-    if let Some(previous) = previous
-        && previous.expected != message.sequence
+    };
+    let previous = std::mem::replace(current, next);
+    if let Some(expected) = previous.expected
+        && expected != message.sequence
         && !context.quoted
     {
-        let expected = previous.expected;
         let message_text = format!(
             "Unexpected flow sequence for domain ID {} (expected {expected}, got {})",
-            message.domain, message.sequence
+            message.stream.domain, message.sequence
         );
         if let Some(sequence_field) = node
             .fields
@@ -2323,30 +2314,6 @@ fn finish_sequence(
             previous.previous_frame
         ));
     }
-    // v9's sequence counts PDUs, so any checked datagram advances it by one;
-    // IPFIX advances by the data records its templates describe (zero for a
-    // template-only or missing-template datagram).
-    let increment = if message.version == 9 {
-        1
-    } else {
-        u32::try_from(state.sequence_records).unwrap_or(u32::MAX)
-    };
-    context.state.store_sequence(
-        key,
-        SequenceState {
-            expected: message.sequence.wrapping_add(increment),
-            previous_frame: message.frame,
-        },
-    );
-}
-
-fn sequence_key(message: &Message) -> SequenceKey {
-    SequenceKey {
-        exporter: message.exporter,
-        port: message.port,
-        transport: message.transport,
-        domain: message.domain,
-    }
 }
 
 #[cfg(test)]
@@ -2378,6 +2345,24 @@ mod tests {
         } else {
             2055
         };
+        frame_to(
+            number,
+            source,
+            source_port,
+            [198, 51, 100, 2],
+            destination_port,
+            payload,
+        )
+    }
+
+    fn frame_to(
+        number: u64,
+        source: [u8; 4],
+        source_port: u16,
+        destination: [u8; 4],
+        destination_port: u16,
+        payload: &[u8],
+    ) -> Frame {
         let mut captured = Vec::with_capacity(42 + payload.len());
         captured.extend_from_slice(&[0x02, 0, 0, 0, 0, 0x02]);
         captured.extend_from_slice(&[0x02, 0, 0, 0, 0, 0x01]);
@@ -2388,7 +2373,7 @@ mod tests {
         captured.extend_from_slice(&total.to_be_bytes());
         captured.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0]);
         captured.extend_from_slice(&source);
-        captured.extend_from_slice(&[198, 51, 100, 2]);
+        captured.extend_from_slice(&destination);
         let ip_checksum = checksum(captured.get(ip_start..ip_start + 20).unwrap_or(&[]));
         if let Some(bytes) = captured.get_mut(ip_start + 10..ip_start + 12) {
             bytes.copy_from_slice(&ip_checksum.to_be_bytes());
@@ -2651,6 +2636,145 @@ mod tests {
                 Value::Uint64(value) => Some(*value),
                 _ => None,
             })
+    }
+
+    #[test]
+    fn only_ipfix_streams_are_scoped_to_the_transport_session() {
+        let source = [192, 0, 2, 1];
+        let destination = [198, 51, 100, 2];
+        let data = || data_set(256, &[vec![10, 0, 0, 1]]);
+        let mut session = DecodeSession::new(DecodeOptions::default());
+        let template = ipfix_message(1, 42, &[ipfix_template(256, &[(8, 4)])]);
+        session.decode(&frame(1, source, 40_000, &template));
+        for (number, address, port, payload) in [
+            (2, [198, 51, 100, 3], 4739, ipfix_message(50, 42, &[data()])),
+            (3, destination, 2055, ipfix_message(50, 42, &[data()])),
+            (4, destination, 4739, v9_message(1, 50, 42, &[data()])),
+        ] {
+            let other = session.decode(&frame_to(number, source, 40_000, address, port, &payload));
+            assert!(has_field(&other, "cflow.no_template_found"));
+            assert_eq!(expected_sequence(&other), None);
+        }
+        let original = session.decode(&frame(5, source, 40_000, &ipfix_message(2, 42, &[data()])));
+        assert_eq!(template_frame(&original), Some(1));
+        assert_eq!(expected_sequence(&original), Some(1));
+
+        // The collector does not separate v9 streams (RFC 3954 §5.1).
+        let template = v9_message(1, 1, 42, &[v9_template(256, &[(8, 4)])]);
+        session.decode(&frame(6, source, 40_000, &template));
+        let data = v9_message(1, 2, 42, &[data()]);
+        let other = session.decode(&frame_to(7, source, 40_000, [198, 51, 100, 3], 2055, &data));
+        assert_eq!(template_frame(&other), Some(6));
+    }
+
+    #[test]
+    fn ipfix_resumes_sequence_checks_after_an_unknown_record_count() {
+        let known = || data_set(256, &[vec![10, 0, 0, 1]]);
+        let missing = || data_set(300, &[vec![10, 0, 0, 2]]);
+        for sets in [
+            vec![missing()],
+            vec![missing(), known()],
+            vec![known(), missing()],
+            vec![
+                ipfix_template(257, &[(82, u16::MAX)]),
+                data_set(257, &[vec![3, b'a', b'b', b'c']]),
+            ],
+            vec![vec![1, 44, 0, 20, 0, 0, 0, 0]],
+            vec![vec![1, 44, 0, 3]],
+            vec![vec![1, 44]],
+            vec![vec![1, 0, 0, 6, 1, 2]],
+        ] {
+            let mut session = DecodeSession::new(DecodeOptions::default());
+            let mut decode = |number, sequence, sets: &[Vec<u8>]| {
+                session.decode(&frame(
+                    number,
+                    [192, 0, 2, 1],
+                    40_000,
+                    &ipfix_message(sequence, 42, sets),
+                ))
+            };
+            decode(1, 10, &[ipfix_template(256, &[(8, 4)])]);
+            let unknown = decode(2, 12, &sets);
+            assert_eq!(expected_sequence(&unknown), Some(10));
+
+            let baseline = decode(3, u32::MAX, &[known()]);
+            assert_eq!(expected_sequence(&baseline), None, "sets {sets:?}");
+            assert!(!has_field(&baseline, "cflow.unexpected_sequence_number"));
+            assert_eq!(expected_sequence(&decode(4, 1, &[known()])), Some(0));
+        }
+    }
+
+    #[test]
+    fn a_truncated_ipfix_message_has_no_next_expectation() {
+        let data = || data_set(256, &[vec![10, 0, 0, 1]]);
+        let message = ipfix_message(12, 42, &[data(), data()]);
+        for end in IPFIX_HEADER_LENGTH..message.len() {
+            let mut session = DecodeSession::new(DecodeOptions::default());
+            let mut decode = |number, payload: &[u8]| {
+                session.decode(&frame(number, [192, 0, 2, 1], 40_000, payload))
+            };
+            decode(1, &ipfix_message(10, 42, &[ipfix_template(256, &[(8, 4)])]));
+            decode(2, message.get(..end).unwrap_or_default());
+            let next = decode(3, &ipfix_message(14, 42, &[data()]));
+            assert_eq!(expected_sequence(&next), None, "cut at {end}");
+        }
+    }
+
+    #[test]
+    fn only_whole_template_datagrams_count_records_despite_a_bad_length() {
+        let source = [192, 0, 2, 1];
+        let template = ipfix_template(256, &[(8, 4)]);
+        let data = data_set(256, &[vec![10, 0, 0, 1]]);
+        let sets = [template, data.clone()];
+        let captured = IPFIX_HEADER_LENGTH + sets[0].len();
+        for (sets, length, cut, expected) in [
+            // The cut hides the Data Set, even when the Length ends there.
+            (&sets[..], captured + data.len(), data.len(), None),
+            (&sets[..], captured, data.len(), None),
+            (&sets[..], 500, 0, None),
+            (&sets[..1], 500, 0, Some(10)),
+        ] {
+            let mut message = ipfix_message(10, 42, sets);
+            if let Some(field) = message.get_mut(2..4) {
+                field.copy_from_slice(&u16::try_from(length).unwrap_or(0).to_be_bytes());
+            }
+            let mut first = frame(1, source, 40_000, &message);
+            first.captured.truncate(first.captured.len() - cut);
+            if cut == 0 {
+                // An FCS follows a whole datagram.
+                first.captured.extend([0xa5; 4]);
+            }
+            // A mirror port that truncates sends a short frame, so the
+            // capture itself reports nothing missing.
+            first.original_len = u32::try_from(first.captured.len()).unwrap_or(0);
+            let mut session = DecodeSession::new(DecodeOptions::default());
+            session.decode(&first);
+            let next = ipfix_message(12, 42, std::slice::from_ref(&data));
+            let next = session.decode(&frame(2, source, 40_000, &next));
+            assert_eq!(
+                expected_sequence(&next),
+                expected,
+                "Length {length}, {cut} cut"
+            );
+        }
+    }
+
+    #[test]
+    fn v9_counts_packets_even_when_a_template_is_missing() {
+        let mut session = DecodeSession::new(DecodeOptions::default());
+        let mut decode = |number, sequence, set| {
+            session.decode(&frame(
+                number,
+                [192, 0, 2, 1],
+                40_000,
+                &v9_message(1, sequence, 7, &[set]),
+            ))
+        };
+        decode(1, 10, v9_template(256, &[(8, 4)]));
+        let missing = decode(2, 11, data_set(300, &[vec![0; 8]]));
+        assert!(has_field(&missing, "cflow.no_template_found"));
+        let gap = decode(3, 13, data_set(256, &[vec![0; 4]]));
+        assert_eq!(expected_sequence(&gap), Some(12));
     }
 
     #[test]

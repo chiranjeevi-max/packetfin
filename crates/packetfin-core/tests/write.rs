@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Read, Write};
 
 use packetfin_core::capture::{
     CaptureEvent, CaptureReader, CaptureWriter, Compression, Frame, InterfaceInfo, InterfaceOption,
-    MAX_PACKET_SIZE, OutputFormat, PacketOption, PacketOptions, PacketRecord, Resolution,
+    MAX_FRAME_SIZE, OutputFormat, PacketOption, PacketOptions, PacketRecord, Resolution,
     SectionInfo, SectionOption, Timestamp, TimestampResolution, WriteError, WriterOptions,
 };
 use packetfin_testkit::pcapng;
@@ -410,6 +410,117 @@ fn obsolete_packets_gain_a_drop_count_and_simple_packets_stay_simple() -> Result
 }
 
 #[test]
+fn a_full_size_simple_packet_round_trips_with_an_unlimited_snapshot() -> Result<(), String> {
+    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
+    file.add_interface(pcapng::Interface {
+        snap_len: 0,
+        ..pcapng::Interface::ethernet()
+    })?;
+    file.add_simple_packet(pcapng::SimplePacket::new(vec![0xaa; MAX_FRAME_SIZE]))?;
+    let packets = frames(&rewrite(&file.to_bytes()?, OutputFormat::PcapNg)?)?;
+    let [packet] = packets.as_slice() else {
+        return Err("expected one simple packet".to_string());
+    };
+    assert_eq!(packet.timestamp, None);
+    assert!(packet.captured == vec![0xaa; MAX_FRAME_SIZE]);
+    Ok(())
+}
+
+#[test]
+fn a_section_at_the_input_limit_can_grow_on_rewrite() -> Result<(), String> {
+    let mut comments = vec!["x".repeat(65_532); 255];
+    comments.push("x".repeat(65_500));
+    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
+    file.set_section_options(pcapng::SectionOptions {
+        comments,
+        ..pcapng::SectionOptions::default()
+    })?;
+    let mut raw_options = vec![(1, vec![b'x'; 65_532]); 255];
+    raw_options.push((1, [vec![b'x'; 65_504], vec![0xff; 4]].concat()));
+    file.add_interface(pcapng::Interface {
+        raw_options,
+        ..pcapng::Interface::ethernet()
+    })?;
+    let input = file.to_bytes()?;
+    assert_eq!(input.len(), 2 * MAX_FRAME_SIZE);
+    // The section gains an application option, and U+FFFD takes three bytes
+    // for each invalid one in the interface comment.
+    let output = rewrite(&input, OutputFormat::PcapNg)?;
+    assert_eq!(output.len(), input.len() + 8 + 8);
+    Ok(())
+}
+
+#[test]
+fn obsolete_packets_convert_at_every_limit() -> Result<(), String> {
+    for (length, comments, drops, expected) in [
+        (MAX_FRAME_SIZE, 0, 7, Some(7)),
+        (4, 4096, 7, Some(7)),
+        // The value reserved for "not available" (Appendix A).
+        (4, 0, u16::MAX, None),
+    ] {
+        let mut file = pcapng::PcapNg::new(ByteOrder::Big);
+        let interface = file.add_interface(pcapng::Interface {
+            snap_len: 0,
+            ..pcapng::Interface::ethernet()
+        })?;
+        let time = BuilderTimestamp::new(1, 0);
+        let mut packet =
+            pcapng::ObsoletePacket::new(interface, time, vec![0xaa; length]).with_drop_count(drops);
+        for _ in 0..comments {
+            packet = packet.with_raw_option(1, b"x");
+        }
+        file.add_obsolete_packet(packet)?;
+        let packets = frames(&rewrite(&file.to_bytes()?, OutputFormat::PcapNg)?)?;
+        let [packet] = packets.as_slice() else {
+            return Err("expected one packet".to_string());
+        };
+        assert!(packet.captured == vec![0xaa; length]);
+        assert_eq!(packet.comments.len(), comments);
+        assert_eq!(packet.options.drop_count(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn full_enhanced_packet_leaves_room_for_the_option_terminator() -> Result<(), String> {
+    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
+    file.add_interface(pcapng::Interface {
+        snap_len: 0,
+        ..pcapng::Interface::ethernet()
+    })?;
+    for (length, comment, expected) in [
+        (MAX_FRAME_SIZE, b"12345678".as_slice(), Some("12345678")),
+        (MAX_FRAME_SIZE, b"123456789012", None),
+        // U+FFFD takes three bytes, and a full block has no room for it.
+        (MAX_FRAME_SIZE - 4, &[0xff; 4], Some("����")),
+        (MAX_FRAME_SIZE, &[0xff; 4], Some("????")),
+    ] {
+        let captured = u32::try_from(length).map_err(|e| e.to_string())?;
+        let comment_len = u32::try_from(comment.len()).map_err(|e| e.to_string())?;
+        let total = 32 + captured + 4 + comment_len;
+        let mut input = file.to_bytes()?;
+        for word in [6, total, 0, 0, 0, captured, captured] {
+            input.extend_from_slice(&word.to_le_bytes());
+        }
+        input.resize(input.len() + length, 0xaa);
+        input.extend_from_slice(&(1 | comment_len << 16).to_le_bytes());
+        input.extend_from_slice(comment);
+        input.extend_from_slice(&total.to_le_bytes());
+        let Some(expected) = expected else {
+            assert!(frames(&input).is_err());
+            continue;
+        };
+        let packets = frames(&rewrite(&input, OutputFormat::PcapNg)?)?;
+        let [packet] = packets.as_slice() else {
+            return Err("expected one enhanced packet".to_string());
+        };
+        assert_eq!(packet.captured.len(), length);
+        assert_eq!(packet.comments, [expected]);
+    }
+    Ok(())
+}
+
+#[test]
 fn timestamp_conversion_truncates_microseconds_and_scales_nanoseconds() -> Result<(), String> {
     let mut file = pcapng::PcapNg::new(ByteOrder::Little);
     let interface = file.add_interface(
@@ -488,22 +599,25 @@ fn a_second_that_does_not_fit_pcap_is_rejected_after_the_header() -> Result<(), 
 
 #[test]
 fn an_oversized_packet_is_rejected_before_it_is_encoded() -> Result<(), String> {
-    let data = vec![0_u8; MAX_PACKET_SIZE + 1];
-    let options = PacketOptions::default();
-    let mut out = Vec::new();
-    let error = {
-        let mut writer = CaptureWriter::new(
-            &mut out,
-            WriterOptions {
-                format: OutputFormat::PcapNg,
-                compression: Compression::None,
-                application: "test",
-                capture_comments: &[],
-            },
-        );
-        writer
-            .open_live(&[ethernet_interface(0)])
-            .map_err(|error| error.to_string())?;
+    let mut writer = CaptureWriter::new(
+        Vec::new(),
+        WriterOptions {
+            format: OutputFormat::PcapNg,
+            compression: Compression::None,
+            application: "test",
+            capture_comments: &[],
+        },
+    );
+    writer
+        .open_live(&[ethernet_interface(0)])
+        .map_err(|error| error.to_string())?;
+    // A full frame leaves room for 12 bytes of options. This one takes 16.
+    let comment = PacketOption::Comment("123456789".to_string());
+    let errors = [
+        (MAX_FRAME_SIZE + 1, vec![]),
+        (MAX_FRAME_SIZE, vec![comment]),
+    ]
+    .map(|(length, options)| {
         writer
             .write_packet(PacketRecord {
                 timestamp: Some(Timestamp {
@@ -512,13 +626,25 @@ fn an_oversized_packet_is_rejected_before_it_is_encoded() -> Result<(), String> 
                 }),
                 timestamp_units: Some(1_000_000),
                 interface: 0,
-                captured: &data,
-                original_len: MAX_PACKET_SIZE as u32 + 1,
-                options: &options,
+                captured: &vec![0; length],
+                original_len: u32::MAX,
+                options: &PacketOptions { options },
             })
             .err()
-    };
-    assert!(matches!(error, Some(WriteError::PacketTooLarge { .. })));
+    });
+    assert!(
+        matches!(
+            errors,
+            [
+                Some(WriteError::PacketTooLarge {
+                    length: 0x100_0001,
+                    maximum: MAX_FRAME_SIZE
+                }),
+                Some(WriteError::InvalidBlock(_))
+            ]
+        ),
+        "{errors:?}"
+    );
     Ok(())
 }
 

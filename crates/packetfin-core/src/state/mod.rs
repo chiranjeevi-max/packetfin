@@ -60,7 +60,7 @@ pub(crate) use snmp::{SnmpTransaction, SnmpTransactionKey};
 use stream::{DnsConversation, HttpConversation, TlsConversation, TlsHandshake};
 pub(crate) use stream::{DnsRequestOutcome, DnsResponseOutcome, HttpRequestInfo, elapsed_nanos};
 pub(crate) use template::{
-    ExporterAddress, MAX_TEMPLATE_FIELDS, TemplateEntry, TemplateField, TemplateKey, TemplateKind,
+    MAX_TEMPLATE_FIELDS, TemplateEntry, TemplateField, TemplateKey, TemplateKind,
 };
 
 /// Packetfin's default state budget: 256 MiB, a ledger separate from
@@ -273,6 +273,7 @@ pub struct SessionState {
     templates: StateStore<TemplateEntry>,
     /// Flow export sequence expectations.
     sequences: StateStore<SequenceState>,
+    ipv4_sequences: StateStore<sequence::Ipv4Sequence>,
     /// DNS transaction state for UDP-family messages, bounded by the ledger.
     dns: StateStore<DnsTransaction>,
     /// Pending SNMP requests, bounded by the same ledger.
@@ -330,6 +331,7 @@ impl SessionState {
             fragments: StateStore::default(),
             templates: StateStore::default(),
             sequences: StateStore::default(),
+            ipv4_sequences: StateStore::default(),
             dns: StateStore::default(),
             snmp: StateStore::default(),
             dns_tcp: StateStore::default(),
@@ -584,16 +586,6 @@ impl SessionState {
     /// Remove a withdrawn template.
     pub(crate) fn remove_template(&mut self, key: &TemplateKey) -> bool {
         self.templates.take_with(&mut self.budget, key).is_some()
-    }
-
-    /// Return the sequence expectation state for one exporter stream.
-    pub(crate) fn lookup_sequence(&mut self, key: &SequenceKey) -> Option<SequenceState> {
-        self.sequences.get_with(&mut self.budget, key).copied()
-    }
-
-    /// Remember the last sequence number and frame for one exporter stream.
-    pub(crate) fn store_sequence(&mut self, key: SequenceKey, state: SequenceState) {
-        self.put(key, state);
     }
 }
 
@@ -938,14 +930,9 @@ mod tests {
     #[test]
     fn a_drop_before_a_frame_becomes_a_warning_on_that_frame() {
         let mut session = DecodeSession::with_budget(DecodeOptions::default(), 1);
-        let key = SequenceKey {
-            exporter: ExporterAddress::V4([192, 0, 2, 1]),
-            port: 2055,
-            transport: 17,
-            domain: 0,
-        };
+        let key = sequence::sequence_key(0);
         let state = SequenceState {
-            expected: 1,
+            expected: Some(1),
             previous_frame: 1,
         };
         session.state.store_sequence(key, state);

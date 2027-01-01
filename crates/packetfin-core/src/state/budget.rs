@@ -258,10 +258,16 @@ impl<V: Retained> StateStore<V> {
     /// Returns `None` while state is suspended, leaving the recency order
     /// untouched.
     pub(super) fn get_with(&mut self, budget: &mut Budget, key: &V::Key) -> Option<&V> {
+        self.get_mut_with(budget, key).map(|value| &*value)
+    }
+
+    /// Borrow a retained value without changing its charge. As with
+    /// `get_with`, suspended state is invisible.
+    pub(super) fn get_mut_with(&mut self, budget: &mut Budget, key: &V::Key) -> Option<&mut V> {
         if budget.suspended {
             return None;
         }
-        self.restamp(budget, key).map(|entry| &entry.value)
+        self.restamp(budget, key).map(|entry| &mut entry.value)
     }
 
     /// Borrow a retained conversation and mark it most recently used, even
@@ -474,31 +480,20 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::template::{ExporterAddress, TemplateField, TemplateKind};
-    use crate::state::{ConversationKey, SequenceKey, SequenceState, TemplateEntry, TemplateKey};
-
-    fn sequence_key(domain: u32) -> SequenceKey {
-        SequenceKey {
-            exporter: ExporterAddress::V4([192, 0, 2, 1]),
-            port: 2055,
-            transport: 17,
-            domain,
-        }
-    }
+    use crate::state::sequence::sequence_key;
+    use crate::state::template::{TemplateField, TemplateKind};
+    use crate::state::{ConversationKey, SequenceState, TemplateEntry, TemplateKey};
 
     fn sequence(expected: u32) -> SequenceState {
         SequenceState {
-            expected,
+            expected: Some(expected),
             previous_frame: 1,
         }
     }
 
     fn template_key(id: u16) -> TemplateKey {
         TemplateKey {
-            exporter: ExporterAddress::V4([192, 0, 2, 1]),
-            port: 2055,
-            transport: 17,
-            domain: 7,
+            stream: sequence_key(7),
             template_id: id,
         }
     }
@@ -658,13 +653,14 @@ mod tests {
     #[test]
     fn an_entry_that_outgrows_the_limit_evicts_nothing_else() {
         let mut state = SessionState::new(template_charge(1) + sequence_charge());
+        let oversized = state.limit() / size_of::<TemplateField>() + 1;
         state.put(sequence_key(1), sequence(1));
         state.put(template_key(1), template(1));
         if let Some(entry) = state
             .templates
             .get_mut_for_conversation(&mut state.budget, &template_key(1))
         {
-            entry.fields = template(64).fields;
+            entry.fields = template(oversized).fields;
         }
         state.recharge::<TemplateEntry>(&template_key(1));
 

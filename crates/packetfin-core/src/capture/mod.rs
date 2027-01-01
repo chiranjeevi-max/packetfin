@@ -34,7 +34,7 @@ use compressed::Source;
 
 pub use compressed::CompressionError;
 
-/// Largest captured frame or pcapng block this reader accepts, in bytes.
+/// Largest captured frame, excluding the capture format's headers, in bytes.
 pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 /// Timestamp precision of a classic pcap file.

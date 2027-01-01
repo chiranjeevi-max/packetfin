@@ -511,10 +511,13 @@ fn two_passes_report_a_capture_that_shrinks() {
     let [path, keys, written] = ["in.pcap", "keys", "out.pcap"].map(|name| directory.join(name));
     let mkfifo = Command::new("mkfifo").arg(&keys).status();
     assert!(must(mkfifo, "mkfifo").success());
-    let capture = must(
+    let mut capture = must(
         std::fs::read(fixture_path("dns-pairs.pcap")),
         "read fixture",
     );
+    // This cut ends the first pass. The one below ends the output, so that is
+    // the one to report.
+    capture.pop();
     let older = b"older capture";
     for (length, status, message, expected) in [
         // In the file header, in the first packet, and right after it.

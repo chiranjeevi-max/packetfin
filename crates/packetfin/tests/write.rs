@@ -1259,9 +1259,9 @@ fn two_passes_end_where_one_pass_ends() {
     // A section and its interface follow the fifth and last packet.
     let good = [sections, pcapng_shb(), pcapng_idb_named(1, "late")].concat();
     let cut = [&good[..], &pcapng_partial_epb()].concat();
+    let mut broken = pcapng_shb_commented("hello");
     // No block is 5 bytes long.
-    let start = [pcapng_shb_commented("hello"), pcapng_idb_named(1, "ethX")];
-    let broken = [&start.concat()[..], &[6, 0, 0, 0, 5, 0, 0, 0]].concat();
+    broken.extend([6, 0, 0, 0, 5, 0, 0, 0]);
     for (name, bytes, status) in [("good", good, 0), ("cut", cut, 14), ("broken", broken, 3)] {
         let input = write_capture(&directory, name, &bytes);
         let input = must_some(input.to_str(), "utf-8 path");
@@ -1270,19 +1270,27 @@ fn two_passes_end_where_one_pass_ends() {
             let start = ["-n", "-r", input, "-w", output_text, "-T", "json"];
             let run = invoke(&[&start, options].concat());
             let written = fs::read(&output).ok();
-            (run.status.code(), run.stdout, run.stderr, written)
+            ((run.status.code(), run.stderr), (run.stdout, written))
         };
-        assert_eq!(read(&[]).0, Some(status), "{name}");
+        let (ending, _) = read(&[]);
         let first = "frame.number == 1";
         for (one, two) in [
             (&["-z", "io,phs"][..], &["-2", "-z", "io,phs"][..]),
+            // The broken capture also has no interface for a pcap file, but the
+            // status is that of the damage.
+            (&["-F", "pcap"], &["-2", "-F", "pcap"]),
             // Only packets that are not selected are past the size limit.
             (&["-Y", first], &["-2", "-R", first, "-a", "filesize:300"]),
-            // This limit ends a run before the late blocks and the cut.
-            (&["-a", "packets:5"], &["-2", "-a", "packets:5"]),
         ] {
-            assert!(read(two) == read(one), "{name} {two:?}");
+            let expected = read(one);
+            assert_eq!(expected.0.0, Some(status), "{name} {one:?}");
+            assert!(read(two) == expected, "{name} {two:?}");
         }
+        // The output stops at this limit, before the late blocks and the cut.
+        // The first pass read on, so the run still has to report the damage.
+        let (_, limited) = read(&["-a", "packets:5"]);
+        let two = read(&["-2", "-a", "packets:5"]);
+        assert!(two == (ending, limited), "{name} {:?}", two.0);
     }
     let _ = fs::remove_dir_all(&directory);
 }

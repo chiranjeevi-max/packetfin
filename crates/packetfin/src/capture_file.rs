@@ -137,7 +137,7 @@ impl Recording {
         reader: &mut CaptureReader<BufReader<&File>>,
     ) -> Result<Option<CaptureEvent>, CaptureError> {
         let Some(left) = self.events.checked_sub(1) else {
-            return self.error.take().map_or(Ok(None), Err);
+            return Ok(None);
         };
         self.events = left;
         let event = reader.next_event()?;
@@ -280,6 +280,7 @@ fn drive_frames<S: PacketSink>(
     let mut dissected_packets = 0_u64;
     let mut display_matches = 0_u64;
     let packet_limit = options.packet_count.unwrap_or(u64::MAX);
+    let mut read_error = None;
     while dissected_packets < packet_limit {
         let next = match &mut recording {
             Some(recording) => recording.next_event(&mut reader),
@@ -289,11 +290,8 @@ fn drive_frames<S: PacketSink>(
             Ok(Some(event)) => event,
             Ok(None) => break,
             Err(error) => {
-                if let Some(status) = output.abort() {
-                    return status;
-                }
-                diagnostic(&error.to_string());
-                return capture_exit_code(&error);
+                read_error = Some(error);
+                break;
             }
         };
         output.add_capture_names(reader.take_name_records());
@@ -336,7 +334,16 @@ fn drive_frames<S: PacketSink>(
         }
     }
 
-    output.finish().err().unwrap_or(0)
+    // This pass always stops before the damage that ended the first one.
+    let read_error = read_error.or(recording.and_then(|recording| recording.error));
+    let Some(error) = read_error else {
+        return output.finish().err().unwrap_or(0);
+    };
+    if let Some(status) = output.abort() {
+        return status;
+    }
+    diagnostic(&error.to_string());
+    capture_exit_code(&error)
 }
 
 /// Whether `-a filesize` ends reading after this frame.

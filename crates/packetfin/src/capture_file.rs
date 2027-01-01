@@ -13,7 +13,7 @@ use packetfin_core::{
 use crate::capture_output::{
     CaptureOutput, ObjectExports, PacketSink, PassTls, SessionKeys, finish_writer, load_keylog,
 };
-use crate::session::{WriterSession, duplicate_stdio};
+use crate::session::{SAME_FILE, WriterSession, duplicate_stdio, file_identity};
 use crate::{CaptureOptions, capture_exit_code, diagnostic};
 
 /// Sized so a short capture read is served from the buffer without growing
@@ -32,10 +32,12 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
         return status;
     }
     #[cfg(unix)]
-    if let Some(output) = &options.write.file
-        && same_fifo(read_file, output)
+    if [&options.write.file, &options.tls.export_session_keys]
+        .into_iter()
+        .flatten()
+        .any(|output| same_fifo(read_file, output))
     {
-        diagnostic(crate::session::SAME_FILE);
+        diagnostic(SAME_FILE);
         return 1;
     }
     let (mut file, start) = match open_input(read_file, options.write.two_pass) {
@@ -45,6 +47,12 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
             return 3;
         }
     };
+    if let Some(keys) = &options.tls.export_session_keys
+        && names_input(keys, &file)
+    {
+        diagnostic(SAME_FILE);
+        return 1;
+    }
     let reader = match capture_reader(&file) {
         Ok(reader) => reader,
         Err(error) => {
@@ -378,6 +386,19 @@ fn same_fifo(input: &Path, output: &Path) -> bool {
     }
 
     identity(input, false).is_some_and(|id| identity(output, true) == Some(id))
+}
+
+/// Whether `output` names the open capture `input`.
+///
+/// The path is opened because macOS stat(2) reports the descriptor
+/// filesystem's device number for /dev/fd/N. Opening a FIFO could block.
+fn names_input(output: &Path, input: &File) -> bool {
+    std::fs::metadata(output).is_ok_and(|metadata| metadata.is_file())
+        && File::options()
+            .write(true)
+            .open(output)
+            .and_then(|output| Ok(file_identity(&output)? == file_identity(input)?))
+            .unwrap_or(false)
 }
 
 /// Keep one handle for both the capture reader and the output identity check.

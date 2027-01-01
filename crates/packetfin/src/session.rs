@@ -490,7 +490,7 @@ fn create_output(path: &Path, live: bool, input: Option<&File>) -> Result<File, 
 }
 
 #[cfg(unix)]
-fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
+pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = file.metadata()?;
@@ -498,7 +498,7 @@ fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
+pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
     use winapi_util::file;
 
     let kind = file::typ(file)?;

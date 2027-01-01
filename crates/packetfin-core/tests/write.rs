@@ -435,10 +435,18 @@ fn a_section_at_the_input_limit_can_grow_on_rewrite() -> Result<(), String> {
         comments,
         ..pcapng::SectionOptions::default()
     })?;
+    let mut raw_options = vec![(1, vec![b'x'; 65_532]); 255];
+    raw_options.push((1, [vec![b'x'; 65_504], vec![0xff; 4]].concat()));
+    file.add_interface(pcapng::Interface {
+        raw_options,
+        ..pcapng::Interface::ethernet()
+    })?;
     let input = file.to_bytes()?;
-    assert_eq!(input.len(), MAX_FRAME_SIZE);
-    // The rewrite adds the application option.
-    assert!(rewrite(&input, OutputFormat::PcapNg)?.len() > MAX_FRAME_SIZE);
+    assert_eq!(input.len(), 2 * MAX_FRAME_SIZE);
+    // The section gains an application option, and U+FFFD takes three bytes
+    // for each invalid one in the interface comment.
+    let output = rewrite(&input, OutputFormat::PcapNg)?;
+    assert_eq!(output.len(), input.len() + 8 + 8);
     Ok(())
 }
 
@@ -591,22 +599,25 @@ fn a_second_that_does_not_fit_pcap_is_rejected_after_the_header() -> Result<(), 
 
 #[test]
 fn an_oversized_packet_is_rejected_before_it_is_encoded() -> Result<(), String> {
-    let data = vec![0_u8; MAX_FRAME_SIZE + 1];
-    let options = PacketOptions::default();
-    let mut out = Vec::new();
-    let error = {
-        let mut writer = CaptureWriter::new(
-            &mut out,
-            WriterOptions {
-                format: OutputFormat::PcapNg,
-                compression: Compression::None,
-                application: "test",
-                capture_comments: &[],
-            },
-        );
-        writer
-            .open_live(&[ethernet_interface(0)])
-            .map_err(|error| error.to_string())?;
+    let mut writer = CaptureWriter::new(
+        Vec::new(),
+        WriterOptions {
+            format: OutputFormat::PcapNg,
+            compression: Compression::None,
+            application: "test",
+            capture_comments: &[],
+        },
+    );
+    writer
+        .open_live(&[ethernet_interface(0)])
+        .map_err(|error| error.to_string())?;
+    // A full frame leaves room for 12 bytes of options. This one takes 16.
+    let comment = PacketOption::Comment("123456789".to_string());
+    let errors = [
+        (MAX_FRAME_SIZE + 1, vec![]),
+        (MAX_FRAME_SIZE, vec![comment]),
+    ]
+    .map(|(length, options)| {
         writer
             .write_packet(PacketRecord {
                 timestamp: Some(Timestamp {
@@ -615,14 +626,24 @@ fn an_oversized_packet_is_rejected_before_it_is_encoded() -> Result<(), String> 
                 }),
                 timestamp_units: Some(1_000_000),
                 interface: 0,
-                captured: &data,
-                original_len: u32::try_from(data.len()).map_err(|error| error.to_string())?,
-                options: &options,
+                captured: &vec![0; length],
+                original_len: u32::MAX,
+                options: &PacketOptions { options },
             })
             .err()
-    };
+    });
     assert!(
-        matches!(error, Some(WriteError::PacketTooLarge { length, maximum: MAX_FRAME_SIZE }) if length == data.len())
+        matches!(
+            errors,
+            [
+                Some(WriteError::PacketTooLarge {
+                    length: 0x100_0001,
+                    maximum: MAX_FRAME_SIZE
+                }),
+                Some(WriteError::InvalidBlock(_))
+            ]
+        ),
+        "{errors:?}"
     );
     Ok(())
 }

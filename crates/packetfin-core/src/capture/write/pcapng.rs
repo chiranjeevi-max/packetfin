@@ -10,7 +10,7 @@ use std::io::Write;
 use super::options;
 use super::sink::Output;
 use super::{PacketRecord, WriteError};
-use crate::capture::pcapng::{EPB_TYPE, IDB_TYPE, NRB_TYPE, SHB_TYPE, SPB_TYPE};
+use crate::capture::pcapng::{EPB_TYPE, IDB_TYPE, NRB_TYPE, SHB_TYPE, SPB_TYPE, block_limit};
 use crate::capture::{
     InterfaceInfo, InterfaceOption, MAX_FRAME_SIZE, SectionInfo, TimestampResolution,
 };
@@ -216,6 +216,8 @@ fn write_block<W: Write>(
         .checked_add(padded)
         .and_then(|n| n.checked_add(options.len()))
         .and_then(|n| n.checked_add(12))
+        // A rewrite can lengthen section and interface text past the input limit.
+        .filter(|n| matches!(block_type, SHB_TYPE | IDB_TYPE) || *n <= block_limit(block_type))
         .and_then(|length| u32::try_from(length).ok())
         .ok_or(WriteError::InvalidBlock("a pcapng block is too large"))?;
     let header = [block_type, total].map(u32::to_le_bytes);

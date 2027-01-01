@@ -281,6 +281,7 @@ fn drive_frames<S: PacketSink>(
     let mut display_matches = 0_u64;
     let packet_limit = options.packet_count.unwrap_or(u64::MAX);
     let mut read_error = None;
+    let mut failure = None;
     while dissected_packets < packet_limit {
         let next = match &mut recording {
             Some(recording) => recording.next_event(&mut reader),
@@ -296,7 +297,8 @@ fn drive_frames<S: PacketSink>(
         };
         output.add_capture_names(reader.take_name_records());
         if let Err(status) = output.observe(&event) {
-            return status;
+            failure = Some(status);
+            break;
         }
         let CaptureEvent::Frame(frame) = event else {
             continue;
@@ -316,7 +318,10 @@ fn drive_frames<S: PacketSink>(
         }
         let matched = match output.process_frame(frame, next_number, selection) {
             Ok(matched) => matched,
-            Err(status) => return status,
+            Err(status) => {
+                failure = Some(status);
+                break;
+            }
         };
         dissected_packets = next_number;
         if matched {
@@ -337,13 +342,12 @@ fn drive_frames<S: PacketSink>(
     // This pass always stops before the damage that ended the first one.
     let read_error = read_error.or(recording.and_then(|recording| recording.error));
     let Some(error) = read_error else {
-        return output.finish().err().unwrap_or(0);
+        return failure.or_else(|| output.finish().err()).unwrap_or(0);
     };
-    if let Some(status) = output.abort() {
-        return status;
-    }
+    // A failed output decides the exit status, but must not hide the damage.
+    let failure = failure.or_else(|| output.abort());
     diagnostic(&error.to_string());
-    capture_exit_code(&error)
+    failure.unwrap_or_else(|| capture_exit_code(&error))
 }
 
 /// Whether `-a filesize` ends reading after this frame.

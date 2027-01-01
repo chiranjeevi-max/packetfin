@@ -344,7 +344,7 @@ fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
             (&mixed, &["--compress", "gzip"], 9),
             (large, &[], 15),
             (late, &["-Y", "frame.number == 2"], 9),
-            // The second pass fails before it can report the cut.
+            // The refused output decides the status, not the cut.
             (cut, &["-2"], 9),
         ] {
             let start = ["-n", "-r", input, "-F", "pcap", "-w", output];

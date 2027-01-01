@@ -264,13 +264,13 @@ pub(super) fn parse_ipfix(
         None,
         &mut state,
     );
-    // A bad Length leaves the record count unknown, except that templates
-    // count zero records (RFC 7011 §3.1). A cut datagram can hide a Data Set
-    // after them; the UDP length shows the cut even when a mirror port
-    // truncated the frame.
+    // A cut datagram can hide a Data Set; the UDP length shows the cut even
+    // when a mirror port truncated the frame. A bad Length also leaves the
+    // record count unknown, except that templates count zero records
+    // (RFC 7011 §3.1).
+    let cut = context.reported_length > data.len();
     let only_templates = state.accepted_template && !state.saw_data_set;
-    let whole = context.reported_length <= data.len();
-    if usize::from(declared) != data.len() && !(only_templates && whole) {
+    if cut || (usize::from(declared) != data.len() && !only_templates) {
         state.ipfix_records = None;
     }
     finish_sequence(context, node, base, &message, &state);
@@ -2726,23 +2726,24 @@ mod tests {
         let template = ipfix_template(256, &[(8, 4)]);
         let data = data_set(256, &[vec![10, 0, 0, 1]]);
         let sets = [template, data.clone()];
-        let mut cut = frame(1, source, 40_000, &ipfix_message(10, 42, &sets));
-        cut.captured.truncate(cut.captured.len() - data.len());
-        // The Length is wrong in a whole datagram, and an FCS follows it.
-        let whole = |sets| {
-            let mut message = ipfix_message(10, 42, sets);
-            if let Some(length) = message.get_mut(2..4) {
-                length.copy_from_slice(&500_u16.to_be_bytes());
-            }
-            let mut whole = frame(1, source, 40_000, &message);
-            whole.captured.extend([0xa5; 4]);
-            whole
-        };
-        for (mut first, expected) in [
-            (cut, None),
-            (whole(&sets), None),
-            (whole(&sets[..1]), Some(10)),
+        let captured = IPFIX_HEADER_LENGTH + sets[0].len();
+        for (sets, length, cut, expected) in [
+            // The cut hides the Data Set, even when the Length ends there.
+            (&sets[..], captured + data.len(), data.len(), None),
+            (&sets[..], captured, data.len(), None),
+            (&sets[..], 500, 0, None),
+            (&sets[..1], 500, 0, Some(10)),
         ] {
+            let mut message = ipfix_message(10, 42, sets);
+            if let Some(field) = message.get_mut(2..4) {
+                field.copy_from_slice(&u16::try_from(length).unwrap_or(0).to_be_bytes());
+            }
+            let mut first = frame(1, source, 40_000, &message);
+            first.captured.truncate(first.captured.len() - cut);
+            if cut == 0 {
+                // An FCS follows a whole datagram.
+                first.captured.extend([0xa5; 4]);
+            }
             // A mirror port that truncates sends a short frame, so the
             // capture itself reports nothing missing.
             first.original_len = u32::try_from(first.captured.len()).unwrap_or(0);
@@ -2750,7 +2751,11 @@ mod tests {
             session.decode(&first);
             let next = ipfix_message(12, 42, std::slice::from_ref(&data));
             let next = session.decode(&frame(2, source, 40_000, &next));
-            assert_eq!(expected_sequence(&next), expected);
+            assert_eq!(
+                expected_sequence(&next),
+                expected,
+                "Length {length}, {cut} cut"
+            );
         }
     }
 

@@ -516,10 +516,7 @@ pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
         return Ok(None);
     }
     let info = file::information(file)?;
-    Ok(Some((
-        u64::from(info.volume_serial_number()),
-        info.file_index(),
-    )))
+    Ok(Some((info.volume_serial_number(), info.file_index())))
 }
 
 #[cfg(unix)]

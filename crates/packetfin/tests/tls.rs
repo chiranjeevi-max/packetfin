@@ -648,6 +648,7 @@ fn export_refuses_to_overwrite_the_capture() {
     fs::hard_link(&capture, &hard_link).expect("hard link");
     let written = directory.join("out.pcapng");
     for keys in [
+        capture.as_path(),
         hard_link.as_path(),
         #[cfg(unix)]
         Path::new("/dev/fd/0"),

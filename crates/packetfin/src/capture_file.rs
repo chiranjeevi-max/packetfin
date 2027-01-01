@@ -13,7 +13,8 @@ use packetfin_core::{
 use crate::capture_output::{
     CaptureOutput, ObjectExports, PacketSink, PassTls, SessionKeys, finish_writer, load_keylog,
 };
-use crate::session::{SAME_FILE, WriterSession, duplicate_stdio, file_identity};
+use crate::output_file::{SAME_FILE, duplicate_stdio, same_file};
+use crate::session::WriterSession;
 use crate::{CaptureOptions, capture_exit_code, diagnostic};
 
 /// Sized so a short capture read is served from the buffer without growing
@@ -31,19 +32,17 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
     {
         return status;
     }
+    // Only -r and -w read `-` as a stream.
+    let keys = options.tls.export_session_keys.as_ref();
+    let keys = keys.map(|path| Path::new(".").join(path));
     #[cfg(unix)]
+    if [options.write.file.as_ref(), keys.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|output| same_fifo(read_file, output))
     {
-        // Only -r and -w read `-` as a stream.
-        let keys = options.tls.export_session_keys.as_ref();
-        let keys = keys.map(|path| Path::new(".").join(path));
-        if [options.write.file.as_ref(), keys.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|output| same_fifo(read_file, output))
-        {
-            diagnostic(SAME_FILE);
-            return 1;
-        }
+        diagnostic(SAME_FILE);
+        return 1;
     }
     let (mut file, start) = match open_input(read_file, options.write.two_pass) {
         Ok(file) => file,
@@ -52,8 +51,8 @@ pub(super) fn drive<S: PacketSink>(options: &CaptureOptions<'_>, read_file: &Pat
             return 3;
         }
     };
-    // Refuse before creating any other output; `claim_output` checks again.
-    if let Some(keys) = &options.tls.export_session_keys
+    // Refuse before creating any other output; `same_file` checks again.
+    if let Some(keys) = &keys
         && names_input(keys, &file)
     {
         diagnostic(SAME_FILE);
@@ -366,51 +365,55 @@ fn drive_frames<S: PacketSink>(
     output.finish().err().unwrap_or(0)
 }
 
-/// Opening a FIFO can block before the handle check in `claim_output`.
+/// Opening a FIFO can block before the handle check in `same_file`.
 #[cfg(unix)]
 fn same_fifo(input: &Path, output: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
 
-    fn identity(path: &Path, output: bool) -> Option<(u64, u64)> {
-        let path = if path == Path::new("-") {
-            Path::new(if output { "/dev/stdout" } else { "/dev/stdin" })
-        } else {
-            path
-        };
-        let metadata = std::fs::metadata(path).ok()?;
-        if !metadata_is_fifo(&metadata) {
-            return None;
-        }
-        // macOS stat(2) reports the descriptor filesystem's device number.
-        // Opening /dev/fd/N duplicates the descriptor without waiting on a peer.
-        #[cfg(target_os = "macos")]
-        if let Ok(fd) = path.canonicalize()
-            && fd.parent() == Some(Path::new("/dev/fd"))
-        {
-            let file = File::options()
-                .read(!output)
-                .write(output)
-                .open(path)
-                .ok()?;
-            let metadata = file.metadata().ok()?;
-            return Some((metadata.dev(), metadata.ino()));
-        }
-        Some((metadata.dev(), metadata.ino()))
-    }
-
+    let identity = |path, output| {
+        path_metadata(path, output)
+            .ok()
+            .filter(metadata_is_fifo)
+            .map(|fifo| (fifo.dev(), fifo.ino()))
+    };
     identity(input, false).is_some_and(|id| identity(output, true) == Some(id))
+}
+
+/// Look up an input or output path, where `-` is a standard stream.
+fn path_metadata(path: &Path, output: bool) -> io::Result<std::fs::Metadata> {
+    if path == Path::new("-") {
+        let stream = if output {
+            duplicate_stdio(io::stdout())
+        } else {
+            duplicate_stdio(io::stdin())
+        };
+        return stream?.metadata();
+    }
+    // macOS stat(2) on /dev/fd/N reports the descriptor filesystem's device
+    // number and can mix in another process's file type. Opening it duplicates
+    // the descriptor without waiting on a peer.
+    #[cfg(target_os = "macos")]
+    if let Ok(fd) = path.canonicalize()
+        && fd.parent() == Some(Path::new("/dev/fd"))
+    {
+        return File::options()
+            .read(!output)
+            .write(output)
+            .open(path)?
+            .metadata();
+    }
+    std::fs::metadata(path)
 }
 
 /// Whether `output` names the open capture `input`.
 ///
-/// The path is opened because macOS stat(2) reports the descriptor
-/// filesystem's device number for /dev/fd/N. Opening a FIFO could block.
+/// The type is checked first because opening a FIFO could block.
 fn names_input(output: &Path, input: &File) -> bool {
-    std::fs::metadata(output).is_ok_and(|metadata| metadata.is_file())
+    path_metadata(output, true).is_ok_and(|metadata| metadata.is_file())
         && File::options()
             .write(true)
             .open(output)
-            .and_then(|output| Ok(file_identity(&output)? == file_identity(input)?))
+            .and_then(|output| same_file(&output, input))
             .unwrap_or(false)
 }
 
@@ -442,8 +445,9 @@ fn open_input(read_file: &Path, two_pass: bool) -> io::Result<(File, u64)> {
 /// redirected to stdin. Named paths such as `/dev/stdin` and `/dev/fd/0`
 /// pass the check when they resolve to a regular file.
 fn two_pass_input_status(read_file: &Path) -> Result<(), i32> {
+    let metadata = path_metadata(read_file, false);
     if read_file == Path::new("-") {
-        let message = if stdin_is_fifo() {
+        let message = if metadata.is_ok_and(|metadata| metadata_is_fifo(&metadata)) {
             "the standard input is a pipe or FIFO; two-pass mode cannot read it"
         } else {
             "the standard input cannot be opened for random access"
@@ -451,7 +455,7 @@ fn two_pass_input_status(read_file: &Path) -> Result<(), i32> {
         diagnostic(message);
         return Err(3);
     }
-    let metadata = match std::fs::metadata(read_file) {
+    let metadata = match metadata {
         Ok(metadata) => metadata,
         Err(error) => {
             diagnostic(&format!("cannot open {}: {error}", read_file.display()));
@@ -477,23 +481,13 @@ fn two_pass_input_status(read_file: &Path) -> Result<(), i32> {
 }
 
 #[cfg(unix)]
-fn metadata_is_fifo(metadata: &std::fs::Metadata) -> bool {
+pub(super) fn metadata_is_fifo(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::FileTypeExt;
 
     metadata.file_type().is_fifo()
 }
 
 #[cfg(not(unix))]
-fn metadata_is_fifo(_: &std::fs::Metadata) -> bool {
-    false
-}
-
-#[cfg(unix)]
-fn stdin_is_fifo() -> bool {
-    std::fs::metadata("/dev/stdin").is_ok_and(|metadata| metadata_is_fifo(&metadata))
-}
-
-#[cfg(not(unix))]
-fn stdin_is_fifo() -> bool {
+pub(super) fn metadata_is_fifo(_: &std::fs::Metadata) -> bool {
     false
 }

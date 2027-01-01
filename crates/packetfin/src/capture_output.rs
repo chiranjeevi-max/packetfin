@@ -12,8 +12,10 @@ use packetfin_core::{
 };
 use zeroize::Zeroize;
 
+use crate::capture_file::metadata_is_fifo;
 use crate::cli::{ExportObjects, ExportProtocol, Input, TlsOptions};
-use crate::session::{SAME_FILE, WriteFailure, WriterSession, claim_output};
+use crate::output_file::{SAME_FILE, make_private, same_file, truncate};
+use crate::session::{WriteFailure, WriterSession};
 use crate::{CaptureOptions, diagnostic, export};
 
 /// Format decoded packets and report which ones reached stdout.
@@ -182,9 +184,7 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
                     Ok(())
                 }
             });
-            if let Err(failure) = result {
-                return Err(self.discard_failed_writer(failure));
-            }
+            result.map_err(report_writer_failure)?;
         }
         let result = self
             .sink
@@ -221,18 +221,10 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
     }
 
     pub(super) fn tick(&mut self) -> Result<(), i32> {
-        if let Some(capture) = &mut self.capture
-            && let Err(failure) = capture.tick()
-        {
-            return Err(self.discard_failed_writer(failure));
+        if let Some(capture) = &mut self.capture {
+            capture.tick().map_err(report_writer_failure)?;
         }
         Ok(())
-    }
-
-    fn discard_failed_writer(&mut self, failure: WriteFailure) -> i32 {
-        let status = report_writer_failure(failure);
-        drop(self.capture.take());
-        status
     }
 
     /// Close a partial document before rendering statistics after a read error.
@@ -457,9 +449,9 @@ impl ObjectExports {
 /// Open `--export-tls-session-keys` output, truncating an existing file
 /// unless it is the capture being read.
 fn open_tls_key_file(path: &Path, input: Option<&File>) -> Result<Option<File>, i32> {
-    #[cfg(unix)]
-    let symlink =
-        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+    // macOS lstat(2) can report /dev/fd/N as a link while other processes
+    // look it up.
+    let symlink = std::fs::read_link(path).is_ok();
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(input.is_none());
     #[cfg(unix)]
@@ -468,20 +460,24 @@ fn open_tls_key_file(path: &Path, input: Option<&File>) -> Result<Option<File>, 
         options.mode(0o600);
     }
     let opened = options.open(path).and_then(|mut file| {
-        let claimed = match input {
-            Some(input) => claim_output(&mut file, input, true)?,
-            None => true,
-        };
-        Ok(claimed.then_some(file))
+        if let Some(input) = input {
+            if same_file(&file, input)? {
+                return Ok(None);
+            }
+            truncate(&mut file)?;
+        }
+        Ok(Some(file))
     });
     match opened {
         Ok(Some(file)) => {
-            #[cfg(unix)]
-            if !symlink {
-                use std::os::unix::fs::PermissionsExt as _;
-                // Tighten a pre-existing regular file through its descriptor;
-                // never chmod a symlink target by path.
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            // Any user who can open a FIFO could take the keys from it. Never
+            // chmod a symlink target or a device such as /dev/null.
+            if !symlink
+                && file
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.is_file() || metadata_is_fifo(&metadata))
+            {
+                let _ = make_private(&file);
             }
             Ok(Some(file))
         }

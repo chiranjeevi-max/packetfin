@@ -3,9 +3,8 @@
 //!
 //! The read loop forwards metadata events and selected frames here. All
 //! format and sink choices were resolved by the command-line parser; this
-//! module creates files, names ring members, enforces the files limit and
-//! maps writer failures to read-mode exit statuses
-//! (9 before any output byte, 15 afterwards).
+//! module names ring members, enforces the files limit and maps writer
+//! failures to exit statuses.
 //!
 //! Autostop conditions that depend on the read stream (`-a packets`,
 //! read-mode `-a filesize`) stay in the driver, which sees frame offsets and
@@ -14,8 +13,8 @@
 //! uncompressed bytes it holds.
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions as FsOpenOptions};
-use std::io::{self, Seek, Write};
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -26,9 +25,7 @@ use packetfin_core::{
 };
 
 use crate::cli::{CREATOR, WriteOptions};
-
-pub(super) const SAME_FILE: &str =
-    "the input and output name the same file; refusing to overwrite the capture it is reading";
+use crate::output_file::{OutputFile, SAME_FILE};
 
 /// A writer failure with the exit status the read path must return.
 #[derive(Debug)]
@@ -59,7 +56,7 @@ pub struct WriterSession {
     ring_duration: std::time::Duration,
     ring_files: Option<u64>,
     stop_after_files: Option<u64>,
-    writer: Option<CaptureWriter<File>>,
+    writer: Option<CaptureWriter<OutputFile>>,
     current: Option<PathBuf>,
     sequence: u64,
     packets_in_file: u64,
@@ -160,21 +157,8 @@ impl WriterSession {
             session.open(&first, input)?;
         }
         if let Some(path) = &ring.printname {
-            let status = if session.live { 1 } else { 9 };
-            let file = match File::create(path) {
-                Ok(file) => file,
-                Err(error) => {
-                    // Same rule as `failure`: only an output that emitted no
-                    // byte is removed. Live capture writes its section and
-                    // interface descriptions in `open`, so that file stays.
-                    session.discard_if_empty();
-                    return Err(WriteFailure::new(
-                        status,
-                        format!("cannot create {}: {error}", path.display()),
-                    ));
-                }
-            };
-            session.printname = Some(file);
+            let log = File::create(path).map_err(|error| cannot_create(path, live, &error))?;
+            session.printname = Some(log);
             if let Some(current) = session.current.clone() {
                 session.record_printname(&current)?;
             }
@@ -271,7 +255,7 @@ impl WriterSession {
         Ok(())
     }
 
-    fn make_writer(&self, destination: File) -> CaptureWriter<File> {
+    fn make_writer(&self, destination: OutputFile) -> CaptureWriter<OutputFile> {
         CaptureWriter::new(
             destination,
             WriterOptions {
@@ -396,44 +380,22 @@ impl WriterSession {
         WriteFailure::new(if self.live { 1 } else { 15 }, message)
     }
 
-    /// Remove the current output if the writer has not emitted a byte.
-    ///
-    /// A failed start must not leave an empty file behind. Two cases are
-    /// exempt. A live capture writes its section and interface descriptions as
-    /// soon as the output is opened, so that file already describes the
-    /// capture. A device such as `/dev/null` is never unlinked, because
-    /// `remove_file` would delete the node rather than empty a regular file.
-    fn discard_if_empty(&self) {
-        let empty = self
-            .writer
-            .as_ref()
-            .is_none_or(|writer| writer.logical_bytes() == 0);
-        if !empty {
-            return;
-        }
-        // The current path is retained while the writer is open; a rotation
-        // clears it after finishing the previous file.
-        if let Some(path) = &self.current
-            && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-        {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
-    /// Map a writer error to its exit status.
+    /// Close the output and map a writer error to its exit status.
     ///
     /// Read mode: `Incompatible` is discovered before the writer emits any
-    /// byte and exits 9; any later failure exits 15. Live mode maps every
-    /// writer failure to 1. An output that has not emitted a byte is removed
-    /// in both modes, so a failed start leaves no empty file.
-    fn failure(&self, error: WriteError) -> WriteFailure {
-        let before_output = matches!(error, WriteError::Incompatible(_));
-        if before_output || self.live {
-            self.discard_if_empty();
+    /// byte and exits 9; any other failure exits 15. Live mode maps every
+    /// writer failure to 1.
+    fn failure(&mut self, error: WriteError) -> WriteFailure {
+        if let Some(mut writer) = self.writer.take()
+            && writer.logical_bytes() > 0
+        {
+            // End the compression stream, so the packets before a refused one
+            // can be read. After an I/O error this writes nothing.
+            let _ = writer.finish();
         }
         let status = if self.live {
             1
-        } else if before_output {
+        } else if matches!(error, WriteError::Incompatible(_)) {
             9
         } else {
             15
@@ -442,91 +404,25 @@ impl WriterSession {
     }
 }
 
-/// Create an output file, with live captures restricted to their owner.
-///
-/// The mode is requested at creation so no window exposes a new live capture
-/// at the umask default. A later chmod is limited to regular files: devices
-/// such as `/dev/null` and FIFOs must keep their own permissions.
-fn create_output(path: &Path, live: bool, input: Option<&File>) -> Result<File, WriteFailure> {
-    let failure = |error: io::Error| {
-        let status = if live { 1 } else { 9 };
-        WriteFailure::new(status, format!("cannot create {}: {error}", path.display()))
-    };
-    let stdout = path == Path::new("-");
-    let mut options = FsOpenOptions::new();
-    options.write(true).create(true).truncate(input.is_none());
-    #[cfg(unix)]
-    if live {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = if stdout {
-        duplicate_stdio(io::stdout())
-    } else {
-        options.open(path)
-    }
-    .map_err(failure)?;
+/// Open an output, and refuse the capture being read.
+fn create_output(
+    path: &Path,
+    live: bool,
+    input: Option<&File>,
+) -> Result<OutputFile, WriteFailure> {
+    let failure = |error| cannot_create(path, live, &error);
+    let output = OutputFile::open(path, live).map_err(failure)?;
     if let Some(input) = input
-        && !claim_output(&mut file, input, !stdout).map_err(failure)?
+        && output.is(input).map_err(failure)?
     {
         return Err(WriteFailure::new(1, SAME_FILE));
     }
-    #[cfg(unix)]
-    if live && !stdout && file.metadata().map_err(failure)?.is_file() {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(failure)?;
-    }
-    Ok(file)
+    Ok(output)
 }
 
-/// Take `output` for writing, or return `false` if it is the open `input`.
-///
-/// Check and truncate the very handle the output will use. Either path can
-/// be replaced between a metadata lookup and an open.
-pub(crate) fn claim_output(output: &mut File, input: &File, truncate: bool) -> io::Result<bool> {
-    let Some(identity) = file_identity(output)? else {
-        return Ok(true);
-    };
-    if file_identity(input)? == Some(identity) {
-        return Ok(false);
-    }
-    if truncate {
-        // Opening /dev/fd/N can inherit a nonzero file offset.
-        output.rewind()?;
-        output.set_len(0)?;
-    }
-    Ok(true)
-}
-
-#[cfg(unix)]
-pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = file.metadata()?;
-    Ok(metadata.is_file().then(|| (metadata.dev(), metadata.ino())))
-}
-
-#[cfg(windows)]
-pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
-    use winapi_util::file;
-
-    let kind = file::typ(file)?;
-    if kind.is_pipe() || kind.is_char() {
-        return Ok(None);
-    }
-    let info = file::information(file)?;
-    Ok(Some((info.volume_serial_number(), info.file_index())))
-}
-
-#[cfg(unix)]
-pub(crate) fn duplicate_stdio(stream: impl std::os::fd::AsFd) -> io::Result<File> {
-    stream.as_fd().try_clone_to_owned().map(File::from)
-}
-
-#[cfg(windows)]
-pub(crate) fn duplicate_stdio(stream: impl std::os::windows::io::AsHandle) -> io::Result<File> {
-    stream.as_handle().try_clone_to_owned().map(File::from)
+fn cannot_create(path: &Path, live: bool, error: &io::Error) -> WriteFailure {
+    let status = if live { 1 } else { 9 };
+    WriteFailure::new(status, format!("cannot create {}: {error}", path.display()))
 }
 
 /// Build a ring member name: `stem_00001_YYYYmmddHHMMSS.ext`.
@@ -753,11 +649,10 @@ mod tests {
 
     #[test]
     fn a_failed_printname_log_follows_the_removal_rule() -> Result<(), String> {
-        // The capture is opened before the `-b printname` log, so the failure
-        // has to apply the same rule `failure` does: remove an output that
-        // emitted no byte, keep one that already describes the capture. Read
-        // mode emits nothing on open; live mode writes its section and
-        // interface blocks.
+        // The capture is opened before the `-b printname` log, so a failure
+        // there removes an output that emitted no byte and keeps one that
+        // already describes the capture. Read mode emits nothing on open; live
+        // mode writes its section and interface blocks.
         let interfaces = [packetfin_core::capture::InterfaceInfo {
             global_index: 0,
             link_type: 1,
@@ -1007,6 +902,8 @@ mod tests {
         let directory = scratch("live-multi");
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let file = directory.join("live.pcap");
+        // Other users can read an ordinary existing file.
+        fs::write(&file, "old").map_err(|error| error.to_string())?;
         let interfaces = live_interfaces();
         let write = options(&file);
         let mut session = WriterSession::new_live(&write, &interfaces)
@@ -1120,6 +1017,26 @@ mod tests {
         assert!(metadata.file_type().is_char_device(), "expected a device");
         assert_eq!(metadata.permissions().mode(), before);
         Ok(())
+    }
+
+    #[test]
+    fn a_live_output_survives_a_failed_last_write() -> Result<(), String> {
+        let directory = scratch("last-write");
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let file = directory.join("out.pcapng");
+        let mut session = WriterSession::new_live(&options(&file), &live_interfaces())
+            .map_err(|failure| failure.message)?
+            .ok_or("session missing")?;
+        // A read-only handle fails the last write, as a full disk would.
+        let read_only = fs::File::open(&file).map_err(|error| error.to_string())?;
+        session.writer = Some(session.make_writer(read_only.into()));
+        let status = session.finish().map_err(|failure| failure.status);
+        assert_eq!(status, Err(1));
+        let size = fs::metadata(&file)
+            .map_err(|error| error.to_string())?
+            .len();
+        assert!(size > 0, "the blocks written before the failure");
+        fs::remove_dir_all(&directory).map_err(|error| error.to_string())
     }
 
     #[test]

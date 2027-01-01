@@ -6,7 +6,7 @@
 //! documented normalisation of the SHB identity and name-resolution bodies.
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -291,6 +291,58 @@ fn a_zstd_capture_of_several_frames_reads_back_byte_for_byte() {
         must(fs::read(&again), "read-back capture") == plain,
         "the zstd capture read back differently"
     );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
+    let mixed = fixture("rewrite-mixed.pcapng");
+    let directory = scratch("nothing-written");
+    must(fs::create_dir_all(&directory), "scratch directory");
+    let mut bytes = must(fs::read(&mixed), "mixed capture");
+    bytes.truncate(bytes.len() - 1);
+    let cut = write_capture(&directory, "cut.pcapng", &bytes);
+    let cut = must_some(cut.to_str(), "utf-8 path");
+    // Classic pcap output takes up to 262144 octets a packet.
+    let packet = pcapng_epb(0, 0, &[0; 262_145]);
+    let large = [pcapng_shb(), pcapng_idb(1), packet].concat();
+    let large = write_capture(&directory, "large.pcapng", &large);
+    let large = must_some(large.to_str(), "utf-8 path");
+    let link = directory.join("link.pcap");
+    #[cfg(unix)]
+    must(std::os::unix::fs::symlink("old.pcap", &link), "link output");
+    let outputs = [
+        write_capture(&directory, "old.pcap", b"an earlier capture"),
+        write_capture(&directory, "empty.pcap", b""),
+        directory.join("new.pcap"),
+        link,
+    ];
+    let state = || {
+        let mut entries: Vec<_> = must(fs::read_dir(&directory), "list outputs")
+            .flatten()
+            .map(|entry| entry.path())
+            .map(|path| (path.is_symlink(), fs::read(&path).ok(), path))
+            .collect();
+        entries.sort();
+        entries
+    };
+    let before = state();
+    for output in &outputs {
+        let output = must_some(output.to_str(), "utf-8 path");
+        for (input, extra, status) in [
+            (&*mixed, &[][..], 9),
+            // Dropping an unused gzip encoder writes an empty stream.
+            (&mixed, &["--compress", "gzip"], 9),
+            (large, &[], 15),
+            // The first pass fails, and closing the output must not write to it.
+            (cut, &["-2"], 14),
+        ] {
+            let start = ["-n", "-r", input, "-F", "pcap", "-w", output];
+            let run = invoke(&[&start, extra].concat());
+            assert_eq!(run.status.code(), Some(status), "{start:?} {extra:?}");
+            assert!(state() == before, "{start:?} {extra:?}");
+        }
+    }
     let _ = fs::remove_dir_all(&directory);
 }
 
@@ -716,42 +768,6 @@ fn timestamp_beyond_pcap_seconds_exits_fifteen_with_a_header_only_file() {
     let _ = fs::remove_dir_all(&directory);
 }
 
-#[test]
-fn oversized_classic_pcap_frame_exits_fifteen() {
-    let directory = scratch("oversize");
-    must(fs::create_dir_all(&directory), "scratch directory");
-    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
-    let interface = must(
-        file.add_interface(pcapng::Interface::ethernet()),
-        "add interface",
-    );
-    must(
-        file.add_enhanced_packet(pcapng::EnhancedPacket::new(
-            interface,
-            Timestamp::new(1_700_000_000, 0),
-            vec![0_u8; 262_145],
-        )),
-        "add packet",
-    );
-    let input = write_capture(
-        &directory,
-        "oversize.pcapng",
-        &must(file.to_bytes(), "build pcapng"),
-    );
-    let output = directory.join("out.pcap");
-    let run = invoke(&[
-        "-n",
-        "-r",
-        must_some(input.to_str(), "utf-8 path"),
-        "-F",
-        "pcap",
-        "-w",
-        must_some(output.to_str(), "utf-8 path"),
-    ]);
-    assert_eq!(run.status.code(), Some(15));
-    let _ = fs::remove_dir_all(&directory);
-}
-
 fn pcapng_block(block_type: u32, body: &[u8]) -> Vec<u8> {
     let total = u32::try_from(body.len() + 12).unwrap_or(u32::MAX);
     let mut block = Vec::with_capacity(body.len() + 12);
@@ -906,21 +922,26 @@ fn a_late_link_type_conflict_exits_fifteen_with_a_partial_file() {
     bytes.extend_from_slice(&pcapng_idb(101));
     bytes.extend_from_slice(&pcapng_epb(1, 1_700_000_001_000_000, &[0_u8; 40]));
     let input = write_capture(&directory, "late.pcapng", &bytes);
-    let output = directory.join("out.pcap");
-    let run = invoke(&[
-        "-n",
-        "-r",
-        must_some(input.to_str(), "utf-8 path"),
-        "-F",
-        "pcap",
-        "-w",
-        must_some(output.to_str(), "utf-8 path"),
-    ]);
-    // Packetfin's streaming writer opens pcap when the first interface is
-    // described and notices the second link type after writing frame one,
-    // so the run exits 15 with a partial file.
-    assert_eq!(run.status.code(), Some(15));
-    assert!(must(fs::metadata(&output), "stat output").len() > 24);
+    for name in ["out.pcap", "out.pcap.gz", "out.pcap.lz4", "out.pcap.zst"] {
+        let output = directory.join(name);
+        let output = must_some(output.to_str(), "utf-8 path");
+        let run = invoke(&[
+            "-n",
+            "-r",
+            must_some(input.to_str(), "utf-8 path"),
+            "-F",
+            "pcap",
+            "-w",
+            output,
+        ]);
+        // Packetfin's streaming writer opens pcap when the first interface is
+        // described and notices the second link type after writing frame one,
+        // so the run exits 15 with a partial file.
+        assert_eq!(run.status.code(), Some(15), "{name}");
+        let partial = invoke(&["-n", "-r", output]);
+        assert_eq!(partial.status.code(), Some(0), "{name}");
+        assert_eq!(partial.stdout.lines().count(), 1, "{name}");
+    }
     let _ = fs::remove_dir_all(&directory);
 }
 
@@ -1129,11 +1150,14 @@ fn single_pass_rejects_fifo_aliases_before_reading() {
         fs::File::options().read(true).write(true).open(&fifo),
         "open FIFO",
     );
+    let copy = must(pipe.try_clone(), "clone FIFO");
     for (input, option, output, stdin) in [
         (input, "-w", output, Stdio::null()),
         // Only -r and -w read `-` as a stream.
         (input, "--export-tls-session-keys", "-", Stdio::null()),
         ("-", "-w", output, pipe.into()),
+        // On macOS, stat(2) gives this path another device number.
+        ("/dev/stdin", "-w", output, copy.into()),
     ] {
         let run = run_with_timeout(&["-n", "-r", input, option, output], &directory, stdin);
         assert_eq!(run.status.code(), Some(1), "{input} {option}");
@@ -1158,45 +1182,22 @@ fn two_pass_rejects_non_regular_and_fifo_inputs() {
     let output = directory.join("should-not-exist.pcapng");
     let fifo_text = must_some(fifo.to_str(), "utf-8 fifo path");
     let output_text = must_some(output.to_str(), "utf-8 output path");
-    let run = run_with_timeout(
-        &[
-            "-n",
-            "-2",
-            "-r",
-            fifo_text,
-            "-T",
-            "fields",
-            "-e",
-            "frame.number",
-            "-w",
-            output_text,
-        ],
-        &directory,
-        Stdio::null(),
-    );
-    assert_eq!(
-        run.status.code(),
-        Some(3),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert!(!output.exists(), "a rejected FIFO must not create output");
-
-    let run = run_with_timeout(
-        &[
-            "-n",
-            "-2",
-            "-r",
-            "/dev/null",
-            "-T",
-            "fields",
-            "-e",
-            "frame.number",
-        ],
-        &directory,
-        Stdio::null(),
-    );
-    assert_eq!(run.status.code(), Some(3));
+    for (input, stdin, reason) in [
+        (fifo_text, Stdio::null(), "pipe or FIFO"),
+        ("/dev/null", Stdio::null(), "special file"),
+        ("/dev/stdin", Stdio::piped(), "pipe or FIFO"),
+        ("/dev/stdin", Stdio::null(), "special file"),
+    ] {
+        let run = run_with_timeout(
+            &["-n", "-2", "-r", input, "-w", output_text],
+            &directory,
+            stdin,
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(3), "{input}: {stderr}");
+        assert!(stderr.contains(reason), "{input}: {stderr}");
+        assert!(!output.exists(), "{input} must not create output");
+    }
     let _ = fs::remove_dir_all(&directory);
 }
 
@@ -1214,21 +1215,23 @@ fn two_pass_replays_from_the_initial_offset() -> Result<(), Box<dyn std::error::
     let mut outer = pcap::Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
     outer.push(Timestamp::new(1, 0), inner)?;
     let path = write_capture(&directory, "nested.pcap", &outer.to_bytes()?);
-    let read = |flag: Option<&str>| -> std::io::Result<Vec<u8>> {
+    let read = |input: &str, flag: Option<&str>| -> std::io::Result<Vec<u8>> {
         let mut file = fs::File::open(&path)?;
         file.seek(std::io::SeekFrom::Start(24 + 16))?;
         let run = Command::new(BIN)
             .args(flag)
-            .args(["-n", "-r", "/dev/fd/0", "-w", "-"])
+            .args(["-n", "-r", input, "-w", "-"])
             .stdin(file)
             .output()?;
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success(), "{stderr}");
         Ok(run.stdout)
     };
-    let single = read(None)?;
+    let single = read("/dev/fd/0", None)?;
     assert!(!single.is_empty());
-    assert_eq!(read(Some("-2"))?, single);
+    for input in ["/dev/fd/0", "/dev/stdin"] {
+        assert_eq!(read(input, Some("-2"))?, single, "{input}");
+    }
     fs::remove_dir_all(directory)?;
     Ok(())
 }

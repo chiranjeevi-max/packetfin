@@ -243,11 +243,9 @@ fn drive_live<S: PacketSink>(
             }
             Ok(None) => {}
             Err(error) => {
-                if let Some(status) = output.abort() {
-                    return status;
-                }
+                let closed = output.abort();
                 diagnostic(&error.to_string());
-                return 1;
+                return closed.err().unwrap_or(1);
             }
         }
         if let Err(status) = output.tick() {

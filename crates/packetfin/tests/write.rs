@@ -1260,9 +1260,13 @@ fn two_passes_end_where_one_pass_ends() {
     let good = [sections, pcapng_shb(), pcapng_idb_named(1, "late")].concat();
     let cut = [&good[..], &pcapng_partial_epb()].concat();
     let mut broken = pcapng_shb_commented("hello");
-    // No block is 5 bytes long.
+    // No block is 5 bytes long. Without an interface, a pcap file is refused.
     broken.extend([6, 0, 0, 0, 5, 0, 0, 0]);
-    for (name, bytes, status) in [("good", good, 0), ("cut", cut, 14), ("broken", broken, 3)] {
+    for (name, bytes, status, pcap_status) in [
+        ("good", good, 0, 0),
+        ("cut", cut, 14, 14),
+        ("broken", broken, 3, 9),
+    ] {
         let input = write_capture(&directory, name, &bytes);
         let input = must_some(input.to_str(), "utf-8 path");
         let read = |options: &[&str]| {
@@ -1274,13 +1278,15 @@ fn two_passes_end_where_one_pass_ends() {
         };
         let (ending, _) = read(&[]);
         let first = "frame.number == 1";
-        for (one, two) in [
-            (&["-z", "io,phs"][..], &["-2", "-z", "io,phs"][..]),
-            // The broken capture also has no interface for a pcap file, but the
-            // status is that of the damage.
-            (&["-F", "pcap"], &["-2", "-F", "pcap"]),
+        for (one, two, status) in [
+            (&["-z", "io,phs"][..], &["-2", "-z", "io,phs"][..], status),
+            (&["-F", "pcap"], &["-2", "-F", "pcap"], pcap_status),
             // Only packets that are not selected are past the size limit.
-            (&["-Y", first], &["-2", "-R", first, "-a", "filesize:300"]),
+            (
+                &["-Y", first],
+                &["-2", "-R", first, "-a", "filesize:300"],
+                status,
+            ),
         ] {
             let expected = read(one);
             assert_eq!(expected.0.0, Some(status), "{name} {one:?}");

@@ -236,7 +236,7 @@ enum FilePass<'a> {
 /// Run the output pass for either a fresh read or a two-pass selection.
 fn drive_frames<S: PacketSink>(
     options: &CaptureOptions<'_>,
-    mut reader: CaptureReader<BufReader<&File>>,
+    reader: CaptureReader<BufReader<&File>>,
     writer_session: Option<WriterSession>,
     sink: S,
     pass: FilePass<'_>,
@@ -269,19 +269,39 @@ fn drive_frames<S: PacketSink>(
             Some(recording),
         ),
     };
-    let mut output =
-        match CaptureOutput::start(options, session, tls, objects, writer_session, sink) {
-            Ok(output) => output,
-            Err(status) => return status,
-        };
+    // This pass always stops before the damage that ended the first one.
+    let mut read_error = recording
+        .as_mut()
+        .and_then(|recording| recording.error.take());
+    let mut output = CaptureOutput::start(options, session, tls, objects, writer_session, sink);
+    let failure = match &mut output {
+        Ok(output) => output_frames(options, reader, recording, output, &mut read_error).err(),
+        Err(status) => Some(*status),
+    };
+    let Some(error) = read_error else {
+        return failure.unwrap_or(0);
+    };
+    // A failed output decides the exit status, but must not hide the damage.
+    diagnostic(&error.to_string());
+    failure.unwrap_or_else(|| capture_exit_code(&error))
+}
 
+/// Send the selected frames to the output and close it.
+///
+/// `read_error` starts as the error that ended the first pass. One met here
+/// replaces it.
+fn output_frames<S: PacketSink>(
+    options: &CaptureOptions<'_>,
+    mut reader: CaptureReader<BufReader<&File>>,
+    mut recording: Option<Recording>,
+    output: &mut CaptureOutput<'_, S>,
+    read_error: &mut Option<CaptureError>,
+) -> Result<(), i32> {
     // The output pass counts every dissected frame for -c.
     // The selected count for -a packets also requires a display-filter match.
     let mut dissected_packets = 0_u64;
     let mut display_matches = 0_u64;
     let packet_limit = options.packet_count.unwrap_or(u64::MAX);
-    let mut read_error = None;
-    let mut failure = None;
     while dissected_packets < packet_limit {
         let next = match &mut recording {
             Some(recording) => recording.next_event(&mut reader),
@@ -291,15 +311,12 @@ fn drive_frames<S: PacketSink>(
             Ok(Some(event)) => event,
             Ok(None) => break,
             Err(error) => {
-                read_error = Some(error);
+                *read_error = Some(error);
                 break;
             }
         };
         output.add_capture_names(reader.take_name_records());
-        if let Err(status) = output.observe(&event) {
-            failure = Some(status);
-            break;
-        }
+        output.observe(&event)?;
         let CaptureEvent::Frame(frame) = event else {
             continue;
         };
@@ -316,13 +333,7 @@ fn drive_frames<S: PacketSink>(
             }
             continue;
         }
-        let matched = match output.process_frame(frame, next_number, selection) {
-            Ok(matched) => matched,
-            Err(status) => {
-                failure = Some(status);
-                break;
-            }
-        };
+        let matched = output.process_frame(frame, next_number, selection)?;
         dissected_packets = next_number;
         if matched {
             display_matches = display_matches.saturating_add(1);
@@ -339,15 +350,11 @@ fn drive_frames<S: PacketSink>(
         }
     }
 
-    // This pass always stops before the damage that ended the first one.
-    let read_error = read_error.or(recording.and_then(|recording| recording.error));
-    let Some(error) = read_error else {
-        return failure.or_else(|| output.finish().err()).unwrap_or(0);
-    };
-    // A failed output decides the exit status, but must not hide the damage.
-    let failure = failure.or_else(|| output.abort());
-    diagnostic(&error.to_string());
-    failure.unwrap_or_else(|| capture_exit_code(&error))
+    if read_error.is_some() {
+        output.abort()
+    } else {
+        output.finish()
+    }
 }
 
 /// Whether `-a filesize` ends reading after this frame.

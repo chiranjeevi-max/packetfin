@@ -220,13 +220,12 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
     }
 
     /// Close a partial document before rendering statistics after a read error.
-    /// A statistics write error takes precedence over the read error.
-    pub(super) fn abort(&mut self) -> Option<i32> {
+    /// A failed capture or statistics write takes precedence over the read error.
+    pub(super) fn abort(&mut self) -> Result<(), i32> {
         self.sink.abort(&mut self.stdout);
         let _ = self.stdout.flush();
-        let status = self.render_statistics().err();
-        let _ = finish_writer(&mut self.capture);
-        status
+        let statistics = self.render_statistics();
+        finish_writer(&mut self.capture).and(statistics)
     }
 
     pub(super) fn finish(&mut self) -> Result<(), i32> {

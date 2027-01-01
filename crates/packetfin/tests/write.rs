@@ -303,6 +303,11 @@ fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
     bytes.truncate(bytes.len() - 1);
     let cut = write_capture(&directory, "cut.pcapng", &bytes);
     let cut = must_some(cut.to_str(), "utf-8 path");
+    // Classic pcap output takes up to 262144 octets a packet.
+    let packet = pcapng_epb(0, 0, &[0; 262_145]);
+    let large = [pcapng_shb(), pcapng_idb(1), packet].concat();
+    let large = write_capture(&directory, "large.pcapng", &large);
+    let large = must_some(large.to_str(), "utf-8 path");
     #[cfg(unix)]
     let link = |name: &str, target: &str| {
         let link = directory.join(name);
@@ -334,13 +339,14 @@ fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
             (&*mixed, &[][..], 9),
             // Dropping an unused gzip encoder writes an empty stream.
             (&mixed, &["--compress", "gzip"], 9),
+            (large, &[], 15),
             // The first pass fails, and closing the output must not write to it.
             (cut, &["-2"], 14),
         ] {
             let start = ["-n", "-r", input, "-F", "pcap", "-w", output];
             let run = invoke(&[&start, extra].concat());
-            assert_eq!(run.status.code(), Some(status), "{output} {extra:?}");
-            assert_eq!(state(), before, "{output} {extra:?}");
+            assert_eq!(run.status.code(), Some(status), "{start:?} {extra:?}");
+            assert!(state() == before, "{start:?} {extra:?}");
         }
     }
     let _ = fs::remove_dir_all(&directory);
@@ -765,42 +771,6 @@ fn timestamp_beyond_pcap_seconds_exits_fifteen_with_a_header_only_file() {
     ]);
     assert_eq!(run.status.code(), Some(15));
     assert_eq!(must(fs::metadata(&output), "stat output").len(), 24);
-    let _ = fs::remove_dir_all(&directory);
-}
-
-#[test]
-fn oversized_classic_pcap_frame_exits_fifteen() {
-    let directory = scratch("oversize");
-    must(fs::create_dir_all(&directory), "scratch directory");
-    let mut file = pcapng::PcapNg::new(ByteOrder::Little);
-    let interface = must(
-        file.add_interface(pcapng::Interface::ethernet()),
-        "add interface",
-    );
-    must(
-        file.add_enhanced_packet(pcapng::EnhancedPacket::new(
-            interface,
-            Timestamp::new(1_700_000_000, 0),
-            vec![0_u8; 262_145],
-        )),
-        "add packet",
-    );
-    let input = write_capture(
-        &directory,
-        "oversize.pcapng",
-        &must(file.to_bytes(), "build pcapng"),
-    );
-    let output = directory.join("out.pcap");
-    let run = invoke(&[
-        "-n",
-        "-r",
-        must_some(input.to_str(), "utf-8 path"),
-        "-F",
-        "pcap",
-        "-w",
-        must_some(output.to_str(), "utf-8 path"),
-    ]);
-    assert_eq!(run.status.code(), Some(15));
     let _ = fs::remove_dir_all(&directory);
 }
 

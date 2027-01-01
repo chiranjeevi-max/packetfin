@@ -398,17 +398,16 @@ impl WriterSession {
     /// byte and exits 9; any other failure exits 15. Live mode maps every
     /// writer failure to 1.
     fn failure(&mut self, error: WriteError) -> WriteFailure {
-        let before_output = matches!(error, WriteError::Incompatible(_));
         if let Some(mut writer) = self.writer.take()
-            && !before_output
+            && writer.logical_bytes() > 0
         {
-            // End the compression stream, so the packets before the failure
-            // can be read.
+            // End the compression stream, so the packets before a refused one
+            // can be read. After an I/O error this writes nothing.
             let _ = writer.finish();
         }
         let status = if self.live {
             1
-        } else if before_output {
+        } else if matches!(error, WriteError::Incompatible(_)) {
             9
         } else {
             15
@@ -468,9 +467,9 @@ impl Drop for OutputFile {
                 .metadata()
                 .is_ok_and(|metadata| metadata.len() == 0)
             && let Ok(path) = path.canonicalize()
-            && File::open(&path)
-                .and_then(|named| same_file(&self.file, &named))
-                .unwrap_or(false)
+            && let (Ok(Some(own)), Ok(Some(named))) =
+                (file_identity(&self.file), path_identity(&path))
+            && own == named
         {
             let _ = std::fs::remove_file(path);
         }
@@ -560,10 +559,21 @@ pub(crate) fn truncate(file: &mut File) -> io::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
+    file.metadata().map(|metadata| identity(&metadata))
+}
+
+/// Look the file up without opening it: a FIFO would wait for a writer, and
+/// the file may not be readable.
+#[cfg(unix)]
+fn path_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    std::fs::metadata(path).map(|metadata| identity(&metadata))
+}
+
+#[cfg(unix)]
+fn identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
 
-    let metadata = file.metadata()?;
-    Ok(metadata.is_file().then(|| (metadata.dev(), metadata.ino())))
+    metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
 }
 
 #[cfg(windows)]
@@ -576,6 +586,14 @@ pub(crate) fn file_identity(file: &File) -> io::Result<Option<(u64, u64)>> {
     }
     let info = file::information(file)?;
     Ok(Some((info.volume_serial_number(), info.file_index())))
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // Ask for no access: the file may not be readable.
+    file_identity(&File::options().access_mode(0).open(path)?)
 }
 
 #[cfg(unix)]
@@ -859,6 +877,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_an_untouched_new_output_is_removed() -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let directory = scratch("removal");
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let create = |name| {
@@ -868,8 +888,17 @@ mod tests {
         let write = |name, bytes: &[u8]| {
             fs::write(directory.join(name), bytes).map_err(|error| error.to_string())
         };
+        let rename = |from, to| {
+            fs::rename(directory.join(from), directory.join(to)).map_err(|error| error.to_string())
+        };
         let untouched = create("untouched")?;
-        // Someone else empties the output, fills it or puts a file in its place.
+        // A strict umask can leave the owner without read permission.
+        let unreadable = create("unreadable")?;
+        let write_only = fs::Permissions::from_mode(0o200);
+        fs::set_permissions(directory.join("unreadable"), write_only)
+            .map_err(|error| error.to_string())?;
+        // Someone else empties the output, fills it or puts a file or a FIFO in
+        // its place.
         let mut emptied = create("emptied")?;
         emptied
             .write_all(b"packets")
@@ -879,14 +908,28 @@ mod tests {
         write("filled", b"other data")?;
         let replaced = create("replaced")?;
         write("other", b"")?;
-        fs::rename(directory.join("other"), directory.join("replaced"))
-            .map_err(|error| error.to_string())?;
-        drop((untouched, emptied, filled, replaced));
+        rename("other", "replaced")?;
+        let piped = create("piped")?;
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(directory.join("fifo"))
+            .status();
+        assert!(mkfifo.is_ok_and(|status| status.success()), "mkfifo");
+        rename("fifo", "piped")?;
+        // Opening the FIFO would wait for a writer.
+        let (done, cleaned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop((untouched, unreadable, emptied, filled, replaced, piped));
+            done.send(())
+        });
+        let waited = cleaned.recv_timeout(std::time::Duration::from_secs(10));
+        waited.map_err(|_| "the cleanup hangs")?;
         for (name, kept) in [
             ("untouched", false),
+            ("unreadable", false),
             ("emptied", true),
             ("filled", true),
             ("replaced", true),
+            ("piped", true),
         ] {
             assert_eq!(directory.join(name).exists(), kept, "{name}");
         }

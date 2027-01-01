@@ -308,6 +308,15 @@ fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
     let large = [pcapng_shb(), pcapng_idb(1), packet].concat();
     let large = write_capture(&directory, "large.pcapng", &large);
     let large = must_some(large.to_str(), "utf-8 path");
+    let late = [
+        pcapng_shb(),
+        pcapng_idb(1),
+        pcapng_epb(0, 0, &[0; 60]),
+        pcapng_idb(101),
+        pcapng_epb(1, 0, &[0; 40]),
+    ];
+    let late = write_capture(&directory, "late.pcapng", &late.concat());
+    let late = must_some(late.to_str(), "utf-8 path");
     let link = directory.join("link.pcap");
     #[cfg(unix)]
     must(std::os::unix::fs::symlink("old.pcap", &link), "link output");
@@ -334,6 +343,7 @@ fn a_run_that_writes_nothing_leaves_its_output_as_it_was() {
             // Dropping an unused gzip encoder writes an empty stream.
             (&mixed, &["--compress", "gzip"], 9),
             (large, &[], 15),
+            (late, &["-Y", "frame.number == 2"], 9),
             // The first pass fails, and closing the output must not write to it.
             (cut, &["-2"], 14),
         ] {
@@ -910,34 +920,36 @@ fn run_with_timeout(args: &[&str], cwd: &Path, stdin: Stdio) -> Run {
 }
 
 #[test]
-fn a_late_link_type_conflict_exits_fifteen_with_a_partial_file() {
+fn classic_pcap_refuses_only_a_packet_of_another_link_type() {
     let directory = scratch("late-conflict");
     must(fs::create_dir_all(&directory), "scratch directory");
-    // The second interface description appears after the first packet, which
-    // is the only way a streaming writer can discover the conflict after it
-    // has opened the pcap output.
+    // The second link type is described after the first packet.
     let mut bytes = pcapng_shb();
     bytes.extend_from_slice(&pcapng_idb(1));
     bytes.extend_from_slice(&pcapng_epb(0, 1_700_000_000_000_000, &[0_u8; 60]));
     bytes.extend_from_slice(&pcapng_idb(101));
     bytes.extend_from_slice(&pcapng_epb(1, 1_700_000_001_000_000, &[0_u8; 40]));
+    bytes.extend_from_slice(&pcapng_epb(0, 1_700_000_002_000_000, &[0_u8; 60]));
     let input = write_capture(&directory, "late.pcapng", &bytes);
-    for name in ["out.pcap", "out.pcap.gz", "out.pcap.lz4", "out.pcap.zst"] {
+    let input = must_some(input.to_str(), "utf-8 path");
+    for (name, options, status) in [
+        ("out.pcap", &[][..], 15),
+        ("out.pcap.gz", &[], 15),
+        ("out.pcap.lz4", &[], 15),
+        ("out.pcap.zst", &[], 15),
+        // The interface is described before anything is written.
+        ("skipped.pcap", &["-Y", "frame.number == 3"], 0),
+        (
+            "nanoseconds.pcap",
+            &["-F", "nsecpcap", "-Y", "frame.number == 3"],
+            0,
+        ),
+    ] {
         let output = directory.join(name);
         let output = must_some(output.to_str(), "utf-8 path");
-        let run = invoke(&[
-            "-n",
-            "-r",
-            must_some(input.to_str(), "utf-8 path"),
-            "-F",
-            "pcap",
-            "-w",
-            output,
-        ]);
-        // Packetfin's streaming writer opens pcap when the first interface is
-        // described and notices the second link type after writing frame one,
-        // so the run exits 15 with a partial file.
-        assert_eq!(run.status.code(), Some(15), "{name}");
+        let start = ["-n", "-r", input, "-F", "pcap", "-w", output];
+        let run = invoke(&[&start, options].concat());
+        assert_eq!(run.status.code(), Some(status), "{name}");
         let partial = invoke(&["-n", "-r", output]);
         assert_eq!(partial.status.code(), Some(0), "{name}");
         assert_eq!(partial.stdout.lines().count(), 1, "{name}");

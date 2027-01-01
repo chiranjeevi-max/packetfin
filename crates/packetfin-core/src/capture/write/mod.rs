@@ -68,6 +68,8 @@ pub struct PacketRecord<'a> {
     pub timestamp_units: Option<u64>,
     /// Global interface index.
     pub interface: u32,
+    /// Link type of that interface. Classic pcap stores one for the file.
+    pub link_type: u32,
     /// Captured bytes.
     pub captured: &'a [u8],
     /// Length of the packet on the wire.
@@ -262,7 +264,9 @@ impl<W: Write> CaptureWriter<W> {
     /// Section, interface and name-resolution events update output metadata;
     /// a frame event is written immediately. A caller that filters frames can
     /// instead call this for metadata and [`Self::write_packet`] for the
-    /// selected frames.
+    /// selected frames. Classic pcap takes its link type from the metadata
+    /// before the first frame, selected or not. Do not pass it later metadata:
+    /// until a packet is written, another link type is refused.
     pub fn observe(&mut self, event: &CaptureEvent) -> Result<(), WriteError> {
         self.ensure_open()?;
         let result = match (&mut self.inner, event) {
@@ -375,6 +379,7 @@ fn record(frame: &Frame) -> PacketRecord<'_> {
         timestamp: frame.timestamp,
         timestamp_units: frame.timestamp_units,
         interface: frame.global_interface,
+        link_type: frame.link_type,
         captured: &frame.captured,
         original_len: frame.original_len,
         options: &frame.options,

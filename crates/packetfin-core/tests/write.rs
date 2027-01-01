@@ -341,6 +341,7 @@ fn section_and_interface_options_keep_source_order() -> Result<(), String> {
                 }),
                 timestamp_units: Some(1_700_000_000_123_456),
                 interface: 0,
+                link_type: 1,
                 captured: &[1, 2, 3, 4],
                 original_len: 4,
                 options: &packet_options,
@@ -586,6 +587,7 @@ fn a_second_that_does_not_fit_pcap_is_rejected_after_the_header() -> Result<(), 
                 }),
                 timestamp_units: Some(4_294_967_296_000_000),
                 interface: 0,
+                link_type: 1,
                 captured: &[0; 4],
                 original_len: 4,
                 options: &options,
@@ -626,6 +628,7 @@ fn an_oversized_packet_is_rejected_before_it_is_encoded() -> Result<(), String> 
                 }),
                 timestamp_units: Some(1_000_000),
                 interface: 0,
+                link_type: 1,
                 captured: &vec![0; length],
                 original_len: u32::MAX,
                 options: &PacketOptions { options },
@@ -663,50 +666,33 @@ fn mixed_link_types_split_before_and_after_opening() -> Result<(), String> {
     assert!(matches!(error, Some(WriteError::Incompatible(_))));
     assert!(bytes.is_empty());
 
+    // Once the output is open, only a packet of another type is refused.
     let mut late = pcapng::PcapNg::new(ByteOrder::Little);
-    let first = late.add_interface(pcapng::Interface::ethernet())?;
-    late.add_enhanced_packet(pcapng::EnhancedPacket::new(
-        first,
-        BuilderTimestamp::new(1_700_000_000, 1),
-        vec![0; 4],
-    ))?;
-    late.add_section(ByteOrder::Little)?;
-    let second = late.add_interface(pcapng::Interface {
-        link_type: 101,
-        ..pcapng::Interface::ethernet()
-    })?;
-    late.add_enhanced_packet(pcapng::EnhancedPacket::new(
-        second,
-        BuilderTimestamp::new(1_700_000_001, 1),
-        vec![0; 4],
-    ))?;
+    for (section, (link_type, used)) in [(1, true), (101, false), (1, true), (101, true)]
+        .into_iter()
+        .enumerate()
+    {
+        if section > 0 {
+            late.add_section(ByteOrder::Little)?;
+        }
+        let interface = late.add_interface(pcapng::Interface {
+            link_type,
+            ..pcapng::Interface::ethernet()
+        })?;
+        if used {
+            late.add_enhanced_packet(pcapng::EnhancedPacket::new(
+                interface,
+                BuilderTimestamp::new(1_700_000_000, 1),
+                vec![0; 4],
+            ))?;
+        }
+    }
     let (bytes, error) = try_rewrite(
         &late.to_bytes()?,
         OutputFormat::Pcap(Resolution::Microsecond),
     )?;
     assert!(matches!(error, Some(WriteError::IncompatibleLater(_))));
-    assert!(bytes.len() > 24);
-    assert_eq!(bytes.get(..4), Some(&[0xd4, 0xc3, 0xb2, 0xa1][..]));
-
-    let mut same = pcapng::PcapNg::new(ByteOrder::Little);
-    let first = same.add_interface(pcapng::Interface::ethernet())?;
-    same.add_enhanced_packet(pcapng::EnhancedPacket::new(
-        first,
-        BuilderTimestamp::new(1_700_000_000, 1),
-        vec![0; 4],
-    ))?;
-    same.add_section(ByteOrder::Little)?;
-    let second = same.add_interface(pcapng::Interface::ethernet())?;
-    same.add_enhanced_packet(pcapng::EnhancedPacket::new(
-        second,
-        BuilderTimestamp::new(1_700_000_001, 1),
-        vec![0; 4],
-    ))?;
-    let output = rewrite(
-        &same.to_bytes()?,
-        OutputFormat::Pcap(Resolution::Microsecond),
-    )?;
-    assert_eq!(frames(&output)?.len(), 2);
+    assert_eq!(frames(&bytes)?.len(), 2);
     Ok(())
 }
 
@@ -953,6 +939,7 @@ fn later_section_options_are_dropped_and_interfaces_are_renumbered() -> Result<(
                 }),
                 timestamp_units: Some(1_000_000),
                 interface: 0,
+                link_type: 1,
                 captured: &[0; 4],
                 original_len: 4,
                 options: &options,
@@ -977,6 +964,7 @@ fn later_section_options_are_dropped_and_interfaces_are_renumbered() -> Result<(
                 }),
                 timestamp_units: Some(2_000_000),
                 interface: 1,
+                link_type: 1,
                 captured: &[1; 4],
                 original_len: 4,
                 options: &options,
@@ -1075,6 +1063,7 @@ fn open_live_writes_identity_and_interfaces_eagerly() -> Result<(), String> {
                 }),
                 timestamp_units: Some(1_000_000),
                 interface: 1,
+                link_type: 1,
                 captured: &[0; 4],
                 original_len: 4,
                 options: &options,
@@ -1471,6 +1460,7 @@ fn compressed_sinks_flush_a_buffered_writer() -> Result<(), String> {
                 }),
                 timestamp_units: Some(1_000_000),
                 interface: 0,
+                link_type: 1,
                 captured: &[0; 4],
                 original_len: 4,
                 options: &options,
@@ -1509,6 +1499,7 @@ fn compressed_sinks_report_flush_failures() -> Result<(), String> {
                 }),
                 timestamp_units: Some(1_000_000),
                 interface: 0,
+                link_type: 1,
                 captured: &[0; 4],
                 original_len: 4,
                 options: &options,
@@ -1542,6 +1533,7 @@ fn a_failed_finish_is_reported_by_into_inner() -> Result<(), String> {
             }),
             timestamp_units: Some(1_000_000),
             interface: 0,
+            link_type: 1,
             captured: &[0; 4],
             original_len: 4,
             options: &options,
@@ -1588,6 +1580,7 @@ fn a_timestamp_without_units_is_not_silently_a_simple_packet() -> Result<(), Str
             }),
             timestamp_units: None,
             interface: 0,
+            link_type: 1,
             captured: &[0; 4],
             original_len: 4,
             options: &options,
@@ -1724,6 +1717,7 @@ fn an_output_error_ends_the_stream() -> Result<(), String> {
             }),
             timestamp_units: Some(1_000_000),
             interface: 0,
+            link_type: 1,
             captured: &captured,
             original_len: 2048,
             options: &options,

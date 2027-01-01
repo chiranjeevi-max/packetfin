@@ -310,10 +310,10 @@ fn drive_frames<S: PacketSink>(
             }
         };
         output.add_capture_names(reader.take_name_records());
+        if let Err(status) = output.observe(&event) {
+            return status;
+        }
         let CaptureEvent::Frame(frame) = event else {
-            if let Err(status) = output.observe_metadata(&event) {
-                return status;
-            }
             continue;
         };
         let at_source_limit = options

@@ -130,7 +130,8 @@ impl<'a, S: PacketSink> CaptureOutput<'a, S> {
         }
     }
 
-    pub(super) fn observe_metadata(&mut self, event: &CaptureEvent) -> Result<(), i32> {
+    /// Show an event to the capture writer. `process_frame` writes the frames.
+    pub(super) fn observe(&mut self, event: &CaptureEvent) -> Result<(), i32> {
         if let Some(capture) = &mut self.capture {
             capture.observe(event).map_err(report_writer_failure)?;
         }

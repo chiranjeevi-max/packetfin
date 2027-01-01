@@ -21,7 +21,6 @@ pub(crate) struct Writer<W: Write> {
     resolution: Resolution,
     opened: bool,
     link_type: Option<u32>,
-    interfaces: usize,
     source_snap_len: Option<u32>,
     saw_section: bool,
     saw_event: bool,
@@ -34,7 +33,6 @@ impl<W: Write> Writer<W> {
             resolution,
             opened: false,
             link_type: None,
-            interfaces: 0,
             source_snap_len: None,
             saw_section: false,
             saw_event: false,
@@ -51,10 +49,11 @@ impl<W: Write> Writer<W> {
         interface: &InterfaceInfo,
     ) -> Result<(), WriteError> {
         self.saw_event = true;
-        if self.interfaces == 0 {
-            self.source_snap_len = Some(interface.snap_len);
+        if self.opened {
+            // A later interface matters only if a packet uses it.
+            return Ok(());
         }
-        self.interfaces = self.interfaces.saturating_add(1);
+        self.source_snap_len.get_or_insert(interface.snap_len);
         self.accept_link_type(interface.link_type)
     }
 
@@ -69,7 +68,6 @@ impl<W: Write> Writer<W> {
         // The activated snapshot is the one the live output describes; a
         // zero is libpcap's "unlimited" request and maps to 262144 below.
         self.source_snap_len = interfaces.first().map(|interface| interface.snap_len);
-        self.interfaces = interfaces.len();
         for interface in interfaces {
             self.accept_link_type(interface.link_type)?;
         }
@@ -78,11 +76,7 @@ impl<W: Write> Writer<W> {
 
     pub(crate) fn write_packet(&mut self, record: &PacketRecord<'_>) -> Result<(), WriteError> {
         let captured_len = record.captured_len(MAX_PACKET_SIZE)?;
-        let known = usize::try_from(record.interface).is_ok_and(|index| index < self.interfaces);
-        if !known {
-            return Err(WriteError::InvalidInterface(record.interface));
-        }
-
+        self.accept_link_type(record.link_type)?;
         self.open()?;
         let (seconds, fraction) = timestamp_fields(record, self.resolution)?;
         let mut header = [0_u8; 16];
@@ -108,7 +102,7 @@ impl<W: Write> Writer<W> {
 
     pub(crate) fn finish(&mut self) -> Result<(), WriteError> {
         if !self.opened {
-            if self.interfaces == 0 && self.saw_event {
+            if self.link_type.is_none() && self.saw_event {
                 // A pcapng source with no interface cannot be represented in
                 // pcap, so the writer refuses before creating a file.
                 return Err(WriteError::Incompatible(
@@ -137,7 +131,7 @@ impl<W: Write> Writer<W> {
             Some(current) if current != link_type => {
                 if self.opened {
                     Err(WriteError::IncompatibleLater(
-                        "a later interface uses a different link type",
+                        "a later packet uses a different link type",
                     ))
                 } else {
                     Err(WriteError::Incompatible(

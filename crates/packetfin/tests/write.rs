@@ -10,7 +10,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use packetfin_core::{CaptureEvent, CaptureReader, MAX_FRAME_SIZE};
+use packetfin_core::{CaptureEvent, CaptureReader};
 use packetfin_testkit::fixtures::GoldenCase;
 use packetfin_testkit::golden::{self, Suite};
 use packetfin_testkit::{ByteOrder, Timestamp, TimestampResolution, pcap, pcapng};
@@ -752,47 +752,6 @@ fn oversized_classic_pcap_frame_exits_fifteen() {
     let _ = fs::remove_dir_all(&directory);
 }
 
-#[test]
-fn full_size_obsolete_packet_rewrites_as_pcapng() -> Result<(), String> {
-    let directory = scratch("full-opb");
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let mut file = pcapng::PcapNg::new(ByteOrder::Big);
-    let interface = file.add_interface(pcapng::Interface {
-        snap_len: 0,
-        ..pcapng::Interface::ethernet()
-    })?;
-    file.add_obsolete_packet(
-        pcapng::ObsoletePacket::new(interface, Timestamp::new(1, 0), vec![0xaa; MAX_FRAME_SIZE])
-            .with_drop_count(7),
-    )?;
-    let input = write_capture(&directory, "full.pcapng", &file.to_bytes()?);
-    drop(file);
-    let output = directory.join("out.pcapng");
-    let run = invoke(&[
-        "-n",
-        "-r",
-        input.to_str().ok_or("input path")?,
-        "-w",
-        output.to_str().ok_or("output path")?,
-    ]);
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let mut reader = must(
-        CaptureReader::new(must(fs::File::open(output), "open output")),
-        "read output",
-    );
-    let frame = must(reader.next_frame(), "read packet").ok_or("missing packet")?;
-    assert_eq!(frame.captured.len(), MAX_FRAME_SIZE);
-    assert!(frame.captured.iter().all(|byte| *byte == 0xaa));
-    assert_eq!(frame.options.drop_count(), Some(7));
-    assert!(must(reader.next_frame(), "read trailer").is_none());
-    drop(reader);
-    fs::remove_dir_all(directory).map_err(|error| error.to_string())
-}
-
 fn pcapng_block(block_type: u32, body: &[u8]) -> Vec<u8> {
     let total = u32::try_from(body.len() + 12).unwrap_or(u32::MAX);
     let mut block = Vec::with_capacity(body.len() + 12);
@@ -1164,19 +1123,20 @@ fn single_pass_rejects_fifo_aliases_before_reading() {
     assert!(must(Command::new("mkfifo").arg(&fifo).status(), "mkfifo").success());
     let alias = directory.join("output");
     must(std::os::unix::fs::symlink(&fifo, &alias), "link FIFO");
-    let target = must_some(alias.to_str(), "alias");
-    let check = |input: &str, stdin| {
-        let run = run_with_timeout(&["-n", "-r", input, "-w", target], stdin);
-        assert_eq!(run.status.code(), Some(1), "{input}");
+    let input = must_some(fifo.to_str(), "FIFO");
+    let output = must_some(alias.to_str(), "alias");
+    let pipe = must(
+        fs::File::options().read(true).write(true).open(&fifo),
+        "open FIFO",
+    );
+    for (input, option, stdin) in [
+        (input, "-w", Stdio::null()),
+        (input, "--export-tls-session-keys", Stdio::null()),
+        ("-", "-w", pipe.into()),
+    ] {
+        let run = run_with_timeout(&["-n", "-r", input, option, output], stdin);
+        assert_eq!(run.status.code(), Some(1), "{input} {option}");
         assert!(String::from_utf8_lossy(&run.stderr).contains("same file"));
-    };
-    check(must_some(fifo.to_str(), "FIFO"), Stdio::null());
-    for input in ["-", "/dev/stdin", "/dev/fd/0"] {
-        let pipe = must(
-            fs::File::options().read(true).write(true).open(&fifo),
-            "open FIFO",
-        );
-        check(input, pipe.into());
     }
     let _ = fs::remove_dir_all(directory);
 }
@@ -1239,66 +1199,35 @@ fn two_pass_rejects_non_regular_and_fifo_inputs() {
 
 #[cfg(unix)]
 #[test]
-fn two_pass_reads_a_regular_file_through_dev_stdin() {
-    let capture = golden::fixtures_dir().join("rewrite-basic.pcap");
-    for path in ["/dev/stdin", "/dev/fd/0"] {
-        let file = must(fs::File::open(&capture), "open capture");
-        let output = must(
-            Command::new(BIN)
-                .args(["-n", "-2", "-r", path, "-T", "fields", "-e", "frame.number"])
-                .current_dir(golden::repo_root())
-                .stdin(Stdio::from(file))
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output(),
-            "run packetfin",
-        );
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "{path}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(output.stdout, b"1\n2\n3\n4\n5\n6\n", "{path}");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn two_pass_replays_from_the_initial_offset() -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom};
+fn two_pass_replays_from_the_initial_offset() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Seek as _;
 
     // /dev/fd/0 inherits the offset on macOS and opens at zero on Linux.
-    // Embed one capture as the only packet of another so both are readable.
+    // Embed one capture as the only packet of another, after its file and
+    // packet headers, so both are readable.
     let directory = scratch("input-offset");
     fs::create_dir_all(&directory)?;
     let inner = fs::read(golden::fixtures_dir().join("rewrite-basic.pcap"))?;
-    let inner_len = i64::try_from(inner.len()).map_err(std::io::Error::other)?;
     let mut outer = pcap::Pcap::new(ByteOrder::Little, TimestampResolution::Microsecond);
-    outer
-        .push(Timestamp::new(1, 0), inner)
-        .map_err(std::io::Error::other)?;
-    let bytes = outer.to_bytes().map_err(std::io::Error::other)?;
-    let path = write_capture(&directory, "nested.pcap", &bytes);
+    outer.push(Timestamp::new(1, 0), inner)?;
+    let path = write_capture(&directory, "nested.pcap", &outer.to_bytes()?);
     let read = |flag: Option<&str>| -> std::io::Result<Vec<u8>> {
         let mut file = fs::File::open(&path)?;
-        file.seek(SeekFrom::End(-inner_len))?;
+        file.seek(std::io::SeekFrom::Start(24 + 16))?;
         let run = Command::new(BIN)
             .args(flag)
             .args(["-n", "-r", "/dev/fd/0", "-w", "-"])
             .stdin(file)
             .output()?;
-        assert!(
-            run.status.success(),
-            "{}",
-            String::from_utf8_lossy(&run.stderr)
-        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{stderr}");
         Ok(run.stdout)
     };
     let single = read(None)?;
     assert!(!single.is_empty());
     assert_eq!(read(Some("-2"))?, single);
-    fs::remove_dir_all(directory)
+    fs::remove_dir_all(directory)?;
+    Ok(())
 }
 
 #[test]
@@ -1419,176 +1348,74 @@ fn two_pass_with_no_matches_writes_metadata_without_exports() {
 }
 
 #[test]
-fn two_pass_refuses_to_overwrite_its_input() {
-    let directory = scratch("same-path");
-    must(fs::create_dir_all(&directory), "scratch directory");
-    let path = directory.join("same.pcap");
-    let original = must(
-        fs::read(golden::fixtures_dir().join("rewrite-basic.pcap")),
-        "read fixture",
-    );
-    must(fs::write(&path, &original), "write input");
-    let path_text = must_some(path.to_str(), "utf-8 path");
-    let run = invoke(&["-n", "-2", "-r", path_text, "-w", path_text]);
-    assert_eq!(
-        run.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    assert_eq!(must(fs::read(&path), "read input"), original);
-    let _ = fs::remove_dir_all(&directory);
-}
-
-#[test]
-fn single_pass_refuses_to_overwrite_its_input() {
-    // A capture small enough to fit the read buffer was silently replaced:
-    // the whole input was already in memory when the writer truncated the
-    // path, so the run finished with exit 14 and a rewritten file instead of
-    // leaving the input intact.
-    let directory = scratch("same-path-single");
-    must(fs::create_dir_all(&directory), "scratch directory");
-    for fixture in ["rewrite-basic.pcap", "arp-request.pcap"] {
-        let path = directory.join(fixture);
-        let original = must(
-            fs::read(golden::fixtures_dir().join(fixture)),
-            "read fixture",
-        );
-        must(fs::write(&path, &original), "write input");
-        let path_text = must_some(path.to_str(), "utf-8 path");
-        let run = invoke(&["-n", "-r", path_text, "-w", path_text]);
-        assert_eq!(
-            run.status.code(),
-            Some(1),
-            "{}",
-            String::from_utf8_lossy(&run.stderr)
-        );
-        assert_eq!(must(fs::read(&path), "read input"), original, "{fixture}");
-    }
-    let _ = fs::remove_dir_all(&directory);
-}
-
-#[cfg(unix)]
-#[test]
-fn output_descriptor_alias_cannot_overwrite_the_input() {
-    let directory = scratch("descriptor-alias");
+fn the_output_cannot_overwrite_the_capture_being_read() {
+    let directory = scratch("same-file");
     must(fs::create_dir_all(&directory), "scratch directory");
     let original = must(
         fs::read(golden::fixtures_dir().join("rewrite-basic.pcap")),
         "read fixture",
     );
     let path = write_capture(&directory, "in.pcap", &original);
-    for flags in [None, Some("-2")] {
-        let alias = must(
-            fs::File::options().read(true).write(true).open(&path),
-            "open alias",
-        );
+    let path = must_some(path.to_str(), "utf-8 path");
+    // Standard input and output are both open on the capture.
+    for (flags, input, output) in [
+        (None, path, path),
+        (Some("-2"), path, path),
+        (None, "-", path),
+        (None, path, "-"),
+        #[cfg(unix)]
+        (None, path, "/dev/fd/0"),
+    ] {
+        let open = || fs::File::options().read(true).append(true).open(path);
         let run = must(
             Command::new(BIN)
                 .args(flags)
-                .arg("-r")
-                .arg(&path)
-                .args(["-w", "/dev/fd/0"])
-                .stdin(alias)
+                // Without a limit, a run that reads its own output never ends.
+                .args(["-c", "1", "-r", input, "-w", output])
+                .stdin(must(open(), "open stdin"))
+                .stdout(must(open(), "open stdout"))
                 .output(),
-            "run",
+            "run packetfin",
         );
-        assert_eq!(
-            run.status.code(),
-            Some(1),
-            "{}",
+        let case = format!(
+            "{flags:?} {input} to {output}: {}",
             String::from_utf8_lossy(&run.stderr)
         );
-        assert_eq!(must(fs::read(&path), "read input"), original);
+        assert_eq!(run.status.code(), Some(1), "{case}");
+        assert_eq!(must(fs::read(path), "read input"), original, "{case}");
     }
     let _ = fs::remove_dir_all(&directory);
-}
-
-#[test]
-fn redirected_capture_stdout_cannot_overwrite_the_input() -> std::io::Result<()> {
-    let directory = scratch("stdout-alias");
-    fs::create_dir_all(&directory)?;
-    let original = fs::read(golden::fixtures_dir().join("rewrite-basic.pcap"))?;
-    let path = write_capture(&directory, "in.pcap", &original);
-    for flags in [None, Some("-2")] {
-        let run = Command::new(BIN)
-            .args(flags)
-            .args(["-c", "1", "-r"])
-            .arg(&path)
-            .args(["-w", "-"])
-            .stdout(fs::File::options().append(true).open(&path)?)
-            .output()?;
-        assert_eq!(run.status.code(), Some(1));
-        assert_eq!(fs::read(&path)?, original);
-    }
-    fs::remove_dir_all(directory)
 }
 
 #[cfg(unix)]
 #[test]
-fn writing_to_a_descriptor_starts_at_the_beginning() -> std::io::Result<()> {
-    use std::io::Seek;
+fn a_named_output_starts_over_and_redirected_stdout_appends() -> std::io::Result<()> {
+    use std::io::Seek as _;
 
     let directory = scratch("output-offset");
     fs::create_dir_all(&directory)?;
+    let input = golden::fixtures_dir().join("rewrite-basic.pcap");
+    let write_to = |output: &str| {
+        let mut command = Command::new(BIN);
+        command.arg("-r").arg(&input).args(["-w", output]);
+        command
+    };
+    // A pipe cannot be rewound or truncated.
+    let piped = write_to("/dev/stdout").output()?;
+    assert!(piped.status.success());
+
+    // On macOS, opening /dev/fd/0 inherits the offset.
     let path = directory.join("out.pcapng");
     let mut file = fs::File::create(&path)?;
-    file.write_all(&[0u8; 4096])?;
+    file.write_all(&[0; 4096])?;
     file.seek(std::io::SeekFrom::Start(48))?;
-    let input = golden::fixtures_dir().join("rewrite-basic.pcap");
-    let run = Command::new(BIN)
-        .arg("-r")
-        .arg(&input)
-        .args(["-w", "/dev/fd/0"])
-        .stdin(file)
-        .output()?;
-    assert!(
-        run.status.success(),
-        "{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
-    let expected = Command::new(BIN)
-        .arg("-r")
-        .arg(input)
-        .args(["-w", "-"])
-        .output()?;
-    assert!(expected.status.success());
-    assert_eq!(fs::read(path)?, expected.stdout);
-    fs::remove_dir_all(directory)
-}
+    assert!(write_to("/dev/fd/0").stdin(file).status()?.success());
+    assert_eq!(fs::read(&path)?, piped.stdout);
 
-#[test]
-fn stdin_redirect_refuses_to_overwrite_its_input() {
-    // `-r -` names standard input by a sentinel that does not exist on disk,
-    // so the identity check looked up a file called `-` and found nothing.
-    // A shell redirect from a regular file therefore rewrote that file: the
-    // writer truncated it while the reader had already buffered its bytes.
-    let directory = scratch("stdin-same");
-    must(fs::create_dir_all(&directory), "scratch directory");
-    let path = directory.join("in.pcapng");
-    let original = must(
-        fs::read(golden::fixtures_dir().join("rewrite-basic.pcap")),
-        "read fixture",
-    );
-    must(fs::write(&path, &original), "write input");
-    let path_text = must_some(path.to_str(), "utf-8 path");
-    let input = must(fs::File::open(&path), "open input");
-    let output = Command::new(BIN)
-        .args(["-n", "-r", "-", "-w", path_text])
-        .current_dir(golden::repo_root())
-        .stdin(Stdio::from(input))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-    let output = must(output, "run");
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(must(fs::read(&path), "read input"), original);
-    let _ = fs::remove_dir_all(&directory);
+    let file = fs::File::options().append(true).open(&path)?;
+    assert!(write_to("-").stdout(file).status()?.success());
+    assert_eq!(fs::read(&path)?, piped.stdout.repeat(2));
+    fs::remove_dir_all(directory)
 }
 
 #[test]

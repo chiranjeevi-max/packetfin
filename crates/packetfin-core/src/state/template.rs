@@ -134,7 +134,7 @@ pub(super) fn make_room(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::SessionState;
+    use crate::state::{ConversationKey, SessionState};
 
     fn key(id: u16) -> TemplateKey {
         TemplateKey {
@@ -225,17 +225,22 @@ mod tests {
 
     #[test]
     fn the_metadata_cap_evicts_before_the_entry_limit() {
-        let mut state = SessionState::new(2 * MAX_TEMPLATE_BYTES);
+        let mut state = SessionState::new(4 * MAX_TEMPLATE_BYTES);
+        // Other state uses the session budget, not the template cap.
+        let (tls, _) = ConversationKey::ipv4([192, 0, 2, 1], 40_000, [192, 0, 2, 2], 443);
+        let bytes = Vec::with_capacity(MAX_TEMPLATE_BYTES);
+        state.put_tls_handshake(tls, 0, None, bytes, "", 1);
         // Exercise the independent byte cap with spare vector capacity.
-        let fields = MAX_TEMPLATE_BYTES / 2 / size_of::<TemplateField>();
-        for id in [256, 257] {
+        let fields = MAX_TEMPLATE_BYTES / 3 / size_of::<TemplateField>();
+        for id in [256, 257, 258] {
             let mut template = entry(1, 1);
             template.fields.reserve_exact(fields);
             state.store_template(key(id), template);
         }
         assert_eq!(state.lookup_template(&key(256)), None);
         assert!(state.lookup_template(&key(257)).is_some());
-        assert!(state.used() <= MAX_TEMPLATE_BYTES);
+        assert!(state.lookup_template(&key(258)).is_some());
+        assert!(state.templates.used() <= MAX_TEMPLATE_BYTES);
         assert!(!state.take_evicted());
     }
 

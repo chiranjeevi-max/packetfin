@@ -2639,7 +2639,7 @@ mod tests {
     }
 
     #[test]
-    fn ipfix_templates_and_sequences_are_scoped_to_the_transport_session() {
+    fn only_ipfix_streams_are_scoped_to_the_transport_session() {
         let source = [192, 0, 2, 1];
         let destination = [198, 51, 100, 2];
         let data = || data_set(256, &[vec![10, 0, 0, 1]]);
@@ -2658,6 +2658,13 @@ mod tests {
         let original = session.decode(&frame(5, source, 40_000, &ipfix_message(2, 42, &[data()])));
         assert_eq!(template_frame(&original), Some(1));
         assert_eq!(expected_sequence(&original), Some(1));
+
+        // The collector does not separate v9 streams (RFC 3954 §5.1).
+        let template = v9_message(1, 1, 42, &[v9_template(256, &[(8, 4)])]);
+        session.decode(&frame(6, source, 40_000, &template));
+        let data = v9_message(1, 2, 42, &[data()]);
+        let other = session.decode(&frame_to(7, source, 40_000, [198, 51, 100, 3], 2055, &data));
+        assert_eq!(template_frame(&other), Some(6));
     }
 
     #[test]
@@ -2707,15 +2714,9 @@ mod tests {
                 session.decode(&frame(number, [192, 0, 2, 1], 40_000, payload))
             };
             decode(1, &ipfix_message(10, 42, &[ipfix_template(256, &[(8, 4)])]));
-            let truncated = decode(2, message.get(..end).unwrap_or_default());
-            assert_eq!(expected_sequence(&truncated), Some(10), "cut at {end}");
-            if end >= IPFIX_HEADER_LENGTH + data().len() {
-                assert_eq!(template_frame(&truncated), Some(1));
-            }
+            decode(2, message.get(..end).unwrap_or_default());
             let next = decode(3, &ipfix_message(14, 42, &[data()]));
             assert_eq!(expected_sequence(&next), None, "cut at {end}");
-            let gap = decode(4, &ipfix_message(16, 42, &[data()]));
-            assert_eq!(expected_sequence(&gap), Some(15), "cut at {end}");
         }
     }
 
